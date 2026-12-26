@@ -1,3 +1,4 @@
+use crate::sync::DeviceScope;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1150,6 +1151,8 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
         [],
     )
     .map_err(|e| format!("建立匯入批次索引 idx_usage_import_batch 失敗: {e}"))?;
+
+    crate::sync::store::init_schema(conn)?;
 
     conn.execute(
         "CREATE TABLE IF NOT EXISTS import_batches (
@@ -8228,42 +8231,58 @@ pub fn get_available_dates(
     conn: &rusqlite::Connection,
     assistant: &str,
 ) -> Result<Vec<String>, String> {
-    let mut dates = Vec::new();
-    if assistant == "all" {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT date FROM usage_entries ORDER BY date DESC")
-            .map_err(|e| e.to_string())?;
-        let date_iter = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        for d in date_iter {
-            dates.push(d.map_err(|e| e.to_string())?);
-        }
-    } else {
-        let assistants: Vec<&str> = assistant.split(',').collect();
-        let mut placeholders = Vec::new();
-        let mut params_vec = Vec::new();
-        for a in assistants {
-            placeholders.push("?");
-            params_vec.push(rusqlite::types::Value::Text(a.to_string()));
-        }
-        let query = format!(
-            "SELECT DISTINCT date FROM usage_entries WHERE assistant_type IN ({}) ORDER BY date DESC",
-            placeholders.join(",")
-        );
-        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let date_iter = stmt
-            .query_map(rusqlite::params_from_iter(params_vec), |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|e| e.to_string())?;
-        for d in date_iter {
-            dates.push(d.map_err(|e| e.to_string())?);
-        }
-    }
-    Ok(dates)
+    get_available_periods(conn, "date", assistant, &DeviceScope::Local)
 }
 
+pub(crate) fn get_available_dates_in_scope(
+    conn: &rusqlite::Connection,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<String>, String> {
+    get_available_periods(conn, "date", assistant, scope)
+}
+
+/// 列出有資料的日、月或年，由新到舊。`period` 只接受程式內固定的 SQL 片段。
+fn get_available_periods(
+    conn: &rusqlite::Connection,
+    period: &'static str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<String>, String> {
+    let mut params_vec: Vec<String> = Vec::new();
+    let mut filter = String::new();
+    if assistant != "all" {
+        let assistants: Vec<&str> = assistant.split(',').collect();
+        let placeholders = vec!["?"; assistants.len()].join(",");
+        filter = format!(" AND assistant_type IN ({placeholders})");
+        params_vec.extend(assistants.into_iter().map(str::to_string));
+    }
+    let local = format!("SELECT {period} AS period FROM usage_entries WHERE 1 = 1{filter}");
+    let remote = format!("SELECT {period} AS period FROM remote_usage_entries WHERE 1 = 1{filter}");
+    let source = match scope {
+        DeviceScope::Local => local,
+        DeviceScope::Remote(id) => {
+            params_vec.push(id.clone());
+            format!("{remote} AND device_id = ?")
+        }
+        DeviceScope::All => {
+            params_vec.extend(params_vec.clone());
+            format!("{local} UNION ALL {remote}")
+        }
+    };
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT DISTINCT period FROM ({source}) ORDER BY period DESC"
+        ))
+        .map_err(|e| e.to_string())?;
+    let periods = stmt
+        .query_map(rusqlite::params_from_iter(params_vec), |row| row.get(0))
+        .and_then(Iterator::collect)
+        .map_err(|e| e.to_string())?;
+    Ok(periods)
+}
+
+#[derive(Clone, Copy)]
 enum DateMatch<'a> {
     Exact(&'a str),
     Prefix(&'a str),
@@ -8271,18 +8290,52 @@ enum DateMatch<'a> {
     Range(&'a str, &'a str),
 }
 
+/// 依 [`DeviceScope`] 讀取本機、單一遠端電腦，或合併全部電腦的列。
 fn query_usage_entries(
     conn: &rusqlite::Connection,
     date_match: DateMatch<'_>,
     assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
+    use crate::sync::{merge::merge_devices, store};
+
+    const NATIVE: &str = "(SELECT * FROM usage_entries WHERE import_batch_id IS NULL)";
+    const IMPORTED: &str = "(SELECT * FROM usage_entries WHERE import_batch_id IS NOT NULL)";
+    let rows = |source, id| query_usage_rows(conn, source, date_match, assistant, id);
+    match scope {
+        DeviceScope::Local => rows("usage_entries", None),
+        DeviceScope::Remote(id) => rows(store::REMOTE_ROWS_SQL, Some(id.as_str())),
+        DeviceScope::All => {
+            let remote = rows(store::REMOTE_ROWS_SQL, None)?;
+            if remote.is_empty() {
+                return rows("usage_entries", None);
+            }
+            Ok(merge_devices(
+                rows(NATIVE, None)?,
+                rows(IMPORTED, None)?,
+                remote,
+            ))
+        }
+    }
+}
+
+fn query_usage_rows(
+    conn: &rusqlite::Connection,
+    source: &str,
+    date_match: DateMatch<'_>,
+    assistant: &str,
+    device_id: Option<&str>,
 ) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
     let mut query = "SELECT
             timestamp, session_id, session_name, transcript_path, cwd, version, turn_no, model, model_id,
             tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_cache_write_5m, tokens_cache_write_1h, tokens_reasoning, tokens_total,
             delta_input, delta_output, delta_cache_read, delta_cache_write, delta_cache_write_5m, delta_cache_write_1h, delta_reasoning, delta_total,
             duration_ms, premium_requests, parent_session_id, agent_nickname, agent_role, assistant_type, reasoning_effort, import_source_id, source_kind, source_dir_key, reported_cost_usd
-            , usage_identity, date
-         FROM usage_entries WHERE date ".to_string();
+            , COALESCE(usage_identity, ''), date
+         FROM "
+        .to_string();
+    query.push_str(source);
+    query.push_str(" WHERE date ");
     let mut params_vec = Vec::new();
     match date_match {
         DateMatch::Exact(date) => {
@@ -8311,6 +8364,10 @@ fn query_usage_entries(
             " AND assistant_type IN ({})",
             placeholders.join(",")
         ));
+    }
+    if let Some(device_id) = device_id {
+        query.push_str(" AND device_id = ?");
+        params_vec.push(rusqlite::types::Value::Text(device_id.to_string()));
     }
     query.push_str(" ORDER BY timestamp ASC");
 
@@ -8509,7 +8566,16 @@ pub fn get_usage_entries_by_date(
     date: &str,
     assistant: &str,
 ) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
-    query_usage_entries(conn, DateMatch::Exact(date), assistant)
+    get_usage_entries_by_date_in_scope(conn, date, assistant, &DeviceScope::Local)
+}
+
+pub(crate) fn get_usage_entries_by_date_in_scope(
+    conn: &rusqlite::Connection,
+    date: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
+    query_usage_entries(conn, DateMatch::Exact(date), assistant, scope)
 }
 
 #[derive(Debug, Clone)]
@@ -10342,55 +10408,25 @@ pub fn get_session_turns_token_stats_in_parent_scope(
     Ok(map)
 }
 
-pub fn get_available_months(
+pub(crate) fn get_available_months(
     conn: &rusqlite::Connection,
     assistant: &str,
+    scope: &DeviceScope,
 ) -> Result<Vec<String>, String> {
-    let mut months = Vec::new();
-    if assistant == "all" {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT substr(date, 1, 7) FROM usage_entries ORDER BY date DESC")
-            .map_err(|e| e.to_string())?;
-        let month_iter = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        for m in month_iter {
-            months.push(m.map_err(|e| e.to_string())?);
-        }
-    } else {
-        let assistants: Vec<&str> = assistant.split(',').collect();
-        let mut placeholders = Vec::new();
-        let mut params_vec = Vec::new();
-        for a in assistants {
-            placeholders.push("?");
-            params_vec.push(rusqlite::types::Value::Text(a.to_string()));
-        }
-        let query = format!(
-            "SELECT DISTINCT substr(date, 1, 7) FROM usage_entries WHERE assistant_type IN ({}) ORDER BY date DESC",
-            placeholders.join(",")
-        );
-        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let month_iter = stmt
-            .query_map(rusqlite::params_from_iter(params_vec), |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|e| e.to_string())?;
-        for m in month_iter {
-            months.push(m.map_err(|e| e.to_string())?);
-        }
-    }
-    Ok(months)
+    get_available_periods(conn, "substr(date, 1, 7)", assistant, scope)
 }
 
-pub fn get_usage_entries_by_month(
+pub(crate) fn get_usage_entries_by_month(
     conn: &rusqlite::Connection,
     year_month: &str,
     assistant: &str,
+    scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
     let rows = query_usage_entries(
         conn,
         DateMatch::Prefix(&format!("{year_month}-%")),
         assistant,
+        scope,
     )?;
     Ok(rows
         .into_iter()
@@ -10402,52 +10438,26 @@ pub fn get_usage_entries_by_month(
         })
         .collect())
 }
-pub fn get_available_years(
+pub(crate) fn get_available_years(
     conn: &rusqlite::Connection,
     assistant: &str,
+    scope: &DeviceScope,
 ) -> Result<Vec<String>, String> {
-    let mut years = Vec::new();
-    if assistant == "all" {
-        let mut stmt = conn
-            .prepare("SELECT DISTINCT substr(date, 1, 4) FROM usage_entries ORDER BY date DESC")
-            .map_err(|e| e.to_string())?;
-        let year_iter = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
-        for y in year_iter {
-            years.push(y.map_err(|e| e.to_string())?);
-        }
-    } else {
-        let assistants: Vec<&str> = assistant.split(',').collect();
-        let mut placeholders = Vec::new();
-        let mut params_vec = Vec::new();
-        for a in assistants {
-            placeholders.push("?");
-            params_vec.push(rusqlite::types::Value::Text(a.to_string()));
-        }
-        let query = format!(
-            "SELECT DISTINCT substr(date, 1, 4) FROM usage_entries WHERE assistant_type IN ({}) ORDER BY date DESC",
-            placeholders.join(",")
-        );
-        let mut stmt = conn.prepare(&query).map_err(|e| e.to_string())?;
-        let year_iter = stmt
-            .query_map(rusqlite::params_from_iter(params_vec), |row| {
-                row.get::<_, String>(0)
-            })
-            .map_err(|e| e.to_string())?;
-        for y in year_iter {
-            years.push(y.map_err(|e| e.to_string())?);
-        }
-    }
-    Ok(years)
+    get_available_periods(conn, "substr(date, 1, 4)", assistant, scope)
 }
 
-pub fn get_usage_entries_by_year(
+pub(crate) fn get_usage_entries_by_year(
     conn: &rusqlite::Connection,
     year: &str,
     assistant: &str,
+    scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(conn, DateMatch::Prefix(&format!("{year}-%")), assistant)?;
+    let rows = query_usage_entries(
+        conn,
+        DateMatch::Prefix(&format!("{year}-%")),
+        assistant,
+        scope,
+    )?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -10460,13 +10470,14 @@ pub fn get_usage_entries_by_year(
 }
 
 /// 取得 `start` 至 `end`（含）之間的使用記錄，兩者皆為 `YYYY-MM-DD`。
-pub fn get_usage_entries_by_range(
+pub(crate) fn get_usage_entries_by_range(
     conn: &rusqlite::Connection,
     start: &str,
     end: &str,
     assistant: &str,
+    scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(conn, DateMatch::Range(start, end), assistant)?;
+    let rows = query_usage_entries(conn, DateMatch::Range(start, end), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -12365,8 +12376,10 @@ mod tests {
         .unwrap();
 
         let day_entries = get_usage_entries_by_date(&conn, "2026-07-10", "claude").unwrap();
-        let month_entries = get_usage_entries_by_month(&conn, "2026-07", "claude").unwrap();
-        let year_entries = get_usage_entries_by_year(&conn, "2026", "claude").unwrap();
+        let month_entries =
+            get_usage_entries_by_month(&conn, "2026-07", "claude", &DeviceScope::Local).unwrap();
+        let year_entries =
+            get_usage_entries_by_year(&conn, "2026", "claude", &DeviceScope::Local).unwrap();
         let turn_entries =
             get_session_turns_token_stats(&conn, "claude", "claude-cache-write-ttl", None, None)
                 .unwrap();
@@ -26489,7 +26502,8 @@ mod tests {
             Some(0.00024)
         );
 
-        let month_rows = get_usage_entries_by_month(&conn, "2024-03", "grok").unwrap();
+        let month_rows =
+            get_usage_entries_by_month(&conn, "2024-03", "grok", &DeviceScope::Local).unwrap();
         assert_eq!(
             month_rows[0]
                 .entry
@@ -26499,7 +26513,8 @@ mod tests {
             Some(0.00024)
         );
 
-        let year_rows = get_usage_entries_by_year(&conn, "2024", "grok").unwrap();
+        let year_rows =
+            get_usage_entries_by_year(&conn, "2024", "grok", &DeviceScope::Local).unwrap();
         assert_eq!(
             year_rows[0]
                 .entry

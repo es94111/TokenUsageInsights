@@ -3667,3 +3667,59 @@ mark.search-highlight {
     display: none;
   }
 }
+
+/* 各電腦的用量小計 */
+.device-usage {
+  display: grid;
+  gap: var(--space-3);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.device-usage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 2px 8px;
+  font-size: 12px;
+}
+
+.device-usage-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-usage-tokens {
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.device-usage-detail {
+  grid-column: 1 / -1;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.device-usage-bar {
+  grid-column: 1 / -1;
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: var(--glass-border);
+}
+
+.device-usage-bar > span {
+  display: block;
+  height: 100%;
+  background: var(--accent-cyan);
+}
+
+.device-badge {
+  max-width: 160px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

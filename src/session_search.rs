@@ -99,14 +99,21 @@ pub(crate) fn search_user_prompts(
     assistant: &str,
     date: &str,
     normalized_query: &str,
+    scope: &crate::sync::DeviceScope,
 ) -> Result<SessionSearchResponse, String> {
     let conn = db::get_db_conn()?;
-    let entries = db::get_usage_entries_by_date(&conn, date, assistant)?;
+    let entries = db::get_usage_entries_by_date_in_scope(&conn, date, assistant, scope)?;
     let sessions = build_searchable_sessions(&entries);
 
     let mut matches = Vec::new();
     let mut unavailable_sessions = 0;
     for session in sessions {
+        // 其他電腦的對話內容沒有同步，不可拿本機同名的檔案來比對。
+        if crate::sync::remote_device_id(session.source_dir_key.as_deref()).is_some() {
+            unavailable_sessions += 1;
+            continue;
+        }
+
         // 不在此以檔名字元集（is_safe_session_id）前置過濾 session id：匯入端
         // 接受的 id（如 Codex 子層 `vendor:child`）是合法身分、詳情頁開得了，
         // 前置過濾會讓同列被計入 unavailable 且 transcript 永不被文字搜尋
@@ -1300,8 +1307,9 @@ mod tests {
         }
         drop(conn);
 
-        let response = super::search_user_prompts("codex", "2026-10-04", "needle-prompt")
-            .expect("搜尋必須成功");
+        let response =
+            super::search_user_prompts("codex", "2026-10-04", "needle-prompt", &Default::default())
+                .expect("搜尋必須成功");
         assert_eq!(
             response.unavailable_sessions, 0,
             "匯入端合法 id 不得被計入無法搜尋"
@@ -1404,8 +1412,9 @@ mod tests {
         );
         drop(conn);
 
-        let response = super::search_user_prompts("all", "2026-10-04", "escape-needle")
-            .expect("穿越 id 不得讓搜尋 panic");
+        let response =
+            super::search_user_prompts("all", "2026-10-04", "escape-needle", &Default::default())
+                .expect("穿越 id 不得讓搜尋 panic");
         assert_eq!(
             response.unavailable_sessions, 2,
             "穿越 id／root 外 transcript 必須被計入無法搜尋"

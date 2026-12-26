@@ -22,6 +22,7 @@ const HELP_TEXT: &str = r#"用法:
   import      匯入 JSON 檔內的所有資料（每筆資料依 timestamp 決定日期）
   sources     唯讀診斷：列出各 Agent 的來源根目錄、筆數與是否仍在設定中
   reset       重置本機快取（cache / rows / all 三種模式）
+  sync        透過共用資料夾與其他電腦交換使用量，詳見 sync --help
 
 更新:
   token-usage-insights update [參數]
@@ -294,6 +295,7 @@ pub(crate) async fn run(args: &[String]) -> Option<i32> {
         "import" => run_import(&subcmd_args[1..]).await,
         "sources" => run_sources(&subcmd_args[1..]),
         "reset" => run_reset(&subcmd_args[1..]),
+        "sync" => crate::sync::cli::run(&subcmd_args[1..]),
         "update" | "--update" | "-u" => run_update_cli(&subcmd_args[1..]).await,
         "-V" | "--version" | "version" => {
             println!("token-usage-insights {}", env!("CARGO_PKG_VERSION"));

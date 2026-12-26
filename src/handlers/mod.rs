@@ -4,16 +4,19 @@ use crate::{
         summarize_session_usage, AgentBreakdown, AgentPeriodUsage, DaySummary, MonthlyModelSummary,
         MonthlyProjectSummary,
     },
+    sync::report::DeviceUsage,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap};
 
 pub mod daily;
+pub mod devices;
 pub mod misc;
 pub mod monthly;
 pub mod yearly;
 
 pub use daily::*;
+pub use devices::*;
 pub use misc::*;
 pub use monthly::*;
 pub use yearly::*;
@@ -107,6 +110,8 @@ pub struct SessionSummary {
     pub assistant_type: String,
     pub source_kind: String,
     pub source_dir_key: Option<String>,
+    /// 其他電腦的 ID；本機的 Session 為 `None`。
+    pub device_id: Option<String>,
     pub cwd: String,
     pub model: String,
     pub total_tokens: u64,
@@ -141,6 +146,7 @@ pub struct UsageDetailsResponse {
     pub sessions: Vec<SessionSummary>,
     pub raw_entries: Vec<RawUsageEntry>,
     pub models: Vec<MonthlyModelSummary>,
+    pub(crate) devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -163,6 +169,8 @@ pub struct ModelSessionDetail {
     pub assistant_type: String,
     pub source_kind: String,
     pub source_dir_key: Option<String>,
+    /// 其他電腦的 ID；本機的 Session 為 `None`。
+    pub device_id: Option<String>,
     pub date: Option<String>,
     pub timestamp: String,
     pub cwd: String,
@@ -207,6 +215,7 @@ pub struct MonthlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub(crate) devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -230,6 +239,7 @@ pub struct YearlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub(crate) devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -409,7 +419,10 @@ mod tests {
         drop(conn);
 
         let yearly = |assistant: &str| {
-            super::get_yearly_details(Path((assistant.to_string(), "2026".to_string())))
+            super::get_yearly_details(
+                Path((assistant.to_string(), "2026".to_string())),
+                Query(super::DeviceQuery::default()),
+            )
         };
         let (status, all) = response_json(yearly("ALL").await.into_response()).await;
         assert_eq!(status, 200);
@@ -450,9 +463,12 @@ mod tests {
         assert_eq!(months[1]["agents"].as_object().unwrap().len(), 1);
 
         let (status, monthly) = response_json(
-            super::get_monthly_details(Path(("all".to_string(), "2026-07".to_string())))
-                .await
-                .into_response(),
+            super::get_monthly_details(
+                Path(("all".to_string(), "2026-07".to_string())),
+                Query(super::DeviceQuery::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200);
@@ -465,11 +481,10 @@ mod tests {
         );
 
         let range = |start: &str, end: &str| {
-            super::get_range_details(Path((
-                "all".to_string(),
-                start.to_string(),
-                end.to_string(),
-            )))
+            super::get_range_details(
+                Path(("all".to_string(), start.to_string(), end.to_string())),
+                Query(super::DeviceQuery::default()),
+            )
         };
         let (status, ranged) =
             response_json(range("2026-07-01", "2026-07-31").await.into_response()).await;
@@ -491,9 +506,12 @@ mod tests {
         assert_eq!(status, 404);
 
         let (status, dates) = response_json(
-            super::get_available_dates(Path("all".to_string()))
-                .await
-                .into_response(),
+            super::get_available_dates(
+                Path("all".to_string()),
+                Query(super::DeviceQuery::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200);
@@ -503,9 +521,12 @@ mod tests {
         );
 
         let (status, daily) = response_json(
-            super::get_usage_details(Path(("all".to_string(), "2026-07-01".to_string())))
-                .await
-                .into_response(),
+            super::get_usage_details(
+                Path(("all".to_string(), "2026-07-01".to_string())),
+                Query(super::DeviceQuery::default()),
+            )
+            .await
+            .into_response(),
         )
         .await;
         assert_eq!(status, 200);

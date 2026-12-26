@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=43';
+import i18n from './i18n.js?v=44';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -9,6 +9,14 @@ import {
   getChartDataPointX,
   layoutSessionTrendCostLabels,
 } from './chart-utils.js?v=17';
+import {
+  ALL_DEVICES,
+  deviceUsageRows,
+  findDevice,
+  normalizeDeviceParam,
+  resolveSelectedDevice,
+  withDevice,
+} from './device-filter.js?v=1';
 import {
   buildSessionParentIndex,
   compareSessionRows,
@@ -303,6 +311,8 @@ function updateUrlParams() {
   url.searchParams.delete('end');
   url.searchParams.delete('dir');
   url.searchParams.delete('chart');
+  url.searchParams.delete('device');
+  if (currentDevice !== ALL_DEVICES) url.searchParams.set('device', currentDevice);
 
   if (activeTab === 'daily') {
     const dateSelect = document.getElementById('date-select');
@@ -340,6 +350,11 @@ const urlParams = new URLSearchParams(window.location.search);
 const urlAgent = urlParams.get('agent');
 const savedAgent = isSelectableAssistant(urlAgent) ? urlAgent : getCookie('selected_agent');
 let currentAssistant = isSelectableAssistant(savedAgent) ? normalizeAssistant(savedAgent) : 'antigravity';
+
+// 電腦清單在有其他電腦的資料之前是空的，此時整個篩選區塊不顯示。
+let devices = [];
+let currentDevice = normalizeDeviceParam(urlParams.get('device'));
+let currentDeviceUsage = [];
 
 const urlTab = urlParams.get('tab');
 const savedTab = ['daily', 'monthly', 'yearly', 'range'].includes(urlTab) ? urlTab : getCookie('active_tab');
@@ -1046,6 +1061,7 @@ function initApp() {
       currentLang = languagePreference === 'auto' ? detectBrowserLocale() : languagePreference;
       localStorage.setItem('lang', languagePreference);
       updateLanguageUI();
+      renderDeviceFilter();
       
       if (latestAllAgentSetupInfo && isSetupModalOpen() && isAllAssistantsScope(setupModalAssistant)) {
         renderAllAgentSourceList(latestAllAgentSetupInfo);
@@ -1064,6 +1080,11 @@ function initApp() {
       }
     });
   }
+
+  document.getElementById('device-select')?.addEventListener('change', event => {
+    void selectDevice(event.target.value);
+  });
+  void loadDevices();
 
   // 載入日期清單
   fetchDates();
@@ -1398,6 +1419,7 @@ function initApp() {
           await fetchDates();
           await fetchMonths();
           await fetchYears();
+          await loadDevices();
         } else {
           let errMsg = res.statusText;
           try {
@@ -1803,10 +1825,110 @@ function stopLiveRefresh() {
   if (progressBar) progressBar.style.width = '0%';
 }
 
+// =========================================================================
+// 電腦篩選
+// =========================================================================
+async function loadDevices() {
+  let changed = false;
+  try {
+    const response = await fetch('/api/devices', { cache: 'no-store' });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const payload = await response.json();
+    const latest = Array.isArray(payload.devices) ? payload.devices : [];
+    changed = JSON.stringify(latest) !== JSON.stringify(devices);
+    devices = latest;
+  } catch (error) {
+    // 清單暫時讀不到時保留原本的篩選，不要讓畫面突然跳回全部電腦。
+    console.error('載入電腦清單失敗:', error);
+    return;
+  }
+  if (currentDevice !== ALL_DEVICES && !resolveSelectedDevice(devices, currentDevice)) {
+    await selectDevice(ALL_DEVICES);
+    return;
+  }
+  if (!changed) return;
+  renderDeviceFilter();
+  // 開機時資料可能先於電腦清單抵達，補上列表中的電腦標籤。
+  if (activeTab === 'daily' && currentUsageData) sortAndRenderSessionTable();
+}
+
+async function selectDevice(value) {
+  currentDevice = normalizeDeviceParam(value);
+  currentDeviceUsage = [];
+  // 作廢還在路上的請求，否則較慢的舊回應會把別台電腦的數字畫在新選的電腦底下。
+  dailyRequestSeq += 1;
+  monthlyRequestSeq += 1;
+  yearlyRequestSeq += 1;
+  rangeRequestSeq += 1;
+  monthlyInFlightTarget = null;
+  yearlyInFlightTarget = null;
+  rangeInFlightTarget = null;
+  renderDeviceFilter();
+  updateUrlParams();
+  isEmptyState = false;
+  currentUsageData = null;
+  currentMonthlyData = null;
+  currentYearlyData = null;
+  modelSessionDetailsCache.clear();
+  resetMiniStats();
+  showViewLoading(true);
+  await fetchDates(null, true, currentAssistant);
+  await fetchMonths(null, currentAssistant, true);
+  await fetchYears(null, currentAssistant, true);
+  if (activeTab === 'range') await loadRangeData(currentAssistant);
+}
+
+function renderDeviceFilter() {
+  const section = document.getElementById('device-section');
+  const select = document.getElementById('device-select');
+  if (!section || !select) return;
+  section.classList.toggle('hidden', devices.length === 0);
+
+  const allOption = new Option(t('device_filter_all'), ALL_DEVICES);
+  select.replaceChildren(allOption, ...devices.map(device => {
+    const label = device.is_local ? `${device.name}（${t('device_local_tag')}）` : device.name;
+    const option = new Option(label, device.id);
+    if (device.published_at) {
+      option.title = t('device_last_published')
+        .replace('{time}', formatLocalTime(device.published_at, true));
+    }
+    return option;
+  }));
+  select.value = resolveSelectedDevice(devices, currentDevice)?.id || ALL_DEVICES;
+  renderDeviceUsage(currentDeviceUsage);
+}
+
+function renderDeviceUsage(usage) {
+  currentDeviceUsage = Array.isArray(usage) ? usage : [];
+  const list = document.getElementById('device-usage');
+  if (!list) return;
+  // 只看一台時，主畫面的總計就是那台的數字，不必再列一次。
+  const rows = currentDevice === ALL_DEVICES ? deviceUsageRows(devices, currentDeviceUsage) : [];
+  list.classList.toggle('hidden', rows.length === 0);
+  list.innerHTML = rows.map(row => `
+    <li class="device-usage-row">
+      <span class="device-usage-name" title="${escapeHtml(row.name)}">${escapeHtml(row.name)}</span>
+      <span class="device-usage-tokens">${escapeHtml(formatToken(row.tokens))}</span>
+      <span class="device-usage-bar" aria-hidden="true"><span style="width: ${row.percent.toFixed(1)}%;"></span></span>
+      <span class="device-usage-detail">${escapeHtml(formatCost(row.cost))} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
+    </li>
+  `).join('');
+}
+
+function getDeviceBadge(session) {
+  if (devices.length === 0 || currentDevice !== ALL_DEVICES) return '';
+  const name = findDevice(devices, session.device_id)?.name;
+  return name
+    ? `<span class="badge source-badge device-badge" title="${escapeHtml(`${t('device_filter_title')}: ${name}`)}">${escapeHtml(name)}</span>`
+    : '';
+}
+
 async function refreshLiveData() {
   try {
+    // 從未同步過就不必每次刷新都多問一次；新增的電腦在按「同步」或重新整理後出現。
+    if (devices.length > 0) void loadDevices();
     const todayStr = getUtcDateString();
-    const res = await fetch(`/api/${currentAssistant}/dates`);
+    const res = await fetch(withDevice(`/api/${currentAssistant}/dates`, currentDevice));
     const data = await res.json();
     availableDates = data.dates || [];
     
@@ -1840,10 +1962,11 @@ async function refreshLiveData() {
 async function fetchDates(selectedDate = null, keepDate = false, assistant = currentAssistant) {
   try {
     const resolvedAssistant = normalizeAssistant(assistant);
-    const res = await fetch(`/api/${resolvedAssistant}/dates`);
+    const requestedDevice = currentDevice;
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/dates`, requestedDevice));
     const data = await res.json();
 
-    if (currentAssistant !== resolvedAssistant) return;
+    if (currentAssistant !== resolvedAssistant || currentDevice !== requestedDevice) return;
     
     const dateSelect = document.getElementById('date-select');
     const todayStr = getUtcDateString();
@@ -1859,6 +1982,7 @@ async function fetchDates(selectedDate = null, keepDate = false, assistant = cur
         dateSelect.max = todayStr;
       }
       toggleEmptyState(true, resolvedAssistant);
+      renderDeviceUsage([]);
       return;
     }
 
@@ -1971,11 +2095,12 @@ async function loadUsageData(date, assistant = currentAssistant) {
   try {
     setTitleMarkup('sync', date);
 
-    const res = await fetch(`/api/${resolvedAssistant}/usage/${date}`);
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/usage/${date}`, currentDevice));
     if (!isCurrent()) return;
     if (res.status === 404) {
       // 顯示「此 Agent 當日無資料」提示畫面，不改變日期
       showNoDataForDate(date, resolvedAssistant);
+      renderDeviceUsage([]);
       await updateCodexRateLimit();
       return;
     }
@@ -1984,6 +2109,7 @@ async function loadUsageData(date, assistant = currentAssistant) {
     if (!isCurrent()) return;
     toggleEmptyState(false, resolvedAssistant);
     renderDashboard(data);
+    renderDeviceUsage(data.devices);
     await updateCodexRateLimit();
 
   } catch (err) {
@@ -2022,6 +2148,11 @@ function getUsageExportFilename(payload) {
 
 async function exportCurrentUsageDay() {
   if (isAllAssistantsScope() || activeTab === 'range') return;
+  const selectedDevice = resolveSelectedDevice(devices, currentDevice);
+  if (selectedDevice && !selectedDevice.is_local) {
+    showNotification(t('device_export_local_only'), 'info');
+    return;
+  }
   const period = getCurrentUsagePeriod();
   const btnExport = document.getElementById('btn-export-usage-day');
   if (btnExport) btnExport.classList.add('loading');
@@ -4636,7 +4767,7 @@ async function executeSessionPromptSearch(query, searchContext, { background = f
 
   try {
     const response = await fetch(
-      `/api/${encodeURIComponent(currentAssistant)}/usage/${encodeURIComponent(date)}/session-search?${params}`,
+      withDevice(`/api/${encodeURIComponent(currentAssistant)}/usage/${encodeURIComponent(date)}/session-search?${params}`, currentDevice),
       { signal: controller.signal }
     );
     if (!response.ok) {
@@ -4930,6 +5061,7 @@ function renderSessionTable(sessions) {
       assistantBadge = `<span class="badge" style="${meta.badgeStyle}">${getAssistantLogoHtml(s.assistant_type)} ${meta.shortLabel}</span>`;
     }
     const sourceBadge = getSessionSourceBadge(s);
+    const deviceBadge = getDeviceBadge(s);
     const nameSourceBadge = s.assistant_type === 'cursor' ? '' : sourceBadge;
     const modelSourceBadge = s.assistant_type === 'cursor' ? sourceBadge : '';
 
@@ -4951,6 +5083,7 @@ function renderSessionTable(sessions) {
           <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 3px;">
             <span class="badge subagent-badge" title="${escapeHtml(t('subagent_parent_label'))}: ${escapeHtml(s.parentName || '')}">${escapeHtml(t('subagent_label'))}</span>
             ${nameSourceBadge}
+            ${deviceBadge}
             ${nickname ? `<span class="badge agent-nickname-badge" title="${escapeHtml(t('assistant_nickname_label'))}: ${escapeHtml(nickname)}">${escapeHtml(nickname)}</span>` : ''}
             ${semanticRole ? `<span class="badge agent-role-badge" title="${escapeHtml(t('assistant_role_label'))}: ${escapeHtml(semanticRole)}">${escapeHtml(semanticRole)}</span>` : ''}
           </div>
@@ -4963,6 +5096,7 @@ function renderSessionTable(sessions) {
         <div class="session-name-wrapper">
           <button type="button" class="session-name-text" aria-haspopup="dialog" title="${escapeHtml(s.session_name || s.session_id)}">${escapeHtml(s.session_name || s.session_id)}</button>
           ${nameSourceBadge}
+          ${deviceBadge}
           <span class="session-id-sub">${escapeHtml(String(s.session_id))}</span>
         </div>
       `;
@@ -5138,6 +5272,11 @@ async function openSessionTimeline(session, trigger = document.activeElement, op
     if (response.status === 404) {
       const error = await response.json().catch(() => ({}));
       if (request.signal.aborted) return;
+      if (error.reason === 'remote_device') {
+        const device = error.device_name || t('device_unknown');
+        setSessionChatStatus(t('drawer_remote_device').replace('{device}', device), 'empty');
+        return;
+      }
       const reasonMessage = {
         no_events_yet: 'drawer_no_events_yet',
         file_missing: 'drawer_file_missing',
@@ -5752,10 +5891,11 @@ function escapeHtml(unsafe) {
 async function fetchMonths(selectedMonth = null, assistant = currentAssistant, keepMonth = false) {
   try {
     const resolvedAssistant = normalizeAssistant(assistant);
-    const res = await fetch(`/api/${resolvedAssistant}/months`);
+    const requestedDevice = currentDevice;
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/months`, requestedDevice));
     const data = await res.json();
 
-    if (currentAssistant !== resolvedAssistant) return;
+    if (currentAssistant !== resolvedAssistant || currentDevice !== requestedDevice) return;
     
     const monthSelect = document.getElementById('month-select');
     if (!monthSelect) return;
@@ -5825,10 +5965,11 @@ async function reloadMonthlyData() {
 async function fetchYears(selectedYear = null, assistant = currentAssistant, keepYear = false) {
   try {
     const resolvedAssistant = normalizeAssistant(assistant);
-    const res = await fetch(`/api/${resolvedAssistant}/years`);
+    const requestedDevice = currentDevice;
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/years`, requestedDevice));
     const data = await res.json();
 
-    if (currentAssistant !== resolvedAssistant) return;
+    if (currentAssistant !== resolvedAssistant || currentDevice !== requestedDevice) return;
     
     const yearSelect = document.getElementById('year-select');
     if (!yearSelect) return;
@@ -5913,10 +6054,11 @@ async function loadYearlyData(year, assistant = currentAssistant) {
   try {
     setTitleMarkup('sync', year);
 
-    const res = await fetch(`/api/${resolvedAssistant}/yearly/${year}`);
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/yearly/${year}`, currentDevice));
     if (!isCurrent()) return;
     if (res.status === 404) {
       showNoDataForYear(year, resolvedAssistant);
+      renderDeviceUsage([]);
       return;
     }
     
@@ -5925,6 +6067,7 @@ async function loadYearlyData(year, assistant = currentAssistant) {
     modelSessionDetailsCache.clear();
     toggleEmptyState(false, resolvedAssistant);
     renderYearlyDashboard(data);
+    renderDeviceUsage(data.devices);
 
   } catch (err) {
     console.error('載入年份彙整失敗:', err);
@@ -6274,7 +6417,7 @@ function normalizedModelMode(mode) {
 }
 
 function modelSessionCacheKey(period, model, mode) {
-  return [currentAssistant, period, model, normalizedModelMode(mode)].join('\u0000');
+  return [currentAssistant, currentDevice, period, model, normalizedModelMode(mode)].join('\u0000');
 }
 
 async function fetchModelSessions(period, model, mode) {
@@ -6286,7 +6429,7 @@ async function fetchModelSessions(period, model, mode) {
 
   const params = new URLSearchParams({ period, model, mode: normalizedMode });
   const response = await fetch(
-    `/api/${encodeURIComponent(currentAssistant)}/model-sessions?${params.toString()}`
+    withDevice(`/api/${encodeURIComponent(currentAssistant)}/model-sessions?${params.toString()}`, currentDevice)
   );
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
@@ -6372,6 +6515,7 @@ function renderModelSessionDrilldown(sessions) {
                           <span class="model-session-name">${escapeHtml(name)}</span>
                           ${getAllScopeAgentBadge(session.assistant_type)}
                           ${getSessionSourceBadge(session)}
+                          ${getDeviceBadge(session)}
                         </span>
                         <span class="model-session-cwd" title="${escapeHtml(cwd)}">${escapeHtml(cwd)}</span>
                       </span>
@@ -6853,10 +6997,11 @@ async function loadRangeData(assistant = currentAssistant) {
   try {
     setTitleMarkup('sync', escapeHtml(label));
 
-    const res = await fetch(`/api/${resolvedAssistant}/range/${start}/${end}`);
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/range/${start}/${end}`, currentDevice));
     if (!isCurrent()) return false;
     if (res.status === 404) {
       showNoDataForMonth(label, resolvedAssistant);
+      renderDeviceUsage([]);
       return true;
     }
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -6867,6 +7012,7 @@ async function loadRangeData(assistant = currentAssistant) {
     toggleEmptyState(false, resolvedAssistant);
     applyMonthlyViewMode('range');
     renderMonthlyDashboard(data);
+    renderDeviceUsage(data.devices);
     updated = true;
   } catch (err) {
     console.error('載入區間彙整失敗:', err);
@@ -6900,10 +7046,11 @@ async function loadMonthlyData(month, assistant = currentAssistant) {
   try {
     setTitleMarkup('sync', month);
 
-    const res = await fetch(`/api/${resolvedAssistant}/monthly/${month}`);
+    const res = await fetch(withDevice(`/api/${resolvedAssistant}/monthly/${month}`, currentDevice));
     if (!isCurrent()) return;
     if (res.status === 404) {
       showNoDataForMonth(month, resolvedAssistant);
+      renderDeviceUsage([]);
       return;
     }
     
@@ -6912,6 +7059,7 @@ async function loadMonthlyData(month, assistant = currentAssistant) {
     modelSessionDetailsCache.clear();
     toggleEmptyState(false, resolvedAssistant);
     renderMonthlyDashboard(data);
+    renderDeviceUsage(data.devices);
 
   } catch (err) {
     console.error('載入月份彙整失敗:', err);

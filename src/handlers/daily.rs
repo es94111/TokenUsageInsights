@@ -16,6 +16,7 @@ use crate::reporting::{
 use crate::session_details::load_session_details;
 use crate::session_search;
 use crate::statusline_command::statusline_command;
+use crate::sync::{remote_device_id, report::usage_by_device};
 
 #[cfg(test)]
 use crate::db::TokenStats;
@@ -94,6 +95,7 @@ fn aggregate_usage_details(
             assistant_type: identity.assistant_type.clone(),
             source_kind: identity.source_kind.clone(),
             source_dir_key: identity.source_dir_key.clone(),
+            device_id: remote_device_id(identity.source_dir_key.as_deref()).map(str::to_string),
             cwd: last_entry.cwd.clone().unwrap_or_default(),
             model: session_usage.display_model,
             total_tokens: session_usage.usage.total_tokens,
@@ -148,7 +150,10 @@ pub struct SessionDetailsQuery {
     parent_session_id: Option<String>,
 }
 
-pub async fn get_available_dates(Path(assistant): Path<String>) -> impl IntoResponse {
+pub async fn get_available_dates(
+    Path(assistant): Path<String>,
+    Query(device): Query<DeviceQuery>,
+) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
         return (
@@ -157,10 +162,20 @@ pub async fn get_available_dates(Path(assistant): Path<String>) -> impl IntoResp
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let res: Result<Vec<String>, String> = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        db::get_available_dates(&conn, &assistant)
+        db::get_available_dates_in_scope(&conn, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -425,6 +440,7 @@ pub async fn get_setup_info(Path(assistant): Path<String>) -> impl IntoResponse 
 /// API 3: 獲取指定日期的 Token 使用詳情與會話列表
 pub async fn get_usage_details(
     Path((assistant, date)): Path<(String, String)>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -434,6 +450,16 @@ pub async fn get_usage_details(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let assistant_clone = assistant.clone();
     let date_clone = date.clone();
@@ -441,7 +467,7 @@ pub async fn get_usage_details(
     let entries_res: Result<Vec<crate::db::UsageDayRecordWithAssistant>, String> =
         tokio::task::spawn_blocking(move || {
             let conn = db::get_db_conn()?;
-            db::get_usage_entries_by_date(&conn, &date_clone, &assistant_clone)
+            db::get_usage_entries_by_date_in_scope(&conn, &date_clone, &assistant_clone, &scope)
         })
         .await
         .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -468,6 +494,12 @@ pub async fn get_usage_details(
     let pricing_rules = load_prepared_pricing_rules();
     let (summary, sessions_summary, entries, models) =
         aggregate_usage_details(&entries_with_type, &pricing_rules);
+    let devices = usage_by_device(
+        entries_with_type
+            .iter()
+            .map(|row| (&row.record.entry, row.assistant_type.as_str())),
+        &pricing_rules,
+    );
 
     Json(UsageDetailsResponse {
         date,
@@ -479,6 +511,7 @@ pub async fn get_usage_details(
         sessions: sessions_summary,
         raw_entries: entries,
         models,
+        devices,
     })
     .into_response()
 }
@@ -487,6 +520,7 @@ pub async fn get_usage_details(
 pub async fn search_sessions_by_user_prompt(
     Path((assistant, date)): Path<(String, String)>,
     Query(params): Query<SessionSearchQuery>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -496,6 +530,16 @@ pub async fn search_sessions_by_user_prompt(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let query = params.q.trim();
     if query.is_empty() {
@@ -515,7 +559,7 @@ pub async fn search_sessions_by_user_prompt(
 
     let normalized_query = query.to_lowercase();
     let search_result = tokio::task::spawn_blocking(move || {
-        session_search::search_user_prompts(&assistant, &date, &normalized_query)
+        session_search::search_user_prompts(&assistant, &date, &normalized_query, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -653,6 +697,29 @@ fn is_safe_source_dir_key(key: &str) -> bool {
     !key.is_empty() && key.len() <= 512 && key.chars().all(|c| c.is_ascii_hexdigit())
 }
 
+/// 其他電腦只同步用量，對話內容留在原本那台；告訴使用者該去哪裡看。
+async fn remote_session_response(device_id: String) -> axum::response::Response {
+    let device_name = tokio::task::spawn_blocking(move || {
+        let conn = db::get_db_conn()?;
+        let devices = crate::sync::store::list_devices(&conn)?;
+        Ok::<_, String>(devices.into_iter().find(|device| device.id == device_id))
+    })
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten()
+    .map(|device| device.name);
+    (
+        StatusCode::NOT_FOUND,
+        Json(serde_json::json!({
+            "error": "這段對話存在另一台電腦，只能在那台電腦上查看。",
+            "reason": "remote_device",
+            "device_name": device_name,
+        })),
+    )
+        .into_response()
+}
+
 pub async fn get_session_details(
     Path((assistant, session_id)): Path<(String, String)>,
     Query(query): Query<SessionDetailsQuery>,
@@ -678,6 +745,9 @@ pub async fn get_session_details(
             Json(serde_json::json!({ "error": "source_kind 格式不正確。" })),
         )
             .into_response();
+    }
+    if let Some(device_id) = remote_device_id(query.source_dir_key.as_deref()) {
+        return remote_session_response(device_id.to_string()).await;
     }
     if query
         .source_dir_key
@@ -1483,10 +1553,12 @@ mod tests {
         }
         drop(conn);
 
-        let response =
-            super::get_usage_details(Path(("all".to_string(), "2026-07-10".to_string())))
-                .await
-                .into_response();
+        let response = super::get_usage_details(
+            Path(("all".to_string(), "2026-07-10".to_string())),
+            Query(DeviceQuery::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status().as_u16(), 200);
         let body = response_json(response).await;
 
@@ -1583,10 +1655,12 @@ mod tests {
         drop(conn);
 
         // 症狀面：清單／摘要看得到 vendor:parent 的列。
-        let response =
-            super::get_usage_details(Path(("codex".to_string(), "2026-10-04".to_string())))
-                .await
-                .into_response();
+        let response = super::get_usage_details(
+            Path(("codex".to_string(), "2026-10-04".to_string())),
+            Query(DeviceQuery::default()),
+        )
+        .await
+        .into_response();
         assert_eq!(response.status().as_u16(), 200);
         let body = response_json(response).await;
         let child = body["sessions"]

@@ -36,6 +36,7 @@ mod session_files;
 mod session_identity;
 mod session_search;
 mod statusline_command;
+mod sync;
 mod timeline;
 mod updater;
 mod vscode;
@@ -380,6 +381,7 @@ async fn main() {
     // 建立 Axum 路由，支援帶助理前綴的 API 及 fallback 相容 API
     let app = Router::new()
         .route("/api/version", get(get_app_version))
+        .route("/api/devices", get(get_devices))
         // 帶 :assistant 變數的路由
         .route("/api/:assistant/dates", get(get_available_dates))
         .route("/api/:assistant/setup-info", get(get_setup_info))

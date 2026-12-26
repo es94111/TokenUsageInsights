@@ -14,6 +14,8 @@
 
 ### 1. 一行啟動或安裝看板
 
+> 這是加入多台電腦同步的個人版本。`npx token-usage-insights` 安裝的是上游版本，沒有 `sync` 功能。下列安裝腳本會從 `es94111/TokenUsageInsights` 的 GitHub Releases 下載；發布第一個版本之前，請先[從原始碼建置](#開發指令)。
+
 已安裝 Node.js 18.18 或更新版本時，可直接執行，不會建立全域 npm 命令：
 
 ```bash
@@ -25,13 +27,13 @@ npx --yes token-usage-insights
 Linux / macOS：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.sh | bash && "$HOME/.local/bin/token-usage-insights"
+curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash && "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell：
 
 ```powershell
-irm https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.ps1 | iex; & "$HOME\bin\token-usage-insights.cmd"
+irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 | iex; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 `npx` 與安裝腳本都會下載目前平台的已編譯版本，不需要 Rust、Cargo、WSL 或手動解壓縮。指令執行後，看板會在本機執行。從互動式終端機手動啟動時，程式會在連接埠監聽成功後，自動使用作業系統的預設瀏覽器開啟看板；以 systemd、launchd 或 Windows 背景 runner 執行服務時不會開啟瀏覽器。
@@ -540,6 +542,7 @@ cargo build --release --bin token-usage-insights
 ./target/release/token-usage-insights import --help
 ./target/release/token-usage-insights sources --help
 ./target/release/token-usage-insights reset --help
+./target/release/token-usage-insights sync --help
 
 # 檢查是否有新版本（注意：開發與原始碼目錄受安全防護限制僅支援 --check；直接執行更新會回報安全保護拒絕並退出，正式原地更新請於安裝後使用 token-usage-insights update）
 ./target/release/token-usage-insights update --check
@@ -554,6 +557,34 @@ cargo build --release --bin token-usage-insights
 - `records`（每筆會有 `import_source_id`）
 
 `import_source_id` 會與 `assistant_type` 一起做唯一鍵，重複匯入同一筆會被判為重複並自動跳過，不會重複寫入資料庫。
+
+### 多台電腦同步（`sync`）
+
+每台電腦把自己的用量寫到同一個共用資料夾（例如雲端硬碟），再讀取其他電腦的檔案。讀取後，看板側欄會出現「電腦」篩選、各台小計，每個 Session 也會標示來自哪一台。
+
+```bash
+# 每台電腦各執行一次：取一個看得懂的名稱
+token-usage-insights sync rename "實驗室 Windows"
+
+# 送出這台的用量，再讀取其他電腦的用量
+token-usage-insights sync publish --dir "<共用資料夾>"
+token-usage-insights sync pull --dir "<共用資料夾>"
+
+# 列出所有電腦
+token-usage-insights sync devices
+```
+
+- **會送出**：時間、Agent、模型、Token 數、費用、Session ID 與標題。多數 Agent 以第一句提示詞的前 100 字當標題，這段文字會出現在共用資料夾。
+- **不送出**：其餘對話內容、工作目錄、檔案路徑，以及從其他檔案匯入的用量。
+- **不要把 `token_usage_insights.db` 放進雲端硬碟**。交換用的檔案在 `<共用資料夾>/token-usage-insights/v1/devices/<電腦 ID>/`，每台電腦只會寫自己的目錄。
+- **檔案還沒下載完**：沿用上次的資料，下次 `pull` 再更新。檔案不見不會被當成刪除。
+- **同一段對話被複製到兩台**：合併成一段計算，完全相同的紀錄只算一次。正在看的這台有這段對話就算在這台，否則算在較早加入的電腦。
+- **資料突然變少**：任何月份的筆數少於上次一半，且合計少掉 20 筆以上時會停止發布，避免洗掉其他電腦上的歷史。確認無誤再加上 `--force`。
+- 電腦 ID 存在資料目錄的 `device.json`。不要把這個檔案複製到另一台電腦。
+- 其他電腦的對話內容只能在原本那台查看。看板的匯出按鈕只包含這台電腦的資料。
+- 費用由正在看的這台電腦計算。各台的價格設定不同時，同一筆用量顯示的金額可能不同。
+
+目前需要手動執行 `publish` 與 `pull`。
 
 ### 來源診斷與快取重置（`sources` / `reset`）
 
@@ -655,6 +686,8 @@ docker/tui-docker.sh up bob 'https://<account>.blob.core.windows.net/<container>
 auto_update: true          # 是否在服務啟動時自動檢查並更新（可透過 --no-auto-update 或環境變數覆寫）
 update_check_interval: 1   # 自動檢查更新的間隔週期（天）
 ```
+
+自動更新從 `es94111/TokenUsageInsights` 的 GitHub Releases 取得，不會下載上游 `doggy8088/TokenUsageInsights` 的版本。
 
 更新設定的優先順序：命令列旗標（如 `--no-auto-update`） > 環境變數（如 `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE`） > `config.yaml` 設定檔 > 預設值。
 
@@ -766,7 +799,7 @@ $env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'
 ### Linux：一行安裝並啟用 systemd 使用者服務
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
+curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
 ```
 
 這會下載安裝版並立即啟用 `token-usage-insights.service`，不需要自行建置或修改 systemd 檔案。
@@ -774,7 +807,7 @@ curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/s
 ### macOS：一行安裝並啟用 launchd LaunchAgent
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
+curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
 ```
 
 這會將 `com.tokenusageinsights.plist` 安裝到 `~/Library/LaunchAgents/` 並立即載入；標準輸出與錯誤日誌位於 `~/Library/Logs/`。
@@ -782,7 +815,7 @@ curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/s
 ### Windows：一行安裝並啟用背景常駐服務（工作排程器）
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.ps1))) -Service
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1))) -Service
 ```
 
 這會透過 Windows 工作排程器（Task Scheduler）註冊專屬於目前使用者的 `TokenUsageInsights_<username>` 背景工作並立即啟動；使用者每次登入時均會自動於背景執行，標準輸出與錯誤日誌位於安裝目錄下的 `logs\`（預設為 `%LOCALAPPDATA%\TokenUsageInsights\logs\`）。
@@ -915,25 +948,25 @@ npx --yes token-usage-insights
 Linux / macOS：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.sh | bash
+curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash
 ```
 
 Linux（systemd user service）或 macOS（launchd LaunchAgent）如需同時安裝並啟用常駐服務：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
+curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
 ```
 
 Windows PowerShell：
 
 ```powershell
-irm https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.ps1 | iex
+irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 | iex
 ```
 
 Windows PowerShell 如需同時安裝並啟用常駐服務：
 
 ```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.ps1))) -Service
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1))) -Service
 ```
 
 安裝完成後即可執行（Linux/macOS 需確認 `bin_dir` 已加入 `PATH`；Windows 會建立 `.cmd` shim）：
@@ -962,7 +995,7 @@ token-usage-insights update --target-version v1.11.1
 Windows 若要自訂安裝位置、bin 目錄與埠號，需先下載腳本再帶參數執行（`iex` 管線不支援傳參數）：
 
 ```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/doggy8088/TokenUsageInsights/main/scripts/get.ps1 -OutFile get.ps1
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 -OutFile get.ps1
 .\get.ps1 -InstallDir 'D:\Apps\Token Usage Insights' -Port 3010
 ```
 
@@ -1178,7 +1211,7 @@ http://localhost:3010
 本節僅供需要修改或從原始碼建置專案的開發者使用；一般使用請採用前述一行安裝指令。
 
 ```bash
-git clone https://github.com/doggy8088/TokenUsageInsights.git
+git clone https://github.com/es94111/TokenUsageInsights.git
 cd TokenUsageInsights
 cargo fmt
 cargo test
