@@ -18,8 +18,8 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use token_usage_insights::{
-    browser, cli, config, db, handlers::*, paths, pricing, pricing_config, session_search, sync,
-    updater,
+    browser, cli, config, db, handlers::*, paths, prices, pricing, pricing_config, session_search,
+    sync, updater,
 };
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
@@ -463,12 +463,14 @@ async fn main() {
     println!("🌐 服務綁定位址: {bind_address}");
     announce_additional_sources();
     announce_pricing_config();
+    prices::feed::load_saved();
     let browser_url = browser_url_for_bind_address(bind_address);
     browser::announce_dashboard(&browser_url);
 
     // HTTP 先開始監聽；可能耗時的遷移與 transcript 同步在 blocking thread 執行。
     let usage_sync_task = spawn_usage_sync_task();
     let auto_sync = sync::auto::start();
+    let price_updates = prices::feed::spawn();
     let pid_guard = updater::create_server_pid_guard();
     if let updater::EnvironmentKind::StandardInstalled { install_dir, .. } =
         updater::detect_environment()
@@ -525,6 +527,8 @@ async fn main() {
     // HTTP 伺服器已停止服務，但背景日誌同步（含 spawn_blocking 中的 SQLite 寫入）可能仍在進行；
     // 必須等待其確實結束後才繼續停機或更新流程。`.server.pid` 刻意保留到此時才移除，
     // 讓更新程序與服務 runner 能以 PID 檔消失作為「停機與資料庫寫入皆已完成」的可觀察訊號
+    // 檔案以改名完成寫入，中途結束不會留下一半的內容。
+    price_updates.abort();
     usage_sync_task.shutdown().await;
     auto_sync.shutdown().await;
 

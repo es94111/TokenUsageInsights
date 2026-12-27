@@ -3,6 +3,7 @@
 //! 新價格只會新增一個時段，不會改到更早的用量。找不到價格的模型回報為未計價，
 //! 不套用名稱相近的模型，也不算成 0 元。
 
+pub mod feed;
 pub mod matcher;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
