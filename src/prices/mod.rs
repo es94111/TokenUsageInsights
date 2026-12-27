@@ -122,6 +122,68 @@ pub struct PriceBook {
     pub aliases: BTreeMap<String, String>,
 }
 
+/// 隨程式發行的價格檔；第一次下載之前與離線時使用。
+const BUNDLED: &str = include_str!("../../prices/v1.json");
+const SCHEMA: u32 = 1;
+
+impl PriceBook {
+    pub fn bundled() -> Self {
+        Self::parse(BUNDLED.as_bytes()).expect("隨程式發行的價格檔必須正確")
+    }
+
+    /// 內容不完整時整份拒絕，不使用其中一部分。
+    pub fn parse(content: &[u8]) -> Result<Self, String> {
+        #[derive(Deserialize)]
+        struct SchemaOnly {
+            schema: u32,
+        }
+
+        let describe = |error: serde_json::Error| format!("價格檔格式錯誤: {error}");
+        // 先只看版本：新版可能改了其他欄位，直接解析會被誤判成檔案損壞。
+        let SchemaOnly { schema } = serde_json::from_slice(content).map_err(describe)?;
+        if schema != SCHEMA {
+            return Err(format!("不支援的價格檔版本 {schema}，請更新程式"));
+        }
+        let book: Self = serde_json::from_slice(content).map_err(describe)?;
+        for (key, prices) in &book.models {
+            prices
+                .check()
+                .map_err(|reason| format!("{key}: {reason}"))?;
+        }
+        match book
+            .aliases
+            .iter()
+            .find(|(_, key)| !book.models.contains_key(*key))
+        {
+            Some((alias, key)) => Err(format!("別名 {alias} 指向不存在的 {key}")),
+            None => Ok(book),
+        }
+    }
+}
+
+impl ModelPrices {
+    fn check(&self) -> Result<(), &'static str> {
+        let in_order = self
+            .periods
+            .windows(2)
+            .all(|pair| pair[1].from.is_some() && pair[0].from < pair[1].from);
+        if self.periods.is_empty() || !in_order {
+            return Err("時段沒有依時間排列");
+        }
+        let has_base = |period: &Period| {
+            period.rates.iter().any(|rate| {
+                rate.mode == Mode::Standard
+                    && rate.min_prompt_tokens == 0
+                    && rate.weekday_hours_utc.is_empty()
+            })
+        };
+        if !self.periods.iter().all(has_base) {
+            return Err("缺少基本價格");
+        }
+        Ok(())
+    }
+}
+
 /// 四種 token 互不重疊。
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Tokens {

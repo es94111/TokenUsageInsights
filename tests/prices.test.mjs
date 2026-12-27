@@ -1,0 +1,173 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { confirmer, expand, pacificMidnight, parseGooglePage, parseOllamaPage, serialize, update } from '../scripts/prices.mjs';
+
+const NOW = Date.parse('2026-12-20T12:00:00Z');
+const YESTERDAY = '2026-12-19T12:00:00Z';
+const always = () => '官方頁面';
+const never = () => null;
+const flat = (input, output, read) => [{ input, output, ...(read && { cache_read: read }) }];
+const offer = (current, future = []) => ({ current, future, notModeled: [] });
+const book = (periods) => ({
+  schema: 1, revision: 5, generated_at: YESTERDAY, models: { 'openai/gpt-x': { periods } }, aliases: {},
+});
+
+test('a price change adds a period and leaves earlier prices untouched', () => {
+  const december = { from: '2026-12-01T08:00:00Z', rates: flat(1, 10), source: '公告' };
+  const { book: next, report } = update(book([december]), { 'openai/gpt-x': offer(flat(1, 5)) }, always, NOW);
+  const [first, second, ...rest] = next.models['openai/gpt-x'].periods;
+  assert.deepEqual(first, december);
+  assert.deepEqual(rest, []);
+  assert.deepEqual(second.rates, flat(1, 5));
+  assert.equal(second.from, '2026-12-20T12:00:00Z');
+  assert.deepEqual(second.uncertain, [YESTERDAY, '2026-12-20T12:00:00Z']);
+  assert.equal(next.revision, 6);
+  assert.deepEqual(report.changed, ['openai/gpt-x']);
+});
+
+test('nothing changes when the prices are the same', () => {
+  const { book: next, report } = update(book([{ rates: flat(1, 10) }]), { 'openai/gpt-x': offer(flat(1, 10)) }, never, NOW);
+  assert.equal(next.revision, 5);
+  assert.equal(next.generated_at, '2026-12-20T12:00:00Z');
+  assert.deepEqual(report, { changed: [], added: [], held: [], unconfirmed: [] });
+});
+
+test('unconfirmed or implausible changes keep the old price until a person accepts them', () => {
+  const start = book([{ rates: flat(1, 10, 0.1) }]);
+  for (const [rates, confirm] of [
+    [flat(1, 5, 0.1), never],
+    [flat(1, 0, 0.1), always],
+    [flat(1, 100, 0.1), always],
+    [flat(1, 10, 2), always],
+  ]) {
+    const held = update(start, { 'openai/gpt-x': offer(rates) }, confirm, NOW);
+    assert.deepEqual(held.book.models, start.models);
+    assert.equal(held.report.held.length, 1);
+    const accepted = update(start, { 'openai/gpt-x': offer(rates) }, confirm, NOW, true);
+    assert.deepEqual(accepted.book.models['openai/gpt-x'].periods.map((p) => p.rates), [flat(1, 10, 0.1), rates]);
+  }
+});
+
+test('announced future prices may be corrected until they start', () => {
+  const later = (output) => ({ from: '2027-01-01T08:00:00Z', rates: flat(1, output), source: 'models.dev' });
+  const start = book([{ rates: flat(1, 5) }, later(10)]);
+  const { book: next } = update(start, { 'openai/gpt-x': offer(flat(1, 5), [later(8)]) }, never, NOW);
+  assert.deepEqual(next.models['openai/gpt-x'].periods, [{ rates: flat(1, 5) }, later(8)]);
+
+  // 生效之後，同一個時段就成為歷史。
+  const after = Date.parse('2027-01-02T12:00:00Z');
+  const { report } = update(next, { 'openai/gpt-x': offer(flat(1, 8)) }, never, after);
+  assert.deepEqual(report.changed, []);
+});
+
+test('new models need a second source and removed models keep their prices', () => {
+  const start = book([{ rates: flat(1, 10) }]);
+  assert.deepEqual(update(start, { 'openai/gpt-y': offer(flat(2, 4)) }, never, NOW).report.unconfirmed, ['openai/gpt-y']);
+  const { book: next } = update(start, { 'openai/gpt-y': offer(flat(2, 4)) }, always, NOW);
+  assert.deepEqual(Object.keys(next.models), ['openai/gpt-x', 'openai/gpt-y']);
+});
+
+test('conditions expand to modes, prompt sizes, weekday peaks and announced dates', () => {
+  const cost = {
+    text: {
+      input: {
+        price: 2, cache: { read: 0.1, write: { '30m': 2.5 } },
+        overrides: [{ when: { context: { gt: 272000 } }, price: 4, cache: { read: 0.2, write: { '30m': 5 } } }],
+      },
+      output: { price: 10, overrides: [{ when: { context: { gt: 272000 } }, price: 15 }] },
+    },
+    multipliers: [
+      { when: { service_tier: { equals: 'priority' } }, factor: { text: 2 } },
+      { when: { batch: { equals: true } }, factor: { text: 0.5 } },
+      { when: { not: { region: { equals: 'global' } } }, factor: { text: 1.1 } },
+    ],
+  };
+  assert.deepEqual(expand(cost, NOW), {
+    current: [
+      { input: 2, output: 10, cache_read: 0.1, cache_write: { '30m': 2.5 } },
+      { min_prompt_tokens: 272001, input: 4, output: 15, cache_read: 0.2, cache_write: { '30m': 5 } },
+      { mode: 'fast', input: 4, output: 20, cache_read: 0.2, cache_write: { '30m': 5 } },
+      { mode: 'fast', min_prompt_tokens: 272001, input: 8, output: 30, cache_read: 0.4, cache_write: { '30m': 10 } },
+    ],
+    future: [],
+    notModeled: [],
+  });
+
+  const promotion = {
+    text: { input: { price: 1.5 }, output: { price: 7.5 } },
+    multipliers: [{ when: { date: { lt: '2027-01-01' } }, factor: { text: 0.5 } }],
+  };
+  const { current, future } = expand(promotion, NOW);
+  assert.deepEqual(current, flat(0.75, 3.75));
+  assert.deepEqual(future.map(({ from, rates }) => [from, rates]), [['2027-01-01T08:00:00Z', flat(1.5, 7.5)]]);
+  // 太平洋時間還是 12/31 時，仍然是特價。
+  assert.deepEqual(expand(promotion, Date.parse('2027-01-01T07:59:00Z')).current, flat(0.75, 3.75));
+
+  const window = (from, to) => ({ all: [{ utc_hours: { gte: from } }, { utc_hours: { lt: to } }] });
+  const peak = expand({
+    text: { input: { price: 0.15 }, output: { price: 0.6 } },
+    multipliers: [{
+      when: { utc_days: { in: ['mon', 'tue'] }, any: [window('01:00', '04:00'), window('06:00', '10:00')], not: { holiday: { equals: 'CN' } } },
+      factor: 2,
+    }],
+  }, NOW);
+  assert.deepEqual(peak.current, [
+    { input: 0.15, output: 0.6 },
+    { weekday_hours_utc: [[1, 4], [6, 10]], input: 0.3, output: 1.2 },
+  ]);
+  assert.deepEqual(peak.notModeled, ['holiday']);
+});
+
+test('the official page wins over other sources', () => {
+  const entry = { name: 'Claude Opus 5.6', input: { now: 4 }, output: { now: 20 }, cached: { now: 0.2 } };
+  const official = { anthropic: new Map([['claude opus 5.6', entry]]) };
+  const perToken = (input, output) => ({ input_cost_per_token: input / 1e6, output_cost_per_token: output / 1e6 });
+  const confirm = confirmer(official, { 'claude-opus-5-6': perToken(5, 25), 'claude-old': perToken(3, 15) });
+  assert.equal(confirm('anthropic/claude-opus-5-6', flat(4, 20, 0.2)), '官方頁面');
+  assert.equal(confirm('anthropic/claude-opus-5-6', flat(5, 25)), null);
+  assert.equal(confirm('anthropic/claude-old', flat(3, 15)), 'LiteLLM');
+  assert.equal(confirm('anthropic/claude-new', flat(3, 15)), null);
+});
+
+test('announcement dates mean midnight in Pacific time', () => {
+  assert.equal(new Date(pacificMidnight('2026-12-01')).toISOString(), '2026-12-01T08:00:00.000Z');
+  assert.equal(new Date(pacificMidnight('2026-08-21')).toISOString(), '2026-08-21T07:00:00.000Z');
+});
+
+test('the Google page is read from its HTML tables', () => {
+  const row = (label, price) => `<tr>\n<td>\n\n${label}\n\n</td>\n<td>\n\nFree of charge\n\n</td>\n<td>\n\n${price}\n\n</td>\n</tr>`;
+  const table = (rows) => `<table>\n<tbody>\n${rows.join('\n')}\n</tbody>\n</table>`;
+  const promotion = (now, later) => `$${now} through December 31, 2026.   \n$${later} starting January 1, 2027.`;
+  const md = [
+    '## Gemini 3.8 Flash {#gemini-3.8-flash}', '', 'Standard', '',
+    table([
+      row('Input price', promotion('0.75', '1.50')),
+      row('Output price (including thinking tokens)', promotion('3.75', '7.50')),
+      row('Context caching price', promotion('0.075', '0.15')),
+    ]),
+    '', 'Batch', '', table([row('Input price', '$0.375'), row('Output price', '$1.875')]),
+    '## Pricing for tools', '', 'No table here.',
+  ].join('\n');
+  const prices = parseGooglePage(md);
+  assert.deepEqual([...prices.values()].map(({ name, input, output, cached }) => [name, input.now, output.now, cached.now]), [
+    ['Gemini 3.8 Flash', 0.75, 3.75, 0.075],
+  ]);
+});
+
+test('the Ollama page uses the off-peak row as the base price', () => {
+  const row = (name, ...prices) => `<tr>\n<td class="a"><a href="/library/x">${name}</a></td>${prices.map((p) => `<td class="b">${p}</td>`).join('')}</tr>`;
+  const html = [
+    row('clef', '$0.24', '–', '–'),
+    row('deepseek-v4.1-flash', '$0.30', '$0.006', '$1.20'),
+    row('deepseek-v4.1-flash (Off-Peak)', '$0.15', '$0.003', '$0.60'),
+  ].join('');
+  const prices = [...parseOllamaPage(html).values()].map(({ name, input, output, cached }) => [name, input.now, output.now, cached.now]);
+  assert.deepEqual(prices, [['deepseek-v4.1-flash', 0.15, 0.6, 0.003]]);
+});
+
+test('the published file keeps one model per line and round-trips', () => {
+  const start = book([{ rates: flat(1, 10) }]);
+  const text = serialize({ ...start, aliases: { x: 'openai/gpt-x' } });
+  assert.deepEqual(JSON.parse(text), { ...start, aliases: { x: 'openai/gpt-x' } });
+  assert.equal(text.split('\n').filter((line) => line.startsWith('"openai/')).length, 1);
+});

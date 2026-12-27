@@ -404,3 +404,109 @@ fn prices_keep_six_decimals_and_reject_nonsense() {
         assert!(Price::try_from(bad).is_err(), "{bad}");
     }
 }
+
+#[test]
+fn the_bundled_file_carries_the_prices_that_were_announced_at_the_time() {
+    let index = PriceIndex::new(PriceBook::bundled());
+    let cost = |agent, model, time| {
+        index
+            .price(&usage(agent, model, time, MILLION_OUTPUT))
+            .unwrap_or_else(|error| panic!("{agent} {model} {time}: {error:?}"))
+            .usd()
+    };
+    for (agent, model, time, usd) in [
+        ("claude", "claude-opus-5-6", "2026-12-26T00:00:00Z", 20.0),
+        ("claude", "claude-opus-5", "2026-09-18T00:00:00Z", 25.0),
+        ("codex", "gpt-5.6-sol", "2026-08-01T00:00:00Z", 30.0),
+        ("codex", "gpt-5.6-sol", "2026-09-10T00:00:00Z", 20.0),
+        ("codex", "gpt-5.6-sol", "2026-12-15T00:00:00Z", 30.0),
+        ("copilot", "gpt-5.6-sol", "2026-09-02T00:00:00Z", 10.0),
+        ("copilot", "gpt-5.6-sol", "2026-09-10T00:00:00Z", 20.0),
+        ("codex", "gpt-5.6-luna", "2026-07-29T00:00:00Z", 6.0),
+        ("codex", "gpt-5.6-luna", "2026-08-30T00:00:00Z", 1.2),
+        ("claude", "glm-5.3-flash", "2026-09-08T00:00:00Z", 0.25),
+        ("claude", "glm-5.3-flash", "2026-09-10T00:00:00Z", 0.5),
+        (
+            "antigravity",
+            "Orchestrator (Carbon)",
+            "2026-11-30T00:00:00Z",
+            10.0,
+        ),
+        (
+            "antigravity",
+            "Orchestrator (Carbon)",
+            "2026-12-02T00:00:00Z",
+            20.0,
+        ),
+        (
+            "antigravity",
+            "Gemini 3.8 Flash (High)",
+            "2026-12-31T00:00:00Z",
+            3.75,
+        ),
+        (
+            "antigravity",
+            "Gemini 3.8 Flash (High)",
+            "2027-01-02T00:00:00Z",
+            7.5,
+        ),
+        // 星期一的離峰與尖峰。
+        (
+            "copilot",
+            "deepseek-v4.1-flash:1017",
+            "2026-10-26T03:00:00Z",
+            0.6,
+        ),
+        (
+            "copilot",
+            "deepseek-v4.1-flash:1017",
+            "2026-10-26T13:00:00Z",
+            1.2,
+        ),
+        ("copilot", "minimax-m3.1-flash", "2026-10-20T13:00:00Z", 0.6),
+    ] {
+        assert_eq!(cost(agent, model, time), usd, "{agent} {model} {time}");
+    }
+}
+
+#[test]
+fn a_damaged_price_file_is_refused_as_a_whole() {
+    let file = |models: serde_json::Value, aliases: serde_json::Value| {
+        let book = json!({"schema": 1, "revision": 1, "generated_at": "2026-12-27T00:00:00Z",
+            "models": models, "aliases": aliases});
+        PriceBook::parse(&serde_json::to_vec(&book).unwrap())
+    };
+    let period = |from: Option<&str>| match from {
+        Some(from) => json!({"from": from, "rates": [{"input": 1, "output": 2}]}),
+        None => json!({"rates": [{"input": 1, "output": 2}]}),
+    };
+    let model = |periods: serde_json::Value| json!({"openai/x": {"periods": periods}});
+    let (january, may) = (Some("2026-01-01T00:00:00Z"), Some("2026-05-01T00:00:00Z"));
+    assert!(file(
+        model(json!([period(None), period(january), period(may)])),
+        json!({})
+    )
+    .is_ok());
+    for bad in [
+        file(model(json!([])), json!({})),
+        file(model(json!([period(may), period(january)])), json!({})),
+        file(model(json!([period(january), period(None)])), json!({})),
+        file(
+            model(json!([{"rates": [{"mode": "fast", "input": 1, "output": 2}]}])),
+            json!({}),
+        ),
+        file(
+            model(json!([{"rates": [{"input": -1, "output": 2}]}])),
+            json!({}),
+        ),
+        file(
+            model(json!([{"rates": [{"input": 1, "output": 2, "surprise": 3}]}])),
+            json!({}),
+        ),
+        file(model(json!([period(None)])), json!({"y": "openai/missing"})),
+        PriceBook::parse(b"{\"schema\": 1"),
+        PriceBook::parse(b"{\"schema\": 2, \"something\": \"new\"}"),
+    ] {
+        assert!(bad.is_err(), "{bad:?}");
+    }
+}

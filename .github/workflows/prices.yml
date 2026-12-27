@@ -1,0 +1,128 @@
+name: Daily Prices
+
+# 每天核對官方價格，結果存到 `prices` 分支，所有電腦都讀這一份。
+# 放在獨立分支，才不會觸發 main 的發行流程。
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  workflow_dispatch:
+    inputs:
+      accept_held:
+        description: 套用上次列為「需要確認」的改價
+        type: boolean
+        default: false
+  pull_request:
+    paths:
+      - '.github/workflows/prices.yml'
+      - 'scripts/prices.mjs'
+      - 'scripts/pricing-check.mjs'
+      - 'tests/prices.test.mjs'
+      - 'prices/**'
+
+permissions: {}
+
+concurrency:
+  group: prices-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      held: ${{ steps.prices.outputs.held }}
+      revision: ${{ steps.prices.outputs.revision }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - run: node --test tests/prices.test.mjs
+      - name: Start from the published file
+        if: github.event_name != 'pull_request'
+        env:
+          URL: https://raw.githubusercontent.com/${{ github.repository }}/prices/v1.json
+        run: |
+          set -euo pipefail
+          # 只有確定分支還不存在（404）時，才從 main 內附的檔案開始；其他錯誤必須停止，
+          # 否則會用較舊的檔案蓋掉已發布的歷史價格。
+          status="$(curl -sS --max-time 30 -o published.json -w '%{http_code}' "$URL")"
+          case "$status" in
+            200) node -e '
+              const read = (path) => JSON.parse(require("fs").readFileSync(path, "utf8"));
+              if (read("published.json").revision >= read("prices/v1.json").revision) {
+                require("fs").copyFileSync("published.json", "prices/v1.json");
+              }' ;;
+            404) echo "第一次發布，使用 main 內附的價格檔。" ;;
+            *) echo "::error::無法讀取已發布的價格檔（HTTP $status）"; exit 1 ;;
+          esac
+      - name: Compare with official prices
+        id: prices
+        env:
+          ACCEPT_HELD: ${{ inputs.accept_held }}
+        run: |
+          args=(--write --report prices-report.md)
+          if [[ "$ACCEPT_HELD" == "true" ]]; then args+=(--accept-held); fi
+          node scripts/prices.mjs "${args[@]}"
+          cat prices-report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: prices
+          path: |
+            prices/v1.json
+            prices-report.md
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    needs: check
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      # 這個工作有寫入權限，所以不取出也不執行專案程式，只發布上一步產生的檔案。
+      - uses: actions/download-artifact@v8
+        with:
+          name: prices
+          path: artifact
+      - name: Publish to the prices branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.check.outputs.revision }}
+        run: |
+          set -euo pipefail
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          git init -q branch && cd branch
+          if git ls-remote --exit-code --heads "$remote" prices >/dev/null; then
+            git fetch -q --depth 1 "$remote" prices && git checkout -q -b prices FETCH_HEAD
+          else
+            git checkout -q --orphan prices
+          fi
+          cp ../artifact/prices/v1.json v1.json
+          git add v1.json
+          if git diff --cached --quiet; then exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "價格檔第 ${REVISION} 版"
+          git push "$remote" prices
+
+  confirm:
+    needs: [check, publish]
+    if: needs.check.outputs.held != '0'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      # 讓這次執行顯示為失敗，GitHub 就會寄信通知。其他已確認的價格仍會照常發布。
+      - env:
+          HELD: ${{ needs.check.outputs.held }}
+        run: |
+          echo "::error::有 ${HELD} 筆改價需要確認。請看這次執行的摘要，確認無誤後以 accept_held 重新執行。"
+          exit 1
