@@ -19,6 +19,7 @@ pub mod muse;
 pub mod omp;
 pub mod paths;
 pub mod pi;
+pub mod prices;
 pub mod pricing;
 pub mod pricing_config;
 pub mod reporting;
