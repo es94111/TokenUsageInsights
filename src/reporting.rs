@@ -1,4 +1,5 @@
 use std::{
+    borrow::Borrow,
     cmp::Ordering,
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     hash::Hash,
@@ -59,6 +60,21 @@ pub(crate) struct SessionUsageAggregation {
     pub usage: UsageAggregation,
     pub models: Vec<ModelUsageAggregation>,
     pub display_model: String,
+    /// 只有 Cursor 區分 `agent` 與 `ide`。
+    pub mode: Option<&'static str>,
+}
+
+impl SessionUsageAggregation {
+    fn add(&mut self, model: &str, usage: &UsageAggregation) {
+        self.usage.add(usage);
+        match self.models.iter_mut().find(|item| item.model == model) {
+            Some(item) => item.usage.add(usage),
+            None => self.models.push(ModelUsageAggregation {
+                model: model.to_string(),
+                usage: usage.clone(),
+            }),
+        }
+    }
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -567,18 +583,7 @@ fn record_usage(
         }
     }
 
-    result.usage.add(&usage);
-    match result
-        .models
-        .iter_mut()
-        .find(|item| item.model == model_label)
-    {
-        Some(item) => item.usage.add(&usage),
-        None => result.models.push(ModelUsageAggregation {
-            model: model_label.to_string(),
-            usage,
-        }),
-    }
+    result.add(model_label, &usage);
 }
 
 /// 扣掉先前的累計值。任何一項變少都代表重新計數，回傳 `None`。
@@ -640,14 +645,17 @@ fn usage_increments(entries: &[&UsageEntry]) -> Vec<(usize, TokenStats)> {
     increments
 }
 
-pub(crate) fn summarize_session_usage(
+pub(crate) fn summarize_session_usage<E: Borrow<UsageEntry>>(
     pricing: &Pricing,
     assistant: &str,
-    entries: &[UsageEntry],
+    entries: &[E],
 ) -> SessionUsageAggregation {
-    let entries: Vec<&UsageEntry> = entries.iter().collect();
+    let entries: Vec<&UsageEntry> = entries.iter().map(Borrow::borrow).collect();
     let increments = usage_increments(&entries);
-    let mut result = SessionUsageAggregation::default();
+    let mut result = SessionUsageAggregation {
+        mode: cursor_session_mode(assistant, &entries),
+        ..Default::default()
+    };
     for (index, tokens) in &increments {
         if has_usage(tokens) {
             record_usage(&mut result, pricing, assistant, entries[*index], tokens);
@@ -660,89 +668,79 @@ pub(crate) fn summarize_session_usage(
     result
 }
 
-pub(crate) struct SessionGroup {
-    pub entries: Vec<UsageEntry>,
-}
-
-pub(crate) type SessionMap = HashMap<SessionIdentity, SessionGroup>;
-
-pub(crate) fn group_sessions<'a>(
-    entries: impl IntoIterator<Item = (&'a UsageEntry, &'a str)>,
-) -> SessionMap {
-    let mut sessions = HashMap::new();
-    for (entry, assistant_type) in entries {
-        sessions
-            .entry(SessionIdentity::from_entry(assistant_type, entry))
-            .or_insert_with(|| SessionGroup {
-                entries: Vec::new(),
-            })
-            .entries
-            .push(entry.clone());
+/// 依首次出現的順序分組，不複製列。順序固定，浮點加總與同分時的排序才會每次相同。
+pub(crate) fn group_rows<'a, T>(
+    rows: impl IntoIterator<Item = (&'a UsageEntry, &'a str, T)>,
+) -> Vec<(SessionIdentity, Vec<T>)> {
+    let mut slots: HashMap<SessionIdentity, usize> = HashMap::new();
+    let mut sessions: Vec<(SessionIdentity, Vec<T>)> = Vec::new();
+    for (entry, assistant_type, row) in rows {
+        let identity = SessionIdentity::from_entry(assistant_type, entry);
+        match slots.get(&identity) {
+            Some(&slot) => sessions[slot].1.push(row),
+            None => {
+                slots.insert(identity.clone(), sessions.len());
+                sessions.push((identity, vec![row]));
+            }
+        }
     }
     sessions
 }
 
+pub(crate) fn group_sessions<'a>(
+    entries: impl IntoIterator<Item = (&'a UsageEntry, &'a str)>,
+) -> Vec<(SessionIdentity, Vec<&'a UsageEntry>)> {
+    group_rows(
+        entries
+            .into_iter()
+            .map(|(entry, assistant_type)| (entry, assistant_type, entry)),
+    )
+}
+
 pub(crate) fn cursor_session_mode(
     assistant_type: &str,
-    entries: &[UsageEntry],
+    entries: &[&UsageEntry],
 ) -> Option<&'static str> {
     if assistant_type != "cursor" {
         return None;
     }
 
-    latest_usage_entry(entries).and_then(|entry| match entry.source_kind.as_deref() {
-        Some("cursor-agent") => Some("agent"),
-        Some("cursor-ide") => Some("ide"),
-        _ => None,
+    latest_usage_entry(entries.iter().copied()).and_then(|entry| {
+        match entry.source_kind.as_deref() {
+            Some("cursor-agent") => Some("agent"),
+            Some("cursor-ide") => Some("ide"),
+            _ => None,
+        }
     })
 }
 
 pub(crate) fn summarize_models_by_mode(
-    sessions: &SessionMap,
-    pricing: &Pricing,
+    sessions: &[SessionUsageAggregation],
 ) -> Vec<MonthlyModelSummary> {
-    #[derive(Default)]
-    struct ModelStats {
-        sessions_count: usize,
-        total_tokens: u64,
-        total_input_tokens: u64,
-        total_output_tokens: u64,
-        total_cache_read_tokens: u64,
-        cost_usd: f64,
-        unpriced_tokens: u64,
-    }
-
-    let mut stats: HashMap<(String, Option<String>), ModelStats> = HashMap::new();
-    for (identity, group) in sessions {
-        let session_usage =
-            summarize_session_usage(pricing, &identity.assistant_type, &group.entries);
-        let mode =
-            cursor_session_mode(&identity.assistant_type, &group.entries).map(str::to_string);
-        for model_usage in session_usage.models {
-            let model_stat = stats.entry((model_usage.model, mode.clone())).or_default();
-            model_stat.sessions_count += 1;
-            model_stat.total_tokens += model_usage.usage.total_tokens;
-            model_stat.total_input_tokens += model_usage.usage.input_tokens;
-            model_stat.total_output_tokens += model_usage.usage.output_tokens;
-            model_stat.total_cache_read_tokens += model_usage.usage.cache_read_tokens;
-            model_stat.cost_usd += model_usage.usage.cost_usd;
-            model_stat.unpriced_tokens += model_usage.usage.unpriced_tokens;
+    let mut totals: BTreeMap<(&str, Option<&str>), (usize, UsageAggregation)> = BTreeMap::new();
+    for session in sessions {
+        for model in &session.models {
+            let (sessions_count, usage) = totals.entry((&model.model, session.mode)).or_default();
+            *sessions_count += 1;
+            usage.add(&model.usage);
         }
     }
 
-    let mut summaries = stats
+    let mut summaries = totals
         .into_iter()
-        .map(|((model, mode), stats)| MonthlyModelSummary {
-            model,
-            mode,
-            sessions_count: stats.sessions_count,
-            total_tokens: stats.total_tokens,
-            total_input_tokens: stats.total_input_tokens,
-            total_output_tokens: stats.total_output_tokens,
-            total_cache_read_tokens: stats.total_cache_read_tokens,
-            cost_usd: stats.cost_usd,
-            unpriced_tokens: stats.unpriced_tokens,
-        })
+        .map(
+            |((model, mode), (sessions_count, usage))| MonthlyModelSummary {
+                model: model.to_string(),
+                mode: mode.map(str::to_string),
+                sessions_count,
+                total_tokens: usage.total_tokens,
+                total_input_tokens: usage.input_tokens,
+                total_output_tokens: usage.output_tokens,
+                total_cache_read_tokens: usage.cache_read_tokens,
+                cost_usd: usage.cost_usd,
+                unpriced_tokens: usage.unpriced_tokens,
+            },
+        )
         .collect::<Vec<_>>();
     summaries.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
     summaries
@@ -762,7 +760,7 @@ pub(crate) struct PeriodReport {
     pub breakdown: Vec<PeriodBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
 }
 
 #[derive(Default)]
@@ -779,113 +777,70 @@ struct ProjectUsageAggregation {
     cost_usd: f64,
 }
 
-fn summarize_groups(sessions: &SessionMap, pricing: &Pricing) -> UsageAggregation {
-    let mut usage = UsageAggregation::default();
-    for (identity, group) in sessions {
-        let session = summarize_session_usage(pricing, &identity.assistant_type, &group.entries);
-        usage.add(&session.usage);
-    }
-    usage
-}
-
-fn build_period_breakdown(
-    entries: &[DatedUsageEntry],
-    bucket_label: &impl Fn(&str) -> String,
-    pricing: &Pricing,
-) -> Vec<PeriodBreakdown> {
-    let mut dated_sessions: HashMap<SessionIdentity, Vec<&DatedUsageEntry>> = HashMap::new();
-    for record in entries {
-        dated_sessions
-            .entry(SessionIdentity::from_entry(
-                &record.assistant_type,
-                &record.entry,
-            ))
-            .or_default()
-            .push(record);
-    }
-
-    let mut bucket_totals: HashMap<String, PeriodBucketAggregation> = HashMap::new();
-    for (identity, records) in &dated_sessions {
-        let entries: Vec<&UsageEntry> = records.iter().map(|record| &record.entry).collect();
-        let mut buckets: BTreeMap<String, SessionUsageAggregation> = records
-            .iter()
-            .map(|record| (bucket_label(&record.date), Default::default()))
-            .collect();
-        for (index, tokens) in usage_increments(&entries) {
-            if has_usage(&tokens) {
-                let bucket = buckets
-                    .entry(bucket_label(&records[index].date))
-                    .or_default();
-                let assistant = &identity.assistant_type;
-                record_usage(bucket, pricing, assistant, entries[index], &tokens);
-            }
-        }
-
-        for (label, session) in buckets {
-            let bucket_usage = session.usage;
-            let bucket = bucket_totals.entry(label).or_default();
-            bucket.usage.add(&bucket_usage);
-            bucket.sessions_count += 1;
-            let agent = bucket
-                .agents
-                .entry(identity.assistant_type.clone())
-                .or_default();
-            agent.total_tokens += bucket_usage.total_tokens;
-            agent.cost_usd += bucket_usage.cost_usd;
-            agent.sessions_count += 1;
-        }
-    }
-
-    let mut breakdown = bucket_totals
-        .into_iter()
-        .map(|(label, bucket)| PeriodBreakdown {
-            label,
-            usage: bucket.usage,
-            sessions_count: bucket.sessions_count,
-            agents: bucket.agents,
-        })
-        .collect::<Vec<_>>();
-    breakdown.sort_by(|left, right| left.label.cmp(&right.label));
-    breakdown
-}
-
+/// 一次算完整份報表，每一列只計價一次，所以各區段加總必定等於總計。
 pub(crate) fn build_period_report(
     entries: &[DatedUsageEntry],
     bucket_label: impl Fn(&str) -> String,
     pricing: &Pricing,
 ) -> PeriodReport {
-    let sessions = group_sessions(
+    let grouped = group_rows(
         entries
             .iter()
-            .map(|record| (&record.entry, record.assistant_type.as_str())),
+            .map(|record| (&record.entry, record.assistant_type.as_str(), record)),
     );
     let mut summary = DaySummary {
-        total_sessions: sessions.len(),
+        total_sessions: grouped.len(),
         ..Default::default()
     };
-    summary.add_usage(&summarize_groups(&sessions, pricing));
+    let mut sessions = Vec::with_capacity(grouped.len());
+    let mut bucket_totals: BTreeMap<String, PeriodBucketAggregation> = BTreeMap::new();
+    let mut project_stats: BTreeMap<String, ProjectUsageAggregation> = BTreeMap::new();
+    let mut agent_breakdown: BTreeMap<String, AgentBreakdown> = BTreeMap::new();
 
-    let breakdown = build_period_breakdown(entries, &bucket_label, pricing);
+    for (identity, records) in &grouped {
+        let assistant = &identity.assistant_type;
+        let rows: Vec<&UsageEntry> = records.iter().map(|record| &record.entry).collect();
+        // 沒有用量的列也算在該區段的 Session 數內。
+        let mut buckets: BTreeMap<String, SessionUsageAggregation> = records
+            .iter()
+            .map(|record| (bucket_label(&record.date), Default::default()))
+            .collect();
+        for (index, tokens) in usage_increments(&rows) {
+            if has_usage(&tokens) {
+                let bucket = buckets
+                    .entry(bucket_label(&records[index].date))
+                    .or_default();
+                record_usage(bucket, pricing, assistant, rows[index], &tokens);
+            }
+        }
 
-    let mut project_stats: HashMap<String, ProjectUsageAggregation> = HashMap::new();
-    let mut agent_breakdown: HashMap<String, AgentBreakdown> = HashMap::new();
-    for (identity, group) in &sessions {
-        let Some(latest) = latest_usage_entry(&group.entries) else {
-            continue;
+        let mut session = SessionUsageAggregation {
+            mode: cursor_session_mode(assistant, &rows),
+            ..Default::default()
         };
-        let session = summarize_session_usage(pricing, &identity.assistant_type, &group.entries);
-        let cwd = latest
-            .cwd
-            .clone()
+        for (label, part) in buckets {
+            for model in &part.models {
+                session.add(&model.model, &model.usage);
+            }
+            let bucket = bucket_totals.entry(label).or_default();
+            bucket.usage.add(&part.usage);
+            bucket.sessions_count += 1;
+            let agent = bucket.agents.entry(assistant.clone()).or_default();
+            agent.total_tokens += part.usage.total_tokens;
+            agent.cost_usd += part.usage.cost_usd;
+            agent.sessions_count += 1;
+        }
+        summary.add_usage(&session.usage);
+
+        let cwd = latest_usage_entry(rows.iter().copied())
+            .and_then(|latest| latest.cwd.clone())
             .unwrap_or_else(|| "Unknown CWD".to_string());
         let project = project_stats.entry(cwd).or_default();
         project.sessions_count += 1;
         project.total_tokens += session.usage.total_tokens;
         project.cost_usd += session.usage.cost_usd;
 
-        let agent = agent_breakdown
-            .entry(identity.assistant_type.clone())
-            .or_default();
+        let agent = agent_breakdown.entry(assistant.clone()).or_default();
         agent.total_tokens += session.usage.total_tokens;
         agent.total_input_tokens += session.usage.input_tokens;
         agent.total_output_tokens += session.usage.output_tokens;
@@ -893,8 +848,18 @@ pub(crate) fn build_period_report(
         agent.total_reasoning_tokens += session.usage.reasoning_tokens;
         agent.total_cost_usd += session.usage.cost_usd;
         agent.total_sessions += 1;
+        sessions.push(session);
     }
 
+    let breakdown = bucket_totals
+        .into_iter()
+        .map(|(label, bucket)| PeriodBreakdown {
+            label,
+            usage: bucket.usage,
+            sessions_count: bucket.sessions_count,
+            agents: bucket.agents,
+        })
+        .collect();
     let mut projects = project_stats
         .into_iter()
         .map(|(cwd, stats)| MonthlyProjectSummary {
@@ -905,13 +870,12 @@ pub(crate) fn build_period_report(
         })
         .collect::<Vec<_>>();
     projects.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
-    let models = summarize_models_by_mode(&sessions, pricing);
 
     PeriodReport {
         summary,
         breakdown,
         projects,
-        models,
+        models: summarize_models_by_mode(&sessions),
         agent_breakdown,
     }
 }
@@ -2396,10 +2360,9 @@ mod tests {
             "獨立 session a__b 與 session a 的子 Agent b 必須分組成兩個 session"
         );
         let mut totals: Vec<u64> = sessions
-            .values()
-            .map(|group| {
-                group
-                    .entries
+            .iter()
+            .map(|(_, entries)| {
+                entries
                     .iter()
                     .filter_map(|entry| entry.delta_tokens.as_ref().map(|tokens| tokens.input))
                     .sum()

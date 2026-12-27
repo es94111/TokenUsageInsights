@@ -7,7 +7,7 @@ use crate::{
     sync::report::DeviceUsage,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub mod daily;
 pub mod devices;
@@ -216,7 +216,7 @@ pub struct MonthlyDetailsResponse {
     pub daily_breakdown: Vec<MonthlyDailyBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
     pub(crate) devices: Vec<DeviceUsage>,
 }
 
@@ -240,7 +240,7 @@ pub struct YearlyDetailsResponse {
     pub monthly_breakdown: Vec<YearlyMonthlyBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
     pub(crate) devices: Vec<DeviceUsage>,
 }
 

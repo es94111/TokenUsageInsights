@@ -8308,7 +8308,8 @@ fn get_available_periods(
 #[derive(Clone, Copy)]
 enum DateMatch<'a> {
     Exact(&'a str),
-    Prefix(&'a str),
+    /// `YYYY` 或 `YYYY-MM`。
+    Period(&'a str),
     /// Inclusive `YYYY-MM-DD` range.
     Range(&'a str, &'a str),
 }
@@ -8365,9 +8366,11 @@ fn query_usage_rows(
             query.push_str("= ?");
             params_vec.push(rusqlite::types::Value::Text(date.to_string()));
         }
-        DateMatch::Prefix(prefix) => {
-            query.push_str("LIKE ?");
-            params_vec.push(rusqlite::types::Value::Text(prefix.to_string()));
+        // `LIKE` 不分大小寫，用不到日期索引。`.` 是 `-` 的下一個字元，範圍與 `YYYY-%` 相同。
+        DateMatch::Period(period) => {
+            query.push_str(">= ? AND date < ?");
+            params_vec.push(rusqlite::types::Value::Text(format!("{period}-")));
+            params_vec.push(rusqlite::types::Value::Text(format!("{period}.")));
         }
         DateMatch::Range(start, end) => {
             query.push_str("BETWEEN ? AND ?");
@@ -8573,15 +8576,6 @@ fn query_usage_rows(
         }
 
         let entry_date = row.get::<_, String>(37).map_err(|e| e.to_string())?;
-        if record.import_source_id.is_none() {
-            record.import_source_id = Some(build_usage_entry_import_source_id(
-                assistant,
-                &entry_date,
-                &record.entry,
-                record.usage_identity.as_deref(),
-            ));
-        }
-
         entries.push(UsageDayRecordWithAssistant {
             record,
             assistant_type: ast_type,
@@ -10452,12 +10446,7 @@ pub(crate) fn get_usage_entries_by_month(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(
-        conn,
-        DateMatch::Prefix(&format!("{year_month}-%")),
-        assistant,
-        scope,
-    )?;
+    let rows = query_usage_entries(conn, DateMatch::Period(year_month), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -10482,12 +10471,7 @@ pub(crate) fn get_usage_entries_by_year(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(
-        conn,
-        DateMatch::Prefix(&format!("{year}-%")),
-        assistant,
-        scope,
-    )?;
+    let rows = query_usage_entries(conn, DateMatch::Period(year), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -27327,10 +27311,9 @@ mod tests {
             "每日彙總必須分開列出兩個 session，而不是合併成單一 session"
         );
         let mut totals: Vec<u64> = sessions_map
-            .values()
-            .map(|group| {
-                group
-                    .entries
+            .iter()
+            .map(|(_, entries)| {
+                entries
                     .iter()
                     .filter_map(|entry| entry.delta_tokens.as_ref().map(|tokens| tokens.input))
                     .sum()

@@ -66,10 +66,10 @@ pub(crate) fn usage_by_device<'a>(
         return Vec::new();
     }
     let mut devices: BTreeMap<Option<String>, DeviceUsage> = BTreeMap::new();
-    for (identity, group) in group_sessions(entries) {
+    for (identity, entries) in group_sessions(entries) {
         let id = super::remote_device_id(identity.source_dir_key.as_deref()).map(str::to_string);
         let usage =
-            summarize_session_usage(pricing_rules, &identity.assistant_type, &group.entries).usage;
+            summarize_session_usage(pricing_rules, &identity.assistant_type, &entries).usage;
         let device = devices.entry(id.clone()).or_default();
         device.device_id = id;
         device.total_sessions += 1;

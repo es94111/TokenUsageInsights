@@ -118,8 +118,8 @@ impl Computer {
                 .map(|row| (&row.entry, row.assistant_type.as_str())),
         )
         .iter()
-        .map(|(identity, group)| {
-            summarize_session_usage(&rules, &identity.assistant_type, &group.entries)
+        .map(|(identity, entries)| {
+            summarize_session_usage(&rules, &identity.assistant_type, entries)
                 .usage
                 .total_tokens
         })

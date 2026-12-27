@@ -160,8 +160,7 @@ fn collect_model_session_details(
     }
 
     let mut details = Vec::new();
-    for (identity, group) in sessions_map {
-        let entries = group.entries;
+    for (identity, entries) in sessions_map {
         let mode = cursor_session_mode(&identity.assistant_type, &entries);
         if requested_mode.is_some_and(|requested| !requested.matches(mode)) {
             continue;
@@ -178,7 +177,7 @@ fn collect_model_session_details(
         let Some(first) = session_first_entries.get(&identity) else {
             continue;
         };
-        let last_entry = latest_usage_entry(&entries).unwrap_or(&first.entry);
+        let last_entry = latest_usage_entry(entries.iter().copied()).unwrap_or(&first.entry);
         let duration_ms = session_durations
             .get(&identity)
             .copied()
@@ -709,8 +708,12 @@ mod tests {
         ];
         let sessions =
             crate::reporting::group_sessions(entries.iter().map(|entry| (entry, "cursor")));
-        let summaries =
-            crate::reporting::summarize_models_by_mode(&sessions, &Pricing::only(Vec::new()));
+        let pricing = Pricing::only(Vec::new());
+        let sessions: Vec<_> = sessions
+            .iter()
+            .map(|(_, entries)| summarize_session_usage(&pricing, "cursor", entries))
+            .collect();
+        let summaries = crate::reporting::summarize_models_by_mode(&sessions);
 
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().any(|summary| {

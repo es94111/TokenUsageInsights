@@ -64,19 +64,19 @@ fn build_searchable_sessions(
             .map(|row| (&row.record.entry, row.assistant_type.as_str())),
     )
     .into_iter()
-    .map(|(identity, group)| {
+    .map(|(identity, entries)| {
         let mut transcript_path = None;
         let mut agent_nickname = None;
         let mut model = None;
-        for entry in group.entries {
+        for entry in entries {
             if transcript_path.is_none() {
-                transcript_path = entry.transcript_path;
+                transcript_path = entry.transcript_path.clone();
             }
             if entry.agent_nickname.is_some() {
-                agent_nickname = entry.agent_nickname;
+                agent_nickname = entry.agent_nickname.clone();
             }
             if entry.model.is_some() {
-                model = entry.model;
+                model = entry.model.clone();
             }
         }
         SearchableSession {

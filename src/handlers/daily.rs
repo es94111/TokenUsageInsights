@@ -61,9 +61,9 @@ pub(crate) fn aggregate_usage_details(
     summary.total_sessions = sessions_map.len();
 
     let mut sessions_summary = Vec::new();
-    for (identity, group) in &sessions_map {
-        let s_entries = &group.entries;
-        let Some(last_entry) = latest_usage_entry(s_entries) else {
+    let mut session_usages = Vec::with_capacity(sessions_map.len());
+    for (identity, s_entries) in &sessions_map {
+        let Some(last_entry) = latest_usage_entry(s_entries.iter().copied()) else {
             continue;
         };
         let session_usage =
@@ -99,7 +99,7 @@ pub(crate) fn aggregate_usage_details(
             source_dir_key: identity.source_dir_key.clone(),
             device_id: remote_device_id(identity.source_dir_key.as_deref()).map(str::to_string),
             cwd: last_entry.cwd.clone().unwrap_or_default(),
-            model: session_usage.display_model,
+            model: session_usage.display_model.clone(),
             total_tokens: session_usage.usage.total_tokens,
             total_input_tokens: session_usage.usage.input_tokens,
             total_output_tokens: session_usage.usage.output_tokens,
@@ -120,10 +120,11 @@ pub(crate) fn aggregate_usage_details(
             agent_role: last_entry.agent_role.clone(),
             reasoning_effort: last_entry.reasoning_effort.clone(),
         });
+        session_usages.push(session_usage);
     }
 
     sessions_summary.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
-    let models = summarize_models_by_mode(&sessions_map, pricing_rules);
+    let models = summarize_models_by_mode(&session_usages);
     (summary, sessions_summary, entries, models)
 }
 
