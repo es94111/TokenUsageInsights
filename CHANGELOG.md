@@ -4,6 +4,10 @@
 
 ## [未發行]
 
+## [1.14.0] - 2026-12-27
+
+費用改用「用量發生當時」的官方公告價，並每天自動更新。
+
 ### 新增與改善
 
 - 看板每天自動更新模型價格，不必等新版本。價格檔由 GitHub 每天對照官方頁面後發布，所有電腦使用同一份。無法連線時繼續使用原本的價格。
@@ -1434,7 +1438,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...HEAD
+[1.14.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...v1.14.0
 [1.13.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/es94111/TokenUsageInsights/compare/f896e22708eca031f253dcbe59e0eb7dccedbcd7...v1.12.0
