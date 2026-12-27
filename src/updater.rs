@@ -7,7 +7,9 @@ use chrono::Utc;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-const GITHUB_OWNER: &str = "doggy8088";
+// 這個版本加入了上游沒有的多機同步。更新來源必須是自己的 repo，否則自動更新會
+// 下載上游版本，把同步功能蓋掉。
+const GITHUB_OWNER: &str = "es94111";
 const GITHUB_REPO: &str = "TokenUsageInsights";
 pub(crate) const APP_NAME: &str = "token-usage-insights";
 const USER_AGENT: &str = "token-usage-insights-updater";
@@ -2617,6 +2619,11 @@ async fn fetch_release(tag_opt: Option<&str>, timeout_secs: u64) -> Result<GitHu
         .await
         .map_err(|e| format!("查詢 GitHub Releases 失敗: {e}"))?;
 
+    if tag_opt.is_none() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Err(format!(
+            "{GITHUB_OWNER}/{GITHUB_REPO} 尚未發布任何版本，維持目前版本"
+        ));
+    }
     if !resp.status().is_success() {
         return Err(format!("GitHub API 回應異常 HTTP {}", resp.status()));
     }

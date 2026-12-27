@@ -14,6 +14,7 @@ use crate::reporting::{
     session_durations_by_identity,
 };
 use crate::session_identity::SessionIdentity;
+use crate::sync::{remote_device_id, report::usage_by_device};
 
 #[derive(serde::Deserialize)]
 pub struct ModelSessionsQuery {
@@ -102,6 +103,14 @@ fn valid_model_session_date(value: &str) -> Option<String> {
     chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
         .ok()
         .map(|_| value.to_string())
+}
+
+pub(super) fn dated_entries(
+    entries: &[db::DatedUsageEntry],
+) -> impl Iterator<Item = (&UsageEntry, &str)> + Clone {
+    entries
+        .iter()
+        .map(|record| (&record.entry, record.assistant_type.as_str()))
 }
 
 struct FirstDatedEntry {
@@ -194,6 +203,7 @@ fn collect_model_session_details(
                 .unwrap_or_else(|| identity.session_id.clone()),
             assistant_type: identity.assistant_type,
             source_kind: identity.source_kind,
+            device_id: remote_device_id(identity.source_dir_key.as_deref()).map(str::to_string),
             source_dir_key: identity.source_dir_key,
             date: valid_model_session_date(&first.date),
             timestamp: first.entry.timestamp.clone(),
@@ -241,6 +251,7 @@ fn collect_model_session_details(
 pub async fn get_model_sessions(
     Path(assistant): Path<String>,
     Query(query): Query<ModelSessionsQuery>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -250,6 +261,16 @@ pub async fn get_model_sessions(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let period = query.period.trim().to_string();
     let model = query.model.trim().to_string();
@@ -287,25 +308,34 @@ pub async fn get_model_sessions(
     let result = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
         let entries = match period_kind {
-            ModelSessionPeriod::Day => {
-                db::get_usage_entries_by_date(&conn, &period_for_query, &assistant_for_query)?
-                    .into_iter()
-                    .map(|row| db::DatedUsageEntry {
-                        entry: row.record.entry,
-                        assistant_type: row.assistant_type,
-                        date: row.date,
-                        import_source_id: row.record.import_source_id,
-                    })
-                    .collect()
-            }
-            ModelSessionPeriod::Month => {
-                db::get_usage_entries_by_month(&conn, &period_for_query, &assistant_for_query)?
-            }
-            ModelSessionPeriod::Year => {
-                db::get_usage_entries_by_year(&conn, &period_for_query, &assistant_for_query)?
-            }
+            ModelSessionPeriod::Day => db::get_usage_entries_by_date_in_scope(
+                &conn,
+                &period_for_query,
+                &assistant_for_query,
+                &scope,
+            )?
+            .into_iter()
+            .map(|row| db::DatedUsageEntry {
+                entry: row.record.entry,
+                assistant_type: row.assistant_type,
+                date: row.date,
+                import_source_id: row.record.import_source_id,
+            })
+            .collect(),
+            ModelSessionPeriod::Month => db::get_usage_entries_by_month(
+                &conn,
+                &period_for_query,
+                &assistant_for_query,
+                &scope,
+            )?,
+            ModelSessionPeriod::Year => db::get_usage_entries_by_year(
+                &conn,
+                &period_for_query,
+                &assistant_for_query,
+                &scope,
+            )?,
             ModelSessionPeriod::Range(start, end) => {
-                db::get_usage_entries_by_range(&conn, &start, &end, &assistant_for_query)?
+                db::get_usage_entries_by_range(&conn, &start, &end, &assistant_for_query, &scope)?
             }
         };
         Ok::<_, String>(collect_model_session_details(
@@ -335,7 +365,10 @@ pub async fn get_model_sessions(
 }
 
 /// API 5: 獲取可用的有使用記錄月份
-pub async fn get_available_months(Path(assistant): Path<String>) -> impl IntoResponse {
+pub async fn get_available_months(
+    Path(assistant): Path<String>,
+    Query(device): Query<DeviceQuery>,
+) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
         return (
@@ -344,10 +377,20 @@ pub async fn get_available_months(Path(assistant): Path<String>) -> impl IntoRes
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let res: Result<Vec<String>, String> = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        db::get_available_months(&conn, &assistant)
+        db::get_available_months(&conn, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -365,6 +408,7 @@ pub async fn get_available_months(Path(assistant): Path<String>) -> impl IntoRes
 /// API 6: 獲取指定月份的統計摘要數據
 pub async fn get_monthly_details(
     Path((assistant, year_month)): Path<(String, String)>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -374,10 +418,20 @@ pub async fn get_monthly_details(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let report = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = db::get_usage_entries_by_month(&conn, &year_month, &assistant)?;
+        let entries = db::get_usage_entries_by_month(&conn, &year_month, &assistant, &scope)?;
         if entries.is_empty() {
             return Ok(None);
         }
@@ -385,13 +439,14 @@ pub async fn get_monthly_details(
         Ok::<_, String>(Some((
             year_month,
             build_period_report(&entries, str::to_string, &pricing_rules),
+            usage_by_device(dated_entries(&entries), &pricing_rules),
         )))
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
     match report {
-        Ok(Some((year_month, report))) => Json(MonthlyDetailsResponse {
+        Ok(Some((year_month, report, devices))) => Json(MonthlyDetailsResponse {
             year_month,
             summary: report.summary,
             daily_breakdown: report
@@ -412,6 +467,7 @@ pub async fn get_monthly_details(
             projects: report.projects,
             models: report.models,
             agent_breakdown: report.agent_breakdown,
+            devices,
         })
         .into_response(),
         Ok(None) => (
@@ -430,6 +486,7 @@ pub async fn get_monthly_details(
 /// API 6b: 獲取自訂日期區間（含頭尾）的統計摘要數據，回應格式與月報相同
 pub async fn get_range_details(
     Path((assistant, start, end)): Path<(String, String, String)>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -439,6 +496,16 @@ pub async fn get_range_details(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
     let Some((start, end)) = parse_date_range(&start, &end) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -451,7 +518,7 @@ pub async fn get_range_details(
 
     let report = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = db::get_usage_entries_by_range(&conn, &start, &end, &assistant)?;
+        let entries = db::get_usage_entries_by_range(&conn, &start, &end, &assistant, &scope)?;
         if entries.is_empty() {
             return Ok(None);
         }
@@ -459,13 +526,14 @@ pub async fn get_range_details(
         Ok::<_, String>(Some((
             format!("{start}~{end}"),
             build_period_report(&entries, str::to_string, &pricing_rules),
+            usage_by_device(dated_entries(&entries), &pricing_rules),
         )))
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
     match report {
-        Ok(Some((period, report))) => Json(MonthlyDetailsResponse {
+        Ok(Some((period, report, devices))) => Json(MonthlyDetailsResponse {
             year_month: period,
             summary: report.summary,
             daily_breakdown: report
@@ -486,6 +554,7 @@ pub async fn get_range_details(
             projects: report.projects,
             models: report.models,
             agent_breakdown: report.agent_breakdown,
+            devices,
         })
         .into_response(),
         Ok(None) => (
@@ -957,6 +1026,7 @@ mod tests {
                     model: "gpt-5".to_string(),
                     mode: None,
                 }),
+                Query(DeviceQuery::default()),
             )
             .await
             .into_response();

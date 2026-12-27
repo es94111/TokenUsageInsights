@@ -1,0 +1,315 @@
+//! 快照內容：把本機收集的使用量列轉成每月一份的 JSON Lines，再還原回來。
+//!
+//! 送出的欄位以 [`COLUMNS`] 為準。對話內容不在資料庫裡，只有 `session_name` 會帶到
+//! 第一句提示詞的前 100 字。`transcript_path` 與 `cwd` 刻意不列入；藏在識別欄位裡的路徑則由 [`scrub_paths`] 換成雜湊。
+
+use rusqlite::types::{Value, ValueRef};
+use serde_json::{Map, Number};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// 日期無法辨識的列（例如 `unknown`）集中在這一份。
+pub(crate) const OTHER_MONTH: &str = "other";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Kind {
+    Text,
+    Integer,
+    Real,
+}
+
+pub(crate) struct Column {
+    /// 快照與 `remote_usage_entries` 使用的名稱。
+    pub name: &'static str,
+    /// `usage_entries` 的欄位名稱。
+    local: &'static str,
+    pub kind: Kind,
+    pub required: bool,
+    /// 內容可能夾帶十六進位編碼的本機路徑。
+    scrub: bool,
+}
+
+const fn column(name: &'static str, kind: Kind, required: bool) -> Column {
+    Column {
+        name,
+        local: name,
+        kind,
+        required,
+        scrub: false,
+    }
+}
+
+const fn identity(name: &'static str, local: &'static str) -> Column {
+    Column {
+        name,
+        local,
+        kind: Kind::Text,
+        required: false,
+        scrub: true,
+    }
+}
+
+pub(crate) const COLUMNS: &[Column] = &[
+    column("assistant_type", Kind::Text, true),
+    column("timestamp", Kind::Text, true),
+    column("date", Kind::Text, true),
+    column("session_id", Kind::Text, true),
+    column("turn_no", Kind::Integer, true),
+    column("source_kind", Kind::Text, true),
+    column("session_name", Kind::Text, false),
+    column("version", Kind::Text, false),
+    column("model", Kind::Text, false),
+    column("model_id", Kind::Text, false),
+    column("tokens_input", Kind::Integer, false),
+    column("tokens_output", Kind::Integer, false),
+    column("tokens_cache_read", Kind::Integer, false),
+    column("tokens_cache_write", Kind::Integer, false),
+    column("tokens_cache_write_5m", Kind::Integer, false),
+    column("tokens_cache_write_1h", Kind::Integer, false),
+    column("tokens_reasoning", Kind::Integer, false),
+    column("tokens_total", Kind::Integer, false),
+    column("delta_input", Kind::Integer, false),
+    column("delta_output", Kind::Integer, false),
+    column("delta_cache_read", Kind::Integer, false),
+    column("delta_cache_write", Kind::Integer, false),
+    column("delta_cache_write_5m", Kind::Integer, false),
+    column("delta_cache_write_1h", Kind::Integer, false),
+    column("delta_reasoning", Kind::Integer, false),
+    column("delta_total", Kind::Integer, false),
+    column("duration_ms", Kind::Integer, false),
+    column("premium_requests", Kind::Integer, false),
+    column("reported_cost_usd", Kind::Real, false),
+    column("parent_session_id", Kind::Text, false),
+    column("agent_nickname", Kind::Text, false),
+    column("agent_role", Kind::Text, false),
+    column("reasoning_effort", Kind::Text, false),
+    identity("source_key", "source_dir_key"),
+    identity("usage_identity", "usage_identity"),
+    identity("import_source_id", "import_source_id"),
+];
+
+#[derive(Debug)]
+pub(crate) struct MonthSnapshot {
+    pub content: Vec<u8>,
+    pub sha256: String,
+    pub rows: usize,
+}
+
+pub(crate) fn is_valid_month(month: &str) -> bool {
+    month == OTHER_MONTH
+        || (month.len() == 7
+            && month.bytes().enumerate().all(|(index, byte)| match index {
+                4 => byte == b'-',
+                _ => byte.is_ascii_digit(),
+            }))
+}
+
+fn month_of(date: &str) -> &str {
+    date.get(..7)
+        .filter(|month| is_valid_month(month))
+        .unwrap_or(OTHER_MONTH)
+}
+
+/// 讀出本機收集的所有列。手動匯入的列屬於別的來源，不可當成這台電腦的資料再送出去。
+pub(crate) fn build(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+) -> Result<BTreeMap<String, MonthSnapshot>, String> {
+    let select = COLUMNS
+        .iter()
+        .map(|column| column.local)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {select} FROM usage_entries WHERE import_batch_id IS NULL"
+        ))
+        .map_err(|error| format!("準備讀取本機使用量失敗: {error}"))?;
+    let mut rows = stmt
+        .query([])
+        .map_err(|error| format!("讀取本機使用量失敗: {error}"))?;
+
+    let mut months: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    while let Some(row) = rows
+        .next()
+        .map_err(|error| format!("讀取本機使用量失敗: {error}"))?
+    {
+        let mut record = Map::new();
+        for (index, column) in COLUMNS.iter().enumerate() {
+            let value = row
+                .get_ref(index)
+                .map_err(|error| format!("讀取欄位 {} 失敗: {error}", column.name))?;
+            if let Some(value) = to_json(column, value, device_id) {
+                record.insert(column.name.to_string(), value);
+            }
+        }
+        let date = record
+            .get("date")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let month = month_of(date).to_string();
+        let line = serde_json::to_string(&record).map_err(|error| error.to_string())?;
+        months.entry(month).or_default().push(line);
+    }
+
+    Ok(months
+        .into_iter()
+        .map(|(month, mut lines)| {
+            // 收集器重讀對話時會刪除再新增，列的順序與 id 都會變；排序後內容相同
+            // 就得到相同雜湊，不會為了沒有變化的資料重寫檔案。
+            lines.sort_unstable();
+            let rows = lines.len();
+            let mut content = lines.join("\n").into_bytes();
+            content.push(b'\n');
+            let sha256 = hex::encode(Sha256::digest(&content));
+            (
+                month,
+                MonthSnapshot {
+                    content,
+                    sha256,
+                    rows,
+                },
+            )
+        })
+        .collect())
+}
+
+fn to_json(column: &Column, value: ValueRef<'_>, device_id: &str) -> Option<serde_json::Value> {
+    match value {
+        ValueRef::Null | ValueRef::Blob(_) => None,
+        ValueRef::Integer(value) => Some(value.into()),
+        ValueRef::Real(value) if column.kind == Kind::Integer => Some((value as i64).into()),
+        ValueRef::Real(value) => Number::from_f64(value).map(Into::into),
+        ValueRef::Text(bytes) => {
+            let text = String::from_utf8_lossy(bytes);
+            if text.is_empty() && !column.required {
+                None
+            } else if column.scrub {
+                Some(scrub_paths(&text, device_id).into())
+            } else {
+                Some(text.into_owned().into())
+            }
+        }
+    }
+}
+
+/// 把識別字串中以十六進位編碼的絕對路徑換成雜湊，其餘部分（包含費用彙整依賴的
+/// `:call:` 標記）保持原樣。加入裝置 ID 是為了讓不同電腦的相同路徑得到不同結果。
+fn scrub_paths(text: &str, device_id: &str) -> String {
+    let mut output = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        let hex_len = rest
+            .find(|c: char| !c.is_ascii_hexdigit())
+            .unwrap_or(rest.len());
+        let (run, tail) = rest.split_at(hex_len);
+        if is_encoded_path(run) {
+            let digest = Sha256::digest(format!("{device_id}:{run}").as_bytes());
+            output.push_str(&hex::encode(digest)[..16]);
+        } else {
+            output.push_str(run);
+        }
+        let next = tail.chars().next().map_or(0, char::len_utf8);
+        output.push_str(&tail[..next]);
+        rest = &tail[next..];
+    }
+    output
+}
+
+fn is_encoded_path(run: &str) -> bool {
+    let Ok(bytes) = hex::decode(run) else {
+        return false;
+    };
+    match bytes.as_slice() {
+        [b'/', _, ..] | [b'\\', b'\\', ..] => true,
+        [drive, b':', b'/' | b'\\', ..] => drive.is_ascii_alphabetic(),
+        _ => false,
+    }
+}
+
+/// 還原一個月份的快照，欄位順序與 [`COLUMNS`] 相同。任何一列不合格就整份拒絕，
+/// 避免只匯入一半。
+pub(crate) fn parse(month: &str, content: &[u8]) -> Result<Vec<Vec<Value>>, String> {
+    let text = std::str::from_utf8(content).map_err(|_| "快照不是 UTF-8 文字".to_string())?;
+    text.lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let record: Map<String, serde_json::Value> = serde_json::from_str(line)
+                .map_err(|error| format!("第 {} 行格式錯誤: {error}", index + 1))?;
+            let date = record
+                .get("date")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            if month_of(date) != month {
+                return Err(format!("第 {} 行不屬於 {month}", index + 1));
+            }
+            COLUMNS
+                .iter()
+                .map(|column| {
+                    from_json(column, record.get(column.name))
+                        .ok_or_else(|| format!("第 {} 行的 {} 不正確", index + 1, column.name))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn from_json(column: &Column, value: Option<&serde_json::Value>) -> Option<Value> {
+    match value {
+        None | Some(serde_json::Value::Null) => (!column.required).then_some(Value::Null),
+        Some(value) => match column.kind {
+            Kind::Text => value.as_str().map(|text| Value::Text(text.to_string())),
+            Kind::Integer => value.as_i64().map(Value::Integer),
+            Kind::Real => value.as_f64().map(Value::Real),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encoded_paths_are_hashed_and_call_markers_survive() {
+        for path in [
+            "/Users/evan/.copilot",
+            r"C:\Users\evan\.copilot",
+            r"\\?\C:\Users\evan",
+        ] {
+            let key = hex::encode(path);
+            let source = format!("copilot-cli-agents:{key}:session:2026-12-26:main:call:abc123");
+            let scrubbed = scrub_paths(&source, "device-a");
+            assert!(!scrubbed.contains(&key), "{path}");
+            assert!(scrubbed.starts_with("copilot-cli-agents:"));
+            assert!(scrubbed.ends_with(":session:2026-12-26:main:call:abc123"));
+            assert_eq!(scrubbed, scrub_paths(&source, "device-a"));
+            assert_ne!(scrubbed, scrub_paths(&source, "device-b"));
+            assert!(!scrub_paths(&format!("source={key};call=x"), "d").contains(&key));
+        }
+    }
+
+    #[test]
+    fn ordinary_identifiers_are_left_alone() {
+        for text in [
+            "rollout-2026-12-26T10-00-00-019b5a00",
+            "agent=6d61696e;model=6770742d35",
+            "會話 2f",
+        ] {
+            assert_eq!(scrub_paths(text, "d"), text);
+        }
+    }
+
+    #[test]
+    fn months_and_malformed_rows_are_checked() {
+        assert!(is_valid_month("2026-12"));
+        assert!(is_valid_month(OTHER_MONTH));
+        assert!(!is_valid_month("2026/12"));
+        assert!(!is_valid_month("../../x"));
+        assert_eq!(month_of("unknown"), OTHER_MONTH);
+        assert!(parse("2026-12", b"{").is_err());
+        assert!(parse("2026-12", br#"{"date":"2026-12-01"}"#).is_err());
+        let row = br#"{"assistant_type":"claude","timestamp":"2026-12-01T00:00:00Z","date":"2026-12-01","session_id":"s","turn_no":1,"source_kind":"legacy","future_field":1}"#;
+        assert_eq!(parse("2026-12", row).unwrap().len(), 1);
+        assert!(parse("2026-11", row).is_err());
+    }
+}

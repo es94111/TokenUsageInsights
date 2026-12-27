@@ -20,7 +20,7 @@
     document.documentElement.setAttribute('data-theme', savedTheme);
   </script>
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="/static/styles.css?v=41">
+  <link rel="stylesheet" href="/static/styles.css?v=42">
   <!-- Chart.js for beautiful charts -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <!-- Marked.js for rendering markdown response -->
@@ -49,7 +49,7 @@
       <div class="sidebar-section agent-selector-section">
         <h3 data-i18n="select_assistant_label">Agent 類型</h3>
         <div class="assistant-badges-container" id="assistant-badges-container">
-          <button class="assistant-badge-btn assistant-all-btn" data-value="all" data-i18n-title="all_agents_badge_title" title="合併本機所有 Agent 的用量與費用" aria-label="合併本機所有 Agent 的用量與費用">
+          <button class="assistant-badge-btn assistant-all-btn" data-value="all" data-i18n-title="all_agents_badge_title" title="合併所有 Agent 的用量與費用" aria-label="合併所有 Agent 的用量與費用">
             <span class="control-svg-icon assistant-all-icon" aria-hidden="true">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M12 3 3 7.5l9 4.5 9-4.5L12 3Z" />
@@ -107,6 +107,13 @@
         <button type="button" id="tab-btn-monthly" data-period="monthly" aria-pressed="false" data-i18n="tab_monthly">月度</button>
         <button type="button" id="tab-btn-yearly" data-period="yearly" aria-pressed="false" data-i18n="tab_yearly">年度</button>
         <button type="button" id="tab-btn-range" data-period="range" aria-pressed="false" data-i18n="tab_range">區間</button>
+      </div>
+
+      <!-- 電腦篩選：有其他電腦的資料時才顯示 -->
+      <div class="sidebar-section hidden" id="device-section">
+        <h3><label for="device-select" data-i18n="device_filter_title">電腦</label></h3>
+        <select id="device-select" class="premium-select" style="margin: 0; box-sizing: border-box; width: 100%;"></select>
+        <ul id="device-usage" class="device-usage hidden"></ul>
       </div>
 
       <!-- Section 1: Daily Selector (for daily tab) -->
@@ -549,7 +556,7 @@
             <div class="agent-share-header">
               <div class="agent-share-heading">
                 <h3 id="daily-agent-share-title" data-i18n="agent_share_title">Agent 用量分佈</h3>
-                <p class="agent-share-caption" data-i18n="agent_share_caption">合併本機所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
+                <p class="agent-share-caption" data-i18n="agent_share_caption">合併所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
               </div>
               <span class="agent-share-count" id="daily-agent-share-count" aria-live="polite"></span>
             </div>
@@ -763,7 +770,7 @@
             <div class="agent-share-header">
               <div class="agent-share-heading">
                 <h3 id="monthly-agent-share-title" data-i18n="agent_share_title">Agent 用量分佈</h3>
-                <p class="agent-share-caption" data-i18n="agent_share_caption">合併本機所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
+                <p class="agent-share-caption" data-i18n="agent_share_caption">合併所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
               </div>
               <span class="agent-share-count" id="monthly-agent-share-count" aria-live="polite"></span>
             </div>
@@ -960,7 +967,7 @@
             <div class="agent-share-header">
               <div class="agent-share-heading">
                 <h3 id="yearly-agent-share-title" data-i18n="agent_share_title">Agent 用量分佈</h3>
-                <p class="agent-share-caption" data-i18n="agent_share_caption">合併本機所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
+                <p class="agent-share-caption" data-i18n="agent_share_caption">合併所有 Agent 的 Token 與估算費用；點選任一 Agent 可切換到該 Agent 的同期報表。</p>
               </div>
               <span class="agent-share-count" id="yearly-agent-share-count" aria-live="polite"></span>
             </div>
@@ -1712,6 +1719,6 @@ cd TokenUsageInsights</code></pre>
   <div class="sidebar-overlay" id="sidebar-overlay"></div>
 
   <!-- Frontend Javascript logic -->
-  <script type="module" src="/static/app.js?v=85"></script>
+  <script type="module" src="/static/app.js?v=86"></script>
 </body>
 </html>

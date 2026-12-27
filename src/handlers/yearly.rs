@@ -2,10 +2,19 @@ use super::*;
 use crate::db;
 use crate::pricing::load_prepared_pricing_rules;
 use crate::reporting::build_period_report;
-use axum::{extract::Path, http::StatusCode, response::IntoResponse, Json};
+use crate::sync::report::usage_by_device;
+use axum::{
+    extract::{Path, Query},
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
 
 /// API 12: 獲取可用的有使用記錄年份
-pub async fn get_available_years(Path(assistant): Path<String>) -> impl IntoResponse {
+pub async fn get_available_years(
+    Path(assistant): Path<String>,
+    Query(device): Query<DeviceQuery>,
+) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
         return (
@@ -14,10 +23,20 @@ pub async fn get_available_years(Path(assistant): Path<String>) -> impl IntoResp
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let res: Result<Vec<String>, String> = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        db::get_available_years(&conn, &assistant)
+        db::get_available_years(&conn, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -35,6 +54,7 @@ pub async fn get_available_years(Path(assistant): Path<String>) -> impl IntoResp
 /// API 13: 獲取指定年份的統計摘要數據
 pub async fn get_yearly_details(
     Path((assistant, year)): Path<(String, String)>,
+    Query(device): Query<DeviceQuery>,
 ) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -44,10 +64,20 @@ pub async fn get_yearly_details(
         )
             .into_response();
     }
+    let scope = match device.scope() {
+        Ok(scope) => scope,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response()
+        }
+    };
 
     let report = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = db::get_usage_entries_by_year(&conn, &year, &assistant)?;
+        let entries = db::get_usage_entries_by_year(&conn, &year, &assistant, &scope)?;
         if entries.is_empty() {
             return Ok(None);
         }
@@ -57,13 +87,14 @@ pub async fn get_yearly_details(
             |date| date.get(..7).unwrap_or("Unknown").to_string(),
             &pricing_rules,
         );
-        Ok::<_, String>(Some((year, report)))
+        let devices = usage_by_device(monthly::dated_entries(&entries), &pricing_rules);
+        Ok::<_, String>(Some((year, report, devices)))
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
     match report {
-        Ok(Some((year, report))) => Json(YearlyDetailsResponse {
+        Ok(Some((year, report, devices))) => Json(YearlyDetailsResponse {
             year,
             summary: report.summary,
             monthly_breakdown: report
@@ -84,6 +115,7 @@ pub async fn get_yearly_details(
             projects: report.projects,
             models: report.models,
             agent_breakdown: report.agent_breakdown,
+            devices,
         })
         .into_response(),
         Ok(None) => (
