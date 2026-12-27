@@ -813,10 +813,30 @@ fn legacy_unified_database_paths() -> Vec<PathBuf> {
     paths
 }
 
+/// 資料庫含有對話內容。限制目錄就足以擋住同一台電腦的其他帳號，也涵蓋 SQLite 之後
+/// 才建立的 `-wal` 與 `-shm`。Windows 的使用者目錄預設就只有本人能讀。
+#[cfg(unix)]
+fn allow_only_the_owner(dir: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Ok(metadata) = fs::metadata(dir) else {
+        return;
+    };
+    let mode = metadata.permissions().mode();
+    if mode & 0o077 != 0 {
+        // 目錄可能屬於其他帳號（例如掛載的磁碟區），無法修改時仍要能使用。
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700));
+    }
+}
+
+#[cfg(not(unix))]
+fn allow_only_the_owner(_: &std::path::Path) {}
+
 /// Get connection to centralized SQLite DB
 pub fn get_db_conn() -> Result<Connection, String> {
     let dir = get_insights_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("無法建立資料庫目錄 {:?}: {}", dir, error))?;
+    allow_only_the_owner(&dir);
     let db_path = dir.join("token_usage_insights.db");
 
     // Automatically move old centralized database if it exists in the legacy folder

@@ -10,23 +10,14 @@
   <meta property="og:type" content="website">
   <!-- Favicon -->
   <link rel="icon" type="image/x-icon" href="/static/favicon-v2.ico">
-  <!-- Google Fonts: IBM Plex Sans & Mono -->
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600;700&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <!-- Prevent flash of theme mode -->
-  <script>
-    const savedTheme = localStorage.getItem('theme') || 'dark';
-    document.documentElement.setAttribute('data-theme', savedTheme);
-  </script>
+  <script src="/static/theme-init.js"></script>
   <!-- CSS Stylesheet -->
   <link rel="stylesheet" href="/static/styles.css?v=43">
-  <!-- Chart.js for beautiful charts -->
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-  <!-- Marked.js for rendering markdown response -->
-  <script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
-  <!-- DOMPurify to sanitize rendered markdown -->
-  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.3/dist/purify.min.js"></script>
+  <!-- 第三方程式一律放在本機，頁面不連到任何外部網站 -->
+  <script src="/static/vendor/chart-4.6.4.min.js"></script>
+  <script src="/static/vendor/marked-15.0.12.min.js"></script>
+  <script src="/static/vendor/dompurify-3.5.2.min.js"></script>
 </head>
 <body>
   <a class="skip-link" href="#main-content" data-i18n="skip_to_content">跳到主要內容</a>

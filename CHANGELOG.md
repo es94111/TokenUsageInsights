@@ -4,6 +4,27 @@
 
 ## [未發行]
 
+## [1.13.1] - 2026-12-27
+
+安全性更新，建議每台電腦都更新。
+
+### 安全性
+
+- 更新 `serde_json`、`url`、`rustls-webpki`、`webpki-roots`、`quinn-proto`、`quinn-udp` 等相依套件，修正已公告的弱點。其中 `serde_json` 的弱點會讓一個特製的記錄檔造成看板反覆當掉。
+- 看板只接受自己頁面發出的請求。過去惡意網頁可以把自己的網域改指到本機，藉由使用者的瀏覽器讀取對話或匯入資料。
+- 看板不再從外部網站載入程式與字型。Chart.js、marked 與 DOMPurify 改放在安裝目錄，離線也能使用，並加上 Content-Security-Policy，禁止頁面執行外來程式或把對話內容傳到外部。
+- macOS 與 Linux 的資料目錄改為只有本人能讀取，同一台電腦的其他帳號無法再讀取對話內容。既有的目錄會在啟動時修正。
+
+### 修正
+
+- 修正在 macOS 重新安裝常駐服務時，舊看板還沒結束就啟動新看板，出現 `Bootstrap failed: 5: Input/output error` 且看板沒有啟動的問題。
+
+### 相容性
+
+- 移除 `CORS_ALLOWED_ORIGINS`。其他網站不能再呼叫看板的 API，既有設定會被忽略。
+- 看板只能用 `localhost`、`127.0.0.1` 或 `[::1]` 開啟，不能使用自訂的主機名稱。
+- 沒有安裝 IBM Plex 字型的電腦會改用系統字型。
+
 ## [1.13.0] - 2026-12-27
 
 看板執行時會自動與其他電腦同步，並改為只接受這台電腦的連線。
@@ -1394,7 +1415,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...HEAD
+[1.13.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/es94111/TokenUsageInsights/compare/f896e22708eca031f253dcbe59e0eb7dccedbcd7...v1.12.0
 [1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1

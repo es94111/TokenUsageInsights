@@ -598,7 +598,6 @@ claude       legacy             /Volumes/SSD/old-claude                         
 | `MUSE_DIR` | `~/.local/share/muse` | Muse Code 데이터 디렉터리. `sessions`를 포함해야 함 |
 | `MCODE_DIR` | `~/.minimax/v2` | MiniMax Code 데이터 디렉터리. `sessions`를 포함해야 함 |
 | `MCODE_STATE_DB` | `~/.minimax/v2/sqlite/runtime-state.sqlite` | MiniMax Code runtime 데이터베이스(읽기 전용). 작업 디렉터리와 Session 이름 제공 |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:<PORT>,http://127.0.0.1:<PORT>` | 쉼표로 구분한 허용 CORS origin |
 
 <a id="config-file"></a>
 
@@ -885,14 +884,14 @@ token-usage-insights update --check
 # 최신 버전으로 자동 업데이트 (--force, --target-version 지원)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.13.0
+token-usage-insights update --target-version v1.13.1
 ```
 
 환경 변수로 버전과 설치 경로를 제어할 수 있습니다(모두 선택 사항).
 
 | 변수 | 대상 플랫폼 | 설명 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.13.0`); 기본값은 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.13.1`); 기본값은 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh`에 전달할 설치 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh`에 전달할 실행 파일 링크 디렉터리 |
 

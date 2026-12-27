@@ -40,7 +40,7 @@ mkdir -p "$stub_dir"
 cat > "${stub_dir}/uname" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == "-s" ]]; then
-  echo Linux
+  echo "${STUB_UNAME:-Linux}"
 else
   exec /usr/bin/uname "$@"
 fi
@@ -232,7 +232,31 @@ check_environment "$unit_three" "HOST" "127.0.0.1" "重裝後"
 check_environment "$unit_three" "PORT" "3999" "重裝後"
 check_environment "$unit_one" "HOST" "127.0.0.1" "全新安裝"
 
-begin_scenario "情境 5：shell/token-usage-insights.service 範本"
+begin_scenario "情境 5：macOS 等舊服務結束後才啟動新服務"
+if ! command -v plutil >/dev/null 2>&1; then
+  printf 'skip - 找不到 plutil，略過此檢查\n'
+else
+  # 模擬 launchd：bootout 立即返回，但舊服務再查詢兩次後才消失；在那之前 bootstrap 會失敗。
+  cat > "${stub_dir}/launchctl" <<'STUB'
+#!/usr/bin/env bash
+left="$(cat "$LAUNCHCTL_STATE")"
+case "$1" in
+  bootout) echo 2 > "$LAUNCHCTL_STATE" ;;
+  print) ((left > 0)) || exit 113; echo $((left - 1)) > "$LAUNCHCTL_STATE" ;;
+  bootstrap) ((left == 0)) || { echo "Bootstrap failed: 5: Input/output error" >&2; exit 5; } ;;
+esac
+STUB
+  chmod +x "${stub_dir}/launchctl"
+  echo 0 > "${tmp_root}/launchctl.state"
+  if STUB_UNAME=Darwin LAUNCHCTL_STATE="${tmp_root}/launchctl.state" \
+    install_into "${tmp_root}/app-mac" "$(new_home mac)" >/dev/null; then
+    pass "舊服務尚未結束時，安裝仍能完成"
+  else
+    fail "舊服務尚未結束時，安裝不應失敗"
+  fi
+fi
+
+begin_scenario "情境 6：shell/token-usage-insights.service 範本"
 template="${repo_root}/shell/token-usage-insights.service"
 if [[ ! -f "$template" ]]; then
   fail "範本不存在：${template}"
@@ -246,7 +270,7 @@ else
   fi
 fi
 
-begin_scenario "情境 6：systemd-analyze --user verify（僅在可用時執行）"
+begin_scenario "情境 7：systemd-analyze --user verify（僅在可用時執行）"
 if ! command -v systemd-analyze >/dev/null 2>&1; then
   printf 'skip - 找不到 systemd-analyze，略過此檢查\n'
 elif systemd-analyze --user verify "$unit_one" > "${tmp_root}/systemd-analyze.log" 2>&1; then
