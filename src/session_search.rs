@@ -595,7 +595,7 @@ fn load_indexed_files_map(conn: &Connection) -> Result<HashMap<String, IndexedFi
 }
 
 /// 依本機對話日誌檔案的 `size` 與 `mtime` 增量更新 SQLite 全文搜尋索引。
-pub(crate) fn sync_search_index_with_cancel(
+pub fn sync_search_index_with_cancel(
     conn: &mut Connection,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {

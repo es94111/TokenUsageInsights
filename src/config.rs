@@ -65,7 +65,7 @@ impl Harness {
 }
 
 #[derive(Debug, Default, Deserialize)]
-pub(crate) struct SourceConfig {
+pub struct SourceConfig {
     #[serde(default)]
     additional_sources: BTreeMap<Harness, Vec<PathBuf>>,
     /// 實際載入的設定檔路徑；由 [`SourceConfig::parse`] 填入，僅供啟動訊息顯示，
@@ -99,7 +99,7 @@ pub(crate) fn read_config_file() -> Result<Option<(PathBuf, String)>, String> {
 }
 
 impl SourceConfig {
-    pub(crate) fn load() -> Result<Self, String> {
+    pub fn load() -> Result<Self, String> {
         match read_config_file()? {
             Some((path, content)) => Self::parse(&content, &path),
             None => Ok(Self::default()),
@@ -133,7 +133,7 @@ impl SourceConfig {
     /// 被讀到、路徑是否還存在，以及哪些路徑因為重複而未生效。
     ///
     /// 沒有任何額外來源時回傳 `None`，避免預設安裝每次啟動都多印一段沒有內容的訊息。
-    pub(crate) fn additional_sources_report(&self) -> Option<String> {
+    pub fn additional_sources_report(&self) -> Option<String> {
         let total: usize = self.additional_sources.values().map(Vec::len).sum();
         if total == 0 {
             return None;

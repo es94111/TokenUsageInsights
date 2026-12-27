@@ -10,7 +10,7 @@ const ALIAS_DEPLOYMENT: &str = "config.yaml 別名";
 
 /// `config.yaml` 的 `pricing.models` 解析結果。
 #[derive(Debug, Default)]
-pub(crate) struct PricingOverrides {
+pub struct PricingOverrides {
     /// 自訂數值價格（設定檔順序），會排在 pricing.csv 規則之前。
     pub(crate) rules: Vec<PricingRule>,
     /// 正規化別名 → 已解析的目標模型標籤。
@@ -24,7 +24,7 @@ pub(crate) struct PricingOverrides {
 }
 
 /// 讀取 `config.yaml` 的 `pricing` 區塊；任何錯誤都只回報 warning，不影響看板。
-pub(crate) fn load_overrides(base_rules: &[PricingRule]) -> PricingOverrides {
+pub fn load_overrides(base_rules: &[PricingRule]) -> PricingOverrides {
     let (path, content) = match crate::config::read_config_file() {
         Ok(Some(found)) => found,
         Ok(None) => return PricingOverrides::default(),
@@ -201,7 +201,7 @@ pub(crate) fn parse_overrides(
 }
 
 /// 啟動訊息：列出已載入的自訂價格與所有被忽略的設定；沒有任何內容時回傳 `None`。
-pub(crate) fn startup_report(overrides: &PricingOverrides) -> Option<String> {
+pub fn startup_report(overrides: &PricingOverrides) -> Option<String> {
     if overrides.entries.is_empty() && overrides.warnings.is_empty() {
         return None;
     }

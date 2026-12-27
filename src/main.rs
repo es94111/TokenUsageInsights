@@ -12,44 +12,15 @@ use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-mod antigravity;
-mod antigravity_metadata;
-mod blob_export;
-mod browser;
-mod cli;
-mod config;
-mod copilot;
-mod db;
-mod grok;
-mod handlers;
-mod maintenance;
-mod mcode;
-mod muse;
-mod omp;
-mod paths;
-mod pi;
-mod pricing;
-mod pricing_config;
-mod reporting;
-mod session_details;
-mod session_files;
-mod session_identity;
-mod session_search;
-mod statusline_command;
-mod sync;
-mod timeline;
-mod updater;
-mod vscode;
-
-use handlers::*;
+use token_usage_insights::{
+    browser, cli, config, db, handlers::*, paths, pricing, pricing_config, session_search, sync,
+    updater,
+};
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
 const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 /// 只供容器使用：容器內必須綁定所有介面，才能由主機端的 `-p 127.0.0.1:...` 轉入。
 const ALLOW_REMOTE_ENV: &str = "TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE";
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// ISO date (YYYY-MM-DD) of the source commit, or empty when git metadata was unavailable.
-const APP_BUILD_DATE: &str = env!("APP_BUILD_DATE");
 
 fn import_usage_route() -> axum::routing::MethodRouter {
     post(import_usage_day).layer(DefaultBodyLimit::max(MAX_IMPORT_PAYLOAD_BYTES))

@@ -161,9 +161,7 @@ fn merge_pricing_rules(base: Vec<PricingRule>, overrides: &[PricingRule]) -> Vec
 /// 把 `config.yaml` 的設定警告記為已輸出。
 ///
 /// 啟動訊息已經完整列過一次，若不在這裡登記，執行期第一次計價會再印一次。
-pub(crate) fn mark_pricing_config_warnings_reported(
-    overrides: &crate::pricing_config::PricingOverrides,
-) {
+pub fn mark_pricing_config_warnings_reported(overrides: &crate::pricing_config::PricingOverrides) {
     if overrides.warnings.is_empty() {
         return;
     }

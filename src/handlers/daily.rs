@@ -9,14 +9,15 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::db;
-use crate::pricing::{load_prepared_pricing_rules, PreparedPricingRules};
+use crate::pricing::PreparedPricingRules;
 use crate::reporting::{
     group_sessions, latest_usage_entry, session_durations_by_identity, summarize_models_by_mode,
 };
+use crate::reports;
 use crate::session_details::load_session_details;
 use crate::session_search;
 use crate::statusline_command::statusline_command;
-use crate::sync::{remote_device_id, report::usage_by_device};
+use crate::sync::remote_device_id;
 
 #[cfg(test)]
 use crate::db::TokenStats;
@@ -25,7 +26,7 @@ use crate::timeline::{parse_grok_timeline, TimelineItem};
 #[cfg(test)]
 use std::{fs::File, io::BufReader};
 
-fn aggregate_usage_details(
+pub(crate) fn aggregate_usage_details(
     entries_with_type: &[crate::db::UsageDayRecordWithAssistant],
     pricing_rules: &PreparedPricingRules,
 ) -> (
@@ -461,59 +462,26 @@ pub async fn get_usage_details(
         }
     };
 
-    let assistant_clone = assistant.clone();
-    let date_clone = date.clone();
+    let report = tokio::task::spawn_blocking(move || {
+        let conn = db::get_db_conn()?;
+        reports::daily(&conn, &date, &assistant, &scope)
+    })
+    .await
+    .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
-    let entries_res: Result<Vec<crate::db::UsageDayRecordWithAssistant>, String> =
-        tokio::task::spawn_blocking(move || {
-            let conn = db::get_db_conn()?;
-            db::get_usage_entries_by_date_in_scope(&conn, &date_clone, &assistant_clone, &scope)
-        })
-        .await
-        .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
-
-    let entries_with_type = match entries_res {
-        Ok(e) => e,
-        Err(err) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": err })),
-            )
-                .into_response()
-        }
-    };
-
-    if entries_with_type.is_empty() {
-        return (
+    match report {
+        Ok(Some(report)) => Json(report).into_response(),
+        Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "找不到該日期的使用量資料。" })),
         )
-            .into_response();
+            .into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
     }
-
-    let pricing_rules = load_prepared_pricing_rules();
-    let (summary, sessions_summary, entries, models) =
-        aggregate_usage_details(&entries_with_type, &pricing_rules);
-    let devices = usage_by_device(
-        entries_with_type
-            .iter()
-            .map(|row| (&row.record.entry, row.assistant_type.as_str())),
-        &pricing_rules,
-    );
-
-    Json(UsageDetailsResponse {
-        date,
-        home_dir: dirs::home_dir()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned(),
-        summary,
-        sessions: sessions_summary,
-        raw_entries: entries,
-        models,
-        devices,
-    })
-    .into_response()
 }
 
 /// 搜尋指定日期各會話中的所有 USER 提示詞

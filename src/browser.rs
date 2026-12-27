@@ -21,7 +21,7 @@ impl BrowserCommand {
     }
 }
 
-pub(crate) fn announce_dashboard(url: &str) {
+pub fn announce_dashboard(url: &str) {
     let stdin_is_terminal = io::stdin().is_terminal();
     let stdout_is_terminal = io::stdout().is_terminal();
     let service_mode = service_mode_from_value(std::env::var(SERVICE_MODE_ENV).ok().as_deref());

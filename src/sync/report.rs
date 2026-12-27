@@ -9,7 +9,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
-pub(crate) struct DeviceInfo {
+pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub is_local: bool,
@@ -20,7 +20,7 @@ pub(crate) struct DeviceInfo {
 
 /// 某一台電腦在查詢期間內的用量。`device_id` 省略代表本機。
 #[derive(Debug, Default, PartialEq, Serialize)]
-pub(crate) struct DeviceUsage {
+pub struct DeviceUsage {
     pub device_id: Option<String>,
     pub total_sessions: usize,
     pub total_tokens: u64,
@@ -28,7 +28,7 @@ pub(crate) struct DeviceUsage {
 }
 
 /// 還沒有其他電腦的資料時回傳空清單，畫面維持單機的樣子。
-pub(crate) fn list_devices(conn: &Connection) -> Result<Vec<DeviceInfo>, String> {
+pub fn list_devices(conn: &Connection) -> Result<Vec<DeviceInfo>, String> {
     let remote = store::list_devices(conn)?;
     if remote.is_empty() {
         return Ok(Vec::new());

@@ -1,0 +1,139 @@
+//! 報表查詢的同步入口，網頁 API 與原生桌面程式共用同一份邏輯。
+//!
+//! 這裡的函式會讀取 SQLite 並計算費用，可能需要數秒，呼叫端必須放在背景執行緒。
+//! 沒有資料時回傳 `None`，那是正常結果而不是錯誤。
+
+use crate::db::{self, DatedUsageEntry};
+use crate::handlers::{
+    aggregate_usage_details, dated_entries, MonthlyDailyBreakdown, MonthlyDetailsResponse,
+    UsageDetailsResponse, YearlyDetailsResponse, YearlyMonthlyBreakdown,
+};
+use crate::pricing::load_prepared_pricing_rules;
+use crate::reporting::build_period_report;
+use crate::sync::{report::usage_by_device, DeviceScope};
+use rusqlite::Connection;
+
+pub fn daily(
+    conn: &Connection,
+    date: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Option<UsageDetailsResponse>, String> {
+    let rows = db::get_usage_entries_by_date_in_scope(conn, date, assistant, scope)?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let pricing_rules = load_prepared_pricing_rules();
+    let (summary, sessions, raw_entries, models) = aggregate_usage_details(&rows, &pricing_rules);
+    let devices = usage_by_device(
+        rows.iter()
+            .map(|row| (&row.record.entry, row.assistant_type.as_str())),
+        &pricing_rules,
+    );
+    Ok(Some(UsageDetailsResponse {
+        date: date.to_string(),
+        home_dir: dirs::home_dir()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+        summary,
+        sessions,
+        raw_entries,
+        models,
+        devices,
+    }))
+}
+
+pub fn monthly(
+    conn: &Connection,
+    year_month: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Option<MonthlyDetailsResponse>, String> {
+    let entries = db::get_usage_entries_by_month(conn, year_month, assistant, scope)?;
+    Ok(by_day(year_month.to_string(), &entries))
+}
+
+/// `start` 與 `end` 都包含在內，格式必須先由呼叫端驗證。
+pub fn range(
+    conn: &Connection,
+    start: &str,
+    end: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Option<MonthlyDetailsResponse>, String> {
+    let entries = db::get_usage_entries_by_range(conn, start, end, assistant, scope)?;
+    Ok(by_day(format!("{start}~{end}"), &entries))
+}
+
+fn by_day(period: String, entries: &[DatedUsageEntry]) -> Option<MonthlyDetailsResponse> {
+    if entries.is_empty() {
+        return None;
+    }
+    let pricing_rules = load_prepared_pricing_rules();
+    let report = build_period_report(entries, str::to_string, &pricing_rules);
+    Some(MonthlyDetailsResponse {
+        year_month: period,
+        summary: report.summary,
+        daily_breakdown: report
+            .breakdown
+            .into_iter()
+            .map(|item| MonthlyDailyBreakdown {
+                date: item.label,
+                total_tokens: item.usage.total_tokens,
+                total_input_tokens: item.usage.input_tokens,
+                total_output_tokens: item.usage.output_tokens,
+                total_cache_read_tokens: item.usage.cache_read_tokens,
+                total_reasoning_tokens: item.usage.reasoning_tokens,
+                sessions_count: item.sessions_count,
+                cost_usd: item.usage.cost_usd,
+                agents: item.agents,
+            })
+            .collect(),
+        projects: report.projects,
+        models: report.models,
+        agent_breakdown: report.agent_breakdown,
+        devices: usage_by_device(dated_entries(entries), &pricing_rules),
+    })
+}
+
+pub fn yearly(
+    conn: &Connection,
+    year: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Option<YearlyDetailsResponse>, String> {
+    let entries = db::get_usage_entries_by_year(conn, year, assistant, scope)?;
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    let pricing_rules = load_prepared_pricing_rules();
+    let report = build_period_report(
+        &entries,
+        |date| date.get(..7).unwrap_or("Unknown").to_string(),
+        &pricing_rules,
+    );
+    Ok(Some(YearlyDetailsResponse {
+        year: year.to_string(),
+        summary: report.summary,
+        monthly_breakdown: report
+            .breakdown
+            .into_iter()
+            .map(|item| YearlyMonthlyBreakdown {
+                month: item.label,
+                total_tokens: item.usage.total_tokens,
+                total_input_tokens: item.usage.input_tokens,
+                total_output_tokens: item.usage.output_tokens,
+                total_cache_read_tokens: item.usage.cache_read_tokens,
+                total_reasoning_tokens: item.usage.reasoning_tokens,
+                sessions_count: item.sessions_count,
+                cost_usd: item.usage.cost_usd,
+                agents: item.agents,
+            })
+            .collect(),
+        projects: report.projects,
+        models: report.models,
+        agent_breakdown: report.agent_breakdown,
+        devices: usage_by_device(dated_entries(&entries), &pricing_rules),
+    }))
+}
