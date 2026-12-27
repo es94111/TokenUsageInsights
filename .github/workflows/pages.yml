@@ -21,6 +21,8 @@ concurrency:
 jobs:
   validate:
     name: Validate static site
+    # public/ 是上游的首頁，綁定上游的網域。這個 repo 沒有啟用 Pages，不部署。
+    if: github.repository_owner == 'doggy8088'
     runs-on: ubuntu-26.04
     steps:
       - name: Checkout

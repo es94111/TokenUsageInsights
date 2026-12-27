@@ -4,13 +4,17 @@
 
 ## [未發行]
 
+## [1.12.0] - 2026-12-27
+
+個人版本的第一個發行版，以上游 v1.11.1 為基礎，加入多台電腦的用量同步。
+
 ### 新增與改善
 
 - 新增 `sync` 子命令，透過共用資料夾與其他電腦交換用量。看板可依電腦篩選日、月、年與區間報表，並顯示各台小計與 Session 來源。
 
 ### 變更
 
-- 自動更新與 `update` 改從 `es94111/TokenUsageInsights` 取得版本，避免上游版本覆蓋多機同步功能。
+- 自動更新、`update` 與安裝腳本改從 `es94111/TokenUsageInsights` 取得版本，避免上游版本覆蓋多機同步功能。
 - 「全部 Agent」的說明文字不再寫「本機」，因為總數可能包含其他電腦。
 
 ### 資料影響
@@ -1363,7 +1367,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.1...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...HEAD
+[1.12.0]: https://github.com/es94111/TokenUsageInsights/compare/f896e22708eca031f253dcbe59e0eb7dccedbcd7...v1.12.0
 [1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
 [1.10.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.9.0...v1.10.0

@@ -14,7 +14,7 @@
 
 ### 1. 一行啟動或安裝看板
 
-> 這是加入多台電腦同步的個人版本。`npx token-usage-insights` 安裝的是上游版本，沒有 `sync` 功能。下列安裝腳本會從 `es94111/TokenUsageInsights` 的 GitHub Releases 下載；發布第一個版本之前，請先[從原始碼建置](#開發指令)。
+> 這是加入多台電腦同步的個人版本。`npx token-usage-insights` 安裝的是上游版本，沒有 `sync` 功能。下列安裝腳本會從 `es94111/TokenUsageInsights` 的 GitHub Releases 下載。
 
 已安裝 Node.js 18.18 或更新版本時，可直接執行，不會建立全域 npm 命令：
 
@@ -981,14 +981,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支援 --force 強制覆蓋、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.11.1
+token-usage-insights update --target-version v1.12.0
 ```
 
 環境變數可控制版本與安裝路徑（皆為選用）：
 
 | 變數 | 適用平台 | 說明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.11.1`。預設 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.12.0`。預設 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安裝目錄，會轉交給 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 執行檔連結目錄，會轉交給 `install.sh` |
 
@@ -1046,34 +1046,29 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Service
 
 ### CI 驗證
 
-`Release` workflow 在 PR、`main` 推送與版本標籤推送時執行相同的四平台驗證，涵蓋 Linux x86_64、Intel macOS、Apple Silicon macOS 與 Windows x86_64。除了 Rust 測試與零警告 release 建置，也會實際執行對應的安裝腳本（`install.sh` / `install.ps1`），安裝後啟動可執行檔並確認：
+`CI and Release` workflow 在 PR 與 `main` 推送時執行相同的驗證，也可以在 Actions 頁面手動觸發。只改 `docs/`、`tasks/` 或 `public/` 時不執行。
 
-- 服務會在指定埠號回應 `/api/<assistant>/pricing`
-- 回應內容確實載入了套件內的 `pricing.csv`
-- 全新的 `INSIGHTS_DIR` 會被建立並產生 SQLite 資料庫
+- **格式與前端**：`cargo fmt --check`、`cargo clippy` 與 `npm test`，並確認各處版本號一致、`CHANGELOG.md` 有這個版本的內容。
+- **四個平台**：Linux x86_64、Intel macOS、Apple Silicon macOS 與 Windows x86_64。除了 Rust 測試與零警告 release 建置，也會實際執行安裝腳本（`install.sh` / `install.ps1`），再啟動安裝好的程式確認：
+  - 服務會在指定埠號回應 `/api/<assistant>/pricing`
+  - 回應內容確實載入了套件內的 `pricing.csv`
+  - 全新的 `INSIGHTS_DIR` 會被建立並產生 SQLite 資料庫
 
 `get.sh` 與 `get.ps1` 也會在每次建置時先做語法檢查（`bash -n` 與 PowerShell AST 剖析），確保推送到 Release 的版本可以正常執行。
 
 ### 維護者發行
 
-先將版本與變更記錄提交並推送至 `main`，等待該 commit 的 `Release` workflow 四平台驗證全部成功，再建立附註標籤。驗證失敗時可修正後繼續使用原定版本號，因為此時尚未建立標籤。
+把新版本合併進 `main` 就會自動發行，不需要手動建立標籤：
 
-以下命令中的 `RUN_ID` 必須是此 `release_sha` 在 `main` 上的 push run；確認成功結果與四平台 jobs 後，再執行標籤命令：
+1. 更新 `Cargo.toml`、`Cargo.lock`、`package.json` 與 `package-lock.json` 的版本號。
+2. 在 `CHANGELOG.md` 加入 `## [X.Y.Z] - YYYY-MM-DD` 段落與文末的比較連結。用 `bash scripts/release-notes.sh X.Y.Z` 可以預覽 Release 說明。
+3. 開 PR，檢查通過後合併。
 
-```bash
-release_sha="$(git rev-parse HEAD)"
-gh run list --repo doggy8088/TokenUsageInsights --workflow release.yml \
-  --branch main --event push --commit "$release_sha"
-gh run watch RUN_ID --repo doggy8088/TokenUsageInsights --exit-status
-gh run view RUN_ID --repo doggy8088/TokenUsageInsights --json headSha,conclusion,jobs
-test "$(git rev-parse HEAD)" = "$release_sha"
-git tag -a vX.Y.Z "$release_sha"
-git push origin vX.Y.Z
-```
+`main` 的檢查全部通過後，workflow 會用同一次執行測過的檔案建立標籤與 Release。版本已經發行過時只做檢查。開啟自動更新的電腦會自行安裝新版本。
 
-正式標籤的 workflow 會核對同一 commit 已通過 `main` 驗證，然後重新驗證並建立 Release。一般 PR 與 `main` 驗證只產出 Actions artifacts，不會建立公開 Release 或發布 npm。標籤建立後仍須等待正式發佈與 npm 驗證成功。
+合併上游的更新後，也要換一個尚未發行過的版本號，才會產生新的 Release。
 
-npm 第一次上架、Trusted Publishing 的必要欄位、GitHub Environment、Repository variable 與後續 OIDC 自動發布流程，請依照 [npm 首次上架與 Trusted Publishing 設定](docs/npm-publishing.md) 操作。
+個人版本不發布到 npm。
 
 * * *
 

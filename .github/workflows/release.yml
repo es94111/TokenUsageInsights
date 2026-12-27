@@ -1,45 +1,81 @@
-name: Release
+name: CI and Release
 
+# PR：檢查並建置四個平台。
+# main：相同的檢查全部通過後，若 Cargo.toml 的版本尚未發行，就用這次測過的
+# 檔案建立標籤與 GitHub Release。版本已發行時只做檢查。
 on:
   pull_request:
     branches:
       - main
+    paths-ignore: &docs_only
+      - "docs/**"
+      - "tasks/**"
+      - "public/**"
   push:
     branches:
       - main
-    tags:
-      - "*"
+    paths-ignore: *docs_only
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+# PR 有新的推送時取消舊的檢查。main 的每次執行都各自完成，不可取消進行中的發行。
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
-  preflight:
-    name: Verify pre-tag validation
+  checks:
+    name: Format, lint and frontend tests
     runs-on: ubuntu-26.04
-    permissions:
-      actions: read
+    timeout-minutes: 20
     steps:
-      - name: Require successful validation of the exact main commit before releasing
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Preview release notes and verify versions match
         shell: bash
         run: |
           set -euo pipefail
-          count="$(gh run list --repo "$GITHUB_REPOSITORY" \
-            --workflow release.yml --branch main --event push \
-            --commit "$GITHUB_SHA" --status success --limit 1 \
-            --json databaseId --jq 'length')"
-          if [[ "$count" -ne 1 ]]; then
-            echo "::error::This commit must pass the Release workflow on main before creating a release tag."
-            exit 1
-          fi
+          version="$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          for file in package.json package-lock.json; do
+            if [[ "$(jq -r .version "$file")" != "$version" ]]; then
+              echo "::error file=$file::版本與 Cargo.toml 的 $version 不同"
+              exit 1
+            fi
+          done
+          bash scripts/release-notes.sh "$version" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          package-manager-cache: false
+
+      - name: Test frontend and npm wrapper
+        run: npm test
 
   build:
-    needs: preflight
     name: Build ${{ matrix.target }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     env:
       # Enforce the zero-warnings build policy documented in AGENTS.md.
       RUSTFLAGS: "-D warnings"
@@ -68,21 +104,23 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      - name: Resolve package version and verify release tag
+      - name: Resolve package version
         shell: bash
         run: |
           set -euo pipefail
           cargo_version="$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)"
           echo "RELEASE_TAG=v$cargo_version" >> "$GITHUB_ENV"
-          if [[ "$GITHUB_REF" == refs/tags/* && "$GITHUB_REF_NAME" != "v$cargo_version" ]]; then
-            echo "::error::Tag ($GITHUB_REF_NAME) does not match Cargo.toml version (v$cargo_version)"
-            exit 1
-          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run Rust tests
         run: cargo test --locked --target ${{ matrix.target }}
@@ -126,6 +164,11 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Test generated Windows status line command
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .\tests\windows-statusline-command.test.ps1 -Executable .\target\${{ matrix.target }}\release\${{ matrix.executable }}
 
       - name: Stage release package
         shell: bash
@@ -283,200 +326,66 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
           if-no-files-found: error
+          retention-days: 14
 
   release:
-    name: Create GitHub Release
-    if: startsWith(github.ref, 'refs/tags/')
+    name: Publish GitHub Release
+    if: github.ref == 'refs/heads/main'
+    needs: [checks, build]
     runs-on: ubuntu-26.04
-    needs: build
+    timeout-minutes: 15
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
 
     steps:
-      - name: Download release assets
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Check whether this version is already released
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="$(grep '^version' Cargo.toml | head -n1 | cut -d'"' -f2)"
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "::notice::$tag 已經發行，這次只做檢查。"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
+            echo "::error::標籤 $tag 已存在但沒有對應的 Release，請先確認標籤指向的 commit。"
+            exit 1
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download the assets tested in this run
+        if: steps.version.outputs.publish == 'true'
         uses: actions/download-artifact@v7
         with:
           path: release-assets
+          pattern: release-*
           merge-multiple: true
 
-      - name: Generate checksums
-        shell: bash
-        run: |
-          set -euo pipefail
-          (
-            cd release-assets
-            find . -maxdepth 1 -type f \( -name '*.tar.gz' -o -name '*.zip' \) -print0 \
-              | sort -z \
-              | xargs -0 sha256sum > SHA256SUMS
-          )
-
-      - name: Create release notes
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          cat > release-notes.md <<EOF
-          ## Token 戰情室 ${tag}
-
-          此 Release 由 GitHub Actions 在 tag 建立時自動產生。
-
-          ### 下載內容
-
-          每個平台壓縮包都包含：
-
-          - 單一平台可執行檔
-          - \`static/\` 前端資產
-          - \`pricing.csv\` 模型費用表
-          - \`shell/\` 目錄下的 Status Line 與服務腳本
-          - \`install.sh\` 與 \`install.ps1\` 安裝腳本
-          - README、LICENSE 與 VERSION
-
-          ### 安裝方式
-
-          已安裝 Node.js 18.18 或更新版本時，可直接執行：
-
-          \`\`\`bash
-          npx --yes token-usage-insights
-          \`\`\`
-
-          Linux 或 macOS：
-
-          \`\`\`bash
-          tar -xzf token-usage-insights-${tag}-<target>.tar.gz
-          cd token-usage-insights-${tag}-<target>
-          ./install.sh
-          \`\`\`
-
-          Linux 如需安裝 systemd user service：
-
-          \`\`\`bash
-          ./install.sh --service
-          \`\`\`
-
-          Windows：
-
-          \`\`\`powershell
-          Expand-Archive token-usage-insights-${tag}-x86_64-pc-windows-msvc.zip
-          cd token-usage-insights-${tag}-x86_64-pc-windows-msvc
-          powershell -ExecutionPolicy Bypass -File .\\install.ps1
-          \`\`\`
-
-          ### 校驗
-
-          請使用 \`SHA256SUMS\` 驗證下載檔案。
-          EOF
-
-      - name: Create or update GitHub Release
+      - name: Publish
+        if: steps.version.outputs.publish == 'true'
         env:
-          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.version.outputs.version }}
         shell: bash
         run: |
           set -euo pipefail
-          tag="${GITHUB_REF_NAME}"
-          repo="${GITHUB_REPOSITORY}"
-
-          mapfile -d '' files < <(find release-assets -maxdepth 1 -type f -print0 | sort -z)
-          if [[ "${#files[@]}" -eq 0 ]]; then
-            echo "No release assets were found." >&2
+          tag="v$VERSION"
+          bash scripts/release-notes.sh "$VERSION" > release-notes.md
+          cd release-assets
+          assets=(*.tar.gz *.zip)
+          if [[ "${#assets[@]}" -ne 4 ]]; then
+            printf '::error::應有 4 個平台的檔案，實際為：%s\n' "${assets[*]}"
             exit 1
           fi
-
-          if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-            gh release upload "$tag" "${files[@]}" --repo "$repo" --clobber
-          else
-            gh release create "$tag" "${files[@]}" \
-              --repo "$repo" \
-              --title "Token 戰情室 ${tag}" \
-              --notes-file release-notes.md \
-              --verify-tag
-          fi
-
-  publish-npm:
-    name: Publish npm package with trusted publishing
-    if: vars.NPM_TRUSTED_PUBLISHING_ENABLED == 'true' && startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-26.04
-    needs: release
-    environment:
-      name: npm
-      url: https://www.npmjs.com/package/token-usage-insights
-    permissions:
-      contents: read
-      id-token: write
-    env:
-      TOKEN_USAGE_INSIGHTS_RELEASE_ASSET_RETRIES: "12"
-      TOKEN_USAGE_INSIGHTS_RELEASE_ASSET_RETRY_DELAY_MS: "10000"
-      # npm Registry 完成發行後仍需時間同步，指數退避最多等待約 430 秒（10+20+40+60×6）。
-      NPM_VERIFY_MAX_ATTEMPTS: "10"
-      NPM_VERIFY_INITIAL_DELAY_SECONDS: "10"
-      NPM_VERIFY_MAX_DELAY_SECONDS: "60"
-
-    steps:
-      - name: Checkout release tag
-        uses: actions/checkout@v6
-
-      - name: Set up Node.js for npm trusted publishing
-        uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          registry-url: https://registry.npmjs.org
-          package-manager-cache: false
-
-      - name: Install current npm CLI
-        run: npm install --global npm@latest
-
-      - name: Install package development dependencies without lifecycle scripts
-        run: npm ci --ignore-scripts
-
-      - name: Align npm package version with release tag
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          if [[ "$version" == "$GITHUB_REF_NAME" ]]; then
-            echo "npm publishing requires a v-prefixed release tag." >&2
-            exit 1
-          fi
-          npm version "$version" --no-git-tag-version --allow-same-version
-
-      - name: Publish to npm through OIDC
-        run: npm publish --access public
-
-      - name: Verify the published package through npx
-        shell: bash
-        run: |
-          set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          package="token-usage-insights@${version}"
-          max_attempts="$NPM_VERIFY_MAX_ATTEMPTS"
-          delay="$NPM_VERIFY_INITIAL_DELAY_SECONDS"
-          max_delay="$NPM_VERIFY_MAX_DELAY_SECONDS"
-          waited=0
-          test_root="$(mktemp -d)"
-          trap 'rm -rf "$test_root"' EXIT
-          cd "$test_root"
-          for attempt in $(seq 1 "$max_attempts"); do
-            # --prefer-online 可避免沿用本機快取的舊 packument，確保讀到剛發行的版本。
-            if npm view "$package" version --prefer-online > view-output.txt 2>&1; then
-              if npm exec --yes --prefer-online --package="$package" \
-                -- token-usage-insights --help > npx-output.txt 2>&1 \
-                && grep -Fq 'export-all' npx-output.txt; then
-                cat npx-output.txt
-                echo "npm Registry 已提供 v${version}（第 ${attempt} 次嘗試，累計等待 ${waited} 秒）。"
-                exit 0
-              fi
-              cat npx-output.txt
-            else
-              cat view-output.txt
-            fi
-            if [[ "$attempt" -lt "$max_attempts" ]]; then
-              echo "npm Registry 尚未提供 v${version}，${delay} 秒後重試（${attempt}/${max_attempts}，累計等待 ${waited} 秒）。"
-              sleep "$delay"
-              waited=$((waited + delay))
-              delay=$((delay * 2))
-              if ((delay > max_delay)); then
-                delay="$max_delay"
-              fi
-            fi
-          done
-          echo "無法透過 npm Registry 執行 token-usage-insights v${version}（累計等待 ${waited} 秒）。" >&2
-          exit 1
+          sha256sum "${assets[@]}" > SHA256SUMS
+          gh release create "$tag" "${assets[@]}" SHA256SUMS \
+            --target "$GITHUB_SHA" \
+            --title "Token 戰情室 $tag" \
+            --notes-file ../release-notes.md

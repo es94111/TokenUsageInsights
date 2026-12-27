@@ -1,5 +1,7 @@
 # npm 首次上架與 Trusted Publishing 設定
 
+> 本文件說明的是上游 `doggy8088/TokenUsageInsights` 的 npm 套件。這個個人版本不發布到 npm，workflow 也沒有 npm 發布工作。
+
 本文件供 `token-usage-insights` 維護者使用。一般使用者只需執行：
 
 ```sh
