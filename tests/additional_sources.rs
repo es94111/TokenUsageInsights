@@ -99,14 +99,19 @@ fn pi_session(root: &Path, session: &str, input: u64) {
 }
 
 async fn records(client: &reqwest::Client, server: &TestServer, assistant: &str) -> Vec<Value> {
-    client
+    let response = client
         .get(format!(
             "{}/api/{assistant}/usage/2026-09-11/export",
             server.url
         ))
         .send()
         .await
-        .unwrap()
+        .unwrap();
+    // 各工具依序收集，先完成的已經查得到時，後面的可能還沒有資料。
+    if response.status() == reqwest::StatusCode::NOT_FOUND {
+        return Vec::new();
+    }
+    response
         .error_for_status()
         .unwrap()
         .json::<Value>()
