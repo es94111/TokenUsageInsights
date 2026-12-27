@@ -4,6 +4,20 @@
 
 ## [未發行]
 
+## [1.13.0] - 2026-12-27
+
+看板執行時會自動與其他電腦同步，不必再手動執行指令。
+
+### 新增與改善
+
+- 新增 `sync auto --dir <共用資料夾>`。設定一次後，看板每 30 分鐘送出這台電腦的用量，每 5 分鐘讀取其他電腦。`sync auto --off` 可關閉。
+- 側欄顯示最近一次自動同步的時間，失敗時顯示原因並自動重試。超過 3 天沒有更新的電腦會標示最後發布時間。
+- 送出與讀取改為一次處理一個月份。以每台 120 萬筆測試，第一次讀取的記憶體用量從約 2.9 GB 降到約 0.3 GB。
+
+### 資料影響
+
+- 開啟自動同步後，`device.json` 會記錄共用資料夾的路徑。沒有變更資料表或環境變數。
+
 ## [1.12.0] - 2026-12-27
 
 個人版本的第一個發行版，以上游 v1.11.1 為基礎，加入多台電腦的用量同步。
@@ -1367,7 +1381,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...HEAD
+[1.13.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...v1.13.0
 [1.12.0]: https://github.com/es94111/TokenUsageInsights/compare/f896e22708eca031f253dcbe59e0eb7dccedbcd7...v1.12.0
 [1.11.1]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.11.0...v1.11.1
 [1.11.0]: https://github.com/doggy8088/TokenUsageInsights/compare/v1.10.0...v1.11.0
