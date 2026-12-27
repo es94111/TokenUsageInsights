@@ -379,6 +379,12 @@ PLIST
 
       # A previous instance may be loaded; bootout is intentionally harmless if it is not.
       launchctl bootout "${launch_domain}/${launch_label}" >/dev/null 2>&1 || true
+      # bootout 不會等舊程序結束，而舊程序要先寫完資料庫。在那之前 bootstrap 會以
+      # "Bootstrap failed: 5: Input/output error" 失敗，留下沒有啟動的服務。
+      for _ in $(seq 1 60); do
+        launchctl print "${launch_domain}/${launch_label}" >/dev/null 2>&1 || break
+        sleep 1
+      done
       launchctl bootstrap "$launch_domain" "$launch_agent_file"
       ;;
     *)
