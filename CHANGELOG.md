@@ -8,6 +8,10 @@
 
 - 修正在 macOS 重新安裝常駐服務時，舊看板還沒結束就啟動新看板，出現 `Bootstrap failed: 5: Input/output error` 且看板沒有啟動的問題。
 
+### 安全性
+
+- 更新 `serde_json`、`url`、`rustls-webpki`、`webpki-roots`、`quinn-proto`、`quinn-udp` 等相依套件，修正已公告的弱點。其中 `serde_json` 的弱點會讓特製的記錄檔造成程式當掉。
+
 ## [1.13.0] - 2026-12-27
 
 看板執行時會自動與其他電腦同步，並改為只接受這台電腦的連線。
