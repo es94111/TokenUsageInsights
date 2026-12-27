@@ -310,12 +310,17 @@ jobs:
                 throw 'Installed Windows release did not create a fresh INSIGHTS_DIR.'
               }
             } finally {
-              if ($process -and !$process.HasExited) { Stop-Process -Id $process.Id -Force }
+              if ($process -and !$process.HasExited) {
+                Stop-Process -Id $process.Id -Force
+                # Stop-Process 不會等程序結束，執行檔在那之前仍被鎖住，無法刪除。
+                [void]$process.WaitForExit(30000)
+              }
             }
           } finally {
             Remove-Item Env:INSIGHTS_DIR -ErrorAction SilentlyContinue
             Remove-Item Env:PORT -ErrorAction SilentlyContinue
-            if (Test-Path $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force }
+            # runner 用完即丟，清理失敗不影響結果，也不可以蓋掉上面真正的錯誤。
+            if (Test-Path $testRoot) { Remove-Item -LiteralPath $testRoot -Recurse -Force -ErrorAction SilentlyContinue }
           }
 
       - name: Upload release asset artifact
