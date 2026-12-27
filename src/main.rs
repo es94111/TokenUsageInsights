@@ -1,11 +1,11 @@
 use axum::{
-    extract::DefaultBodyLimit,
+    extract::{DefaultBodyLimit, Request},
     http::{
-        header::{
-            CACHE_CONTROL, CONTENT_SECURITY_POLICY as CONTENT_SECURITY_POLICY_HEADER, CONTENT_TYPE,
-        },
-        HeaderValue, Method,
+        header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY as CONTENT_SECURITY_POLICY_HEADER},
+        HeaderMap, HeaderValue, StatusCode,
     },
+    middleware::Next,
+    response::Response,
     routing::{delete, get, post},
     Router,
 };
@@ -13,7 +13,6 @@ use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
-use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
@@ -35,47 +34,42 @@ fn import_usage_route() -> axum::routing::MethodRouter {
     post(import_usage_day).layer(DefaultBodyLimit::max(MAX_IMPORT_PAYLOAD_BYTES))
 }
 
-fn build_cors_layer() -> CorsLayer {
-    let default_port = std::env::var("PORT")
-        .ok()
-        .and_then(|value| value.parse::<u16>().ok())
-        .unwrap_or(3003);
+/// 只看主機名稱，不看 port：容器對外的 port 可以和容器內不同。
+fn is_this_computer(authority: &str) -> bool {
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    ["localhost", "127.0.0.1", "[::1]"]
+        .iter()
+        .any(|name| host.eq_ignore_ascii_case(name))
+}
 
-    let allowed_origins: Vec<axum::http::HeaderValue> = std::env::var("CORS_ALLOWED_ORIGINS")
-        .ok()
-        .and_then(|origins| {
-            let parsed = origins
-                .split(',')
-                .filter_map(|origin| {
-                    let trimmed = origin.trim();
-                    if trimmed.is_empty() {
-                        None
-                    } else {
-                        trimmed.parse::<axum::http::HeaderValue>().ok()
-                    }
-                })
-                .collect::<Vec<_>>();
-            if parsed.is_empty() {
-                None
-            } else {
-                Some(parsed)
-            }
-        })
-        .unwrap_or_else(|| {
-            vec![
-                format!("http://localhost:{default_port}")
-                    .parse::<axum::http::HeaderValue>()
-                    .unwrap(),
-                format!("http://127.0.0.1:{default_port}")
-                    .parse::<axum::http::HeaderValue>()
-                    .unwrap(),
-            ]
-        });
+/// 只綁定本機位址還不夠：惡意網頁可以把自己的網域改指到 127.0.0.1，再由使用者的瀏覽器
+/// 讀取對話。這時 `Host` 仍是對方的網域，跨站請求則會帶著對方的 `Origin`。
+fn comes_from_the_dashboard(headers: &HeaderMap, path: &str) -> bool {
+    let text = |name: &str| headers.get(name).map(|value| value.to_str().unwrap_or("?"));
+    let Some(host) = text("host").filter(|host| is_this_computer(host)) else {
+        return false;
+    };
+    if !path.starts_with("/api/") {
+        return true; // 從其他網頁點連結開啟看板是正常用法。
+    }
+    let same_origin = text("origin").is_none_or(|origin| {
+        origin
+            .strip_prefix("http://")
+            .is_some_and(|rest| rest.eq_ignore_ascii_case(host))
+    });
+    // curl 等本機工具沒有 `Sec-Fetch-Site`；`none` 是使用者自己輸入網址。
+    same_origin && matches!(text("sec-fetch-site"), None | Some("same-origin" | "none"))
+}
 
-    CorsLayer::new()
-        .allow_origin(allowed_origins)
-        .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([CONTENT_TYPE])
+async fn only_from_the_dashboard(request: Request, next: Next) -> Result<Response, StatusCode> {
+    if comes_from_the_dashboard(request.headers(), request.uri().path()) {
+        Ok(next.run(request).await)
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
 }
 
 fn parse_bind_address(host: &str, port: u16) -> Result<SocketAddr, String> {
@@ -443,7 +437,7 @@ async fn main() {
             CONTENT_SECURITY_POLICY_HEADER,
             HeaderValue::from_static(CONTENT_SECURITY_POLICY),
         ))
-        .layer(build_cors_layer());
+        .layer(axum::middleware::from_fn(only_from_the_dashboard));
 
     let port = std::env::var("PORT")
         .ok()
@@ -869,6 +863,64 @@ mod tests {
             browser_url_for_bind_address("[::1]:3003".parse().unwrap()),
             "http://[::1]:3003"
         );
+    }
+
+    #[test]
+    fn only_the_dashboard_itself_can_use_the_api() {
+        let allowed = |path: &str, headers: &[(&str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.parse().unwrap(), value.parse().unwrap()))
+                .collect();
+            comes_from_the_dashboard(&headers, path)
+        };
+        let api = "/api/all/dates";
+        let page = [
+            ("host", "localhost:3003"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        let import = [
+            ("host", "127.0.0.1:3003"),
+            ("origin", "http://127.0.0.1:3003"),
+            ("sec-fetch-site", "same-origin"),
+        ];
+        assert!(allowed(api, &page));
+        assert!(allowed(api, &import));
+        assert!(allowed(api, &[("host", "[::1]:3003")])); // curl
+        assert!(allowed(
+            api,
+            &[("host", "LOCALHOST"), ("sec-fetch-site", "none")]
+        ));
+
+        // DNS rebinding：惡意網域指到 127.0.0.1，對瀏覽器而言是同源。
+        for host in [
+            "evil.example:3003",
+            "localhost.evil.example",
+            "127.0.0.1.evil.example",
+        ] {
+            let rebinding = [("host", host), ("sec-fetch-site", "same-origin")];
+            assert!(!allowed(api, &rebinding), "{host}");
+            assert!(!allowed("/", &rebinding), "{host}");
+        }
+        assert!(!allowed(api, &[]));
+        // 其他網站發出的請求，包含不會帶 Origin 的 GET。
+        for site in ["cross-site", "same-site"] {
+            assert!(!allowed(
+                api,
+                &[("host", "localhost:3003"), ("sec-fetch-site", site)]
+            ));
+        }
+        for origin in ["https://evil.example", "http://localhost:8080", "null"] {
+            assert!(
+                !allowed(api, &[("host", "localhost:3003"), ("origin", origin)]),
+                "{origin}"
+            );
+        }
+        // 從其他網頁點連結開啟看板。
+        assert!(allowed(
+            "/",
+            &[("host", "localhost:3003"), ("sec-fetch-site", "cross-site")]
+        ));
     }
 
     #[test]

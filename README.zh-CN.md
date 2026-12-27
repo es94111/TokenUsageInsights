@@ -598,7 +598,6 @@ claude       legacy             /Volumes/SSD/old-claude                         
 | `MUSE_DIR` | `~/.local/share/muse` | Muse Code 数据目录，应包含 `sessions` |
 | `MCODE_DIR` | `~/.minimax/v2` | MiniMax Code 数据目录，应包含 `sessions` |
 | `MCODE_STATE_DB` | `~/.minimax/v2/sqlite/runtime-state.sqlite` | MiniMax Code 运行期数据库（只读），提供工作目录与 Session 名称 |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:<PORT>,http://127.0.0.1:<PORT>` | 允许的 CORS 来源，以逗号分隔 |
 
 <a id="config-file"></a>
 
@@ -884,14 +883,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支持 --force 强制覆盖、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.13.0
+token-usage-insights update --target-version v1.13.1
 ```
 
 环境变量可控制版本与安装路径（均为可选）：
 
 | 变量 | 适用平台 | 说明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.13.0`。默认 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.13.1`。默认 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安装目录，会传递给 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 可执行文件链接目录，会传递给 `install.sh` |
 

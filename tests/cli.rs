@@ -113,3 +113,23 @@ fn update_safety_rejection_in_source_checkout_creates_isolated_log() {
     assert!(missing_dir.join("update.log").exists());
     let _ = std::fs::remove_dir_all(&missing_dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn other_accounts_on_this_computer_cannot_read_the_database() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!("insights-private-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_token-usage-insights"))
+        .env("INSIGHTS_DIR", &dir)
+        .args(["sync", "devices"])
+        .output()
+        .unwrap();
+    let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+    let has_database = dir.join("token_usage_insights.db").exists();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(result.status.success() && has_database, "{result:?}");
+    assert_eq!(mode & 0o777, 0o700);
+}
