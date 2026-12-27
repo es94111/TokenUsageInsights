@@ -148,7 +148,7 @@ pub struct UsageDetailsResponse {
     pub sessions: Vec<SessionSummary>,
     pub raw_entries: Vec<RawUsageEntry>,
     pub models: Vec<MonthlyModelSummary>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -220,7 +220,7 @@ pub struct MonthlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -245,7 +245,7 @@ pub struct YearlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]

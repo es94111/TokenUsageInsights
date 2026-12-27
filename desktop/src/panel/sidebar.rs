@@ -1,0 +1,598 @@
+//! 側欄：Agent、期間、電腦、月份。
+
+use super::{Click, GUTTER, Panel, SIDEBAR, popup::Which, scrollbar, spin};
+use crate::{
+    agents,
+    calc::format,
+    i18n::{self, k, m, t},
+    report::{self, is_all},
+    theme::{color, mix, palette},
+    ui::{self, Hot, Label, Place, icon, label, logo, mono},
+};
+use gpui_kit::{
+    App, BoxShadow, Context, Div, ElementId, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Transformation, Window, deferred, div, point, prelude::FluentBuilder as _, px, radians,
+};
+use std::f32::consts::PI;
+use token_usage_insights::{
+    APP_BUILD_DATE, APP_VERSION,
+    sync::{DeviceScope, report::DeviceUsage},
+};
+
+const INNER: f32 = 251.0;
+
+fn title(text: &str, cx: &App) -> Label {
+    label(text.to_uppercase(), 10.88, ui::BOLD, palette(cx).muted)
+        .spacing(0.65)
+        .height(11.968)
+}
+
+/// 選取的 Agent 在淺色主題有一圈光暈。
+///
+/// 陰影會畫在整個元件底下，所以先墊一層側欄的底色，不讓它透進半透明的按鈕。
+fn lifted(chosen: bool, dark: bool) -> Div {
+    let base = div().rounded(px(6.0));
+    if dark || !chosen {
+        return base;
+    }
+    base.bg(color(0xffffff, 1.0)).shadow(vec![BoxShadow {
+        color: color(0x0284c7, 0.15),
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(4.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }])
+}
+
+impl Panel {
+    pub(super) fn sidebar(
+        &self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = palette(cx);
+        if width <= 0.0 {
+            return div();
+        }
+        let version = format!("v{APP_VERSION} ({})", APP_BUILD_DATE.replace('-', "/"));
+        div()
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .overflow_hidden()
+            .bg(colors.sidebar)
+            .border_r_1()
+            .border_color(colors.border)
+            .child(
+                ui::column()
+                    .w(px(SIDEBAR - 1.0))
+                    .h_full()
+                    .pt(px(20.0))
+                    .pb(px(20.0))
+                    .gap(px(20.0))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                div()
+                                    .id("sidebar")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.side_scroll)
+                                    .child(
+                                        ui::column()
+                                            .w(px(INNER + 16.0))
+                                            .pl(px(16.0))
+                                            .gap(px(20.0))
+                                            .child(self.brand(cx))
+                                            .child(self.agent_picker(window, cx))
+                                            .child(self.period(window, cx))
+                                            .children(self.device_picker(window, cx))
+                                            .child(self.month_picker(window, cx)),
+                                    ),
+                            )
+                            .child(scrollbar("sidebar-bar", &self.side_scroll, true, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_center()
+                            .child(mono(version, 11.0, ui::MEDIUM, colors.muted).height(11.0)),
+                    ),
+            )
+    }
+
+    fn brand(&self, cx: &App) -> Div {
+        let colors = palette(cx);
+        ui::row()
+            .h(px(51.0))
+            .pb(px(16.0))
+            .gap(px(12.0))
+            .border_b_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .size(px(34.0))
+                    .p(px(2.0))
+                    .child(logo(&self.wanted.agent, 30, cx).rounded(px(6.0))),
+            )
+            .child(label(t(k::BRAND_TITLE, cx), 17.28, ui::BOLD, colors.text).height(19.872))
+    }
+
+    /// 收合後留在標題列的左邊，所以不放在側欄裡。
+    pub(super) fn sidebar_toggle(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = palette(cx);
+        let collapsed = self.settings.collapsed;
+        let goal = if collapsed { 1.0 } else { 0.0 };
+        let ease = gpui_kit::base::Transition::new(std::time::Duration::from_millis(300));
+        let turn = gpui_kit::base::transition("toggle-turn", goal, ease, window, cx);
+        let hot = Hot::new("sidebar-toggle", 180, window, cx);
+        let name = t(
+            if collapsed {
+                k::SIDEBAR_TOGGLE_OPEN
+            } else {
+                k::SIDEBAR_TOGGLE_COLLAPSE
+            },
+            cx,
+        );
+        let glyph = icon(
+            "chevron-left",
+            16.8,
+            mix(colors.muted, colors.accent, hot.t),
+        )
+        .with_transformation(Transformation::rotate(radians(PI * turn)))
+        // 原版的圖示在按鈕中偏上 2，轉 180 度後變成偏下 2。
+        .relative()
+        .top(px(-2.0 + 4.0 * turn));
+        hot.bind(div())
+            .role(Role::Button)
+            .aria_label(name)
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+            .absolute()
+            .top(px(21.0 - hot.t))
+            .left(px(236.0 + (16.0 - 236.0) * turn))
+            .size(px(30.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .bg(colors.surface_hover.opacity(hot.t))
+            .active(|style| style.top(px(21.0)))
+            .child(glyph)
+            .children(hot.ring(6.0, cx))
+    }
+
+    fn agent_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let all = is_all(&self.wanted.agent);
+        let hot = Hot::new("agent-all", 250, window, cx);
+        let lit = if all { 1.0 } else { hot.t };
+        let mut ground = colors.accent.alpha(0.12);
+        if all && !colors.dark {
+            ground = mix(ground, color(0x0284c7, 0.18), hot.t);
+        }
+        let everything = hot
+            .bind(ui::row())
+            .role(Role::RadioButton)
+            .aria_label(t(k::ALL_AGENTS_BADGE_TITLE, cx))
+            .aria_toggled(all.into())
+            .on_click(cx.listener(|this, _, _, cx| this.show_agent(agents::ALL, cx)))
+            .relative()
+            .h(px(44.0))
+            .px(px(12.0))
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(mix(colors.border, colors.accent.alpha(0.42), lit))
+            .bg(mix(gpui_kit::transparent_black(), ground, lit))
+            .child(icon("layers", 20.0, colors.accent))
+            .child(label(
+                t(k::ALL_AGENTS_LABEL, cx),
+                12.8,
+                ui::BOLD,
+                mix(colors.secondary, colors.text, lit),
+            ))
+            .children(hot.ring(6.0, cx));
+        let everything = lifted(all, colors.dark).child(everything);
+        let ids: Vec<_> = agents::ids().collect();
+        let rows: Vec<_> = ids
+            .chunks(4)
+            .map(|ids| {
+                let cells: Vec<_> = ids
+                    .iter()
+                    .map(|id| self.agent_cell(id, window, cx).into_any_element())
+                    .collect();
+                let empty = (ids.len()..4).map(|_| div().flex_1());
+                div().flex().gap(px(8.0)).children(cells).children(empty)
+            })
+            .collect();
+        ui::column()
+            .pb(px(8.0))
+            .gap(px(12.0))
+            .child(title(t(k::SELECT_ASSISTANT_LABEL, cx), cx))
+            .child(ui::column().gap(px(8.0)).child(everything).children(rows))
+    }
+
+    fn agent_cell(
+        &self,
+        id: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = palette(cx);
+        let chosen = self.wanted.agent == id;
+        let hot = Hot::new((ElementId::from("agent"), id), 250, window, cx);
+        let lit = if chosen { 1.0 } else { hot.t };
+        let name = agents::name(id);
+        let shown = hot.on || hot.focused;
+        let cell = hot
+            .bind(div())
+            .role(Role::RadioButton)
+            .aria_label(name.clone())
+            .aria_toggled(chosen.into())
+            .on_click(cx.listener(move |this, _, _, cx| this.show_agent(id, cx)))
+            .relative()
+            .h(px(44.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.0))
+            .bg(colors.accent.alpha(0.12 * lit))
+            .child(logo(id, 24, cx).rounded(px(6.0)))
+            .children(hot.ring(6.0, cx))
+            .when(shown, |cell| {
+                cell.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top(px(52.0))
+                            .left(px(-60.0))
+                            .w(px(176.75))
+                            .flex()
+                            .justify_center()
+                            .child(
+                                ui::row()
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .border_1()
+                                    .border_color(colors.border_strong)
+                                    .bg(colors.surface_1.alpha(0.96))
+                                    .shadow(colors.floating())
+                                    .child(label(name, 11.52, ui::SEMIBOLD, colors.text)),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            });
+        lifted(chosen, colors.dark).flex_1().child(cell)
+    }
+
+    fn period(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let periods = [
+            ("period-daily", k::TAB_DAILY),
+            ("period-monthly", k::TAB_MONTHLY),
+            ("period-yearly", k::TAB_YEARLY),
+            ("period-range", k::TAB_RANGE),
+        ];
+        let buttons = periods.map(|(id, name)| {
+            let chosen = id == "period-monthly";
+            let hot = Hot::new(id, 0, window, cx);
+            let name = t(name, cx);
+            let (ground, tint) = if chosen {
+                (colors.surface_selected, colors.accent)
+            } else {
+                (
+                    colors.surface_hover.opacity(hot.t),
+                    mix(colors.secondary, colors.text, hot.t),
+                )
+            };
+            hot.bind(div())
+                .role(Role::Button)
+                .aria_label(name)
+                .aria_toggled(chosen.into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if !chosen {
+                        this.not_ready(cx);
+                    }
+                }))
+                .relative()
+                .flex_1()
+                .h(px(44.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .pb(px(1.0))
+                .rounded(px(6.0))
+                .bg(ground)
+                .child(label(name, 12.0, ui::SEMIBOLD, tint))
+                .when(chosen, |button| {
+                    button.child(
+                        div()
+                            .absolute()
+                            .bottom(px(4.0))
+                            .left(gpui_kit::relative(0.28))
+                            .right(gpui_kit::relative(0.28))
+                            .h(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(colors.accent),
+                    )
+                })
+                .children(hot.ring(6.0, cx))
+        });
+        div()
+            .flex()
+            .w(px(INNER))
+            .h(px(52.0))
+            .p(px(3.0))
+            .gap(px(3.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.surface_1)
+            .children(buttons)
+    }
+
+    /// 有其他電腦的資料時才出現，樣式沿用月份選單。
+    fn device_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
+        let page = self.page.as_ref()?;
+        if page.devices.is_empty() {
+            return None;
+        }
+        let shown = self
+            .devices(cx)
+            .into_iter()
+            .find(|device| device.1 == self.wanted.device)
+            .map_or_else(|| t(k::DEVICE_UNKNOWN, cx).into(), |device| device.0);
+        let picker = select(
+            "device",
+            shown,
+            t(k::DEVICE_FILTER_TITLE, cx),
+            self.device_box.clone(),
+            Box::new(cx.listener(|this, _, window, cx| this.open(Which::Device, window, cx))),
+            window,
+            cx,
+        );
+        let usage = (page.report.as_ref())
+            .filter(|_| page.query.device == DeviceScope::All)
+            .map_or(&[][..], |report| &report.devices);
+        Some(
+            ui::column()
+                .gap(px(12.0))
+                .child(title(t(k::DEVICE_FILTER_TITLE, cx), cx))
+                .child(picker)
+                .children(self.device_usage(usage, cx)),
+        )
+    }
+
+    fn device_usage(&self, usage: &[DeviceUsage], cx: &App) -> Vec<Div> {
+        let colors = palette(cx);
+        let devices = self.page.as_ref().map_or(&[][..], |page| &page.devices);
+        let total: u64 = usage.iter().map(|device| device.total_tokens).sum();
+        let mut rows: Vec<_> = usage.iter().collect();
+        rows.sort_by_key(|device| std::cmp::Reverse(device.total_tokens));
+        rows.into_iter()
+            .map(|usage| {
+                let known = devices.iter().find(|device| match &usage.device_id {
+                    Some(id) => device.id == *id,
+                    None => device.is_local,
+                });
+                let name = known.map_or_else(
+                    || usage.device_id.clone().unwrap_or_default(),
+                    |device| ui::one_line(&device.name),
+                );
+                let share = usage.total_tokens as f32 / total.max(1) as f32;
+                let sessions = m::device_sessions(i18n::lang(cx), usage.total_sessions as u64);
+                let cost = match super::table::cost_text(usage.cost_usd, usage.unpriced_tokens, cx)
+                {
+                    (cost, Some(note)) => format!("{cost} {note}"),
+                    (cost, None) => cost,
+                };
+                let tokens = format::token(usage.total_tokens as f64);
+                let stale = known
+                    .and_then(|device| device.published_at.as_deref())
+                    .and_then(|time| stale_since(time, cx));
+                ui::column()
+                    .gap(px(4.0))
+                    .child(
+                        ui::row()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(label(name, 12.0, ui::SEMIBOLD, colors.text).cut())
+                            .child(label(tokens, 12.0, ui::REGULAR, colors.text)),
+                    )
+                    .child(
+                        div().h(px(4.0)).rounded(px(2.0)).bg(colors.border).child(
+                            div()
+                                .h_full()
+                                .w(gpui_kit::relative(share))
+                                .rounded(px(2.0))
+                                .bg(colors.accent),
+                        ),
+                    )
+                    .child(
+                        label(
+                            format!("{cost} · {sessions}"),
+                            11.0,
+                            ui::REGULAR,
+                            colors.muted,
+                        )
+                        .cut(),
+                    )
+                    .children(stale.map(|text| label(text, 11.0, ui::REGULAR, colors.red).cut()))
+            })
+            .collect()
+    }
+
+    fn month_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let shown = match &self.wanted.month {
+            Some(month) => month.clone().into(),
+            None if self.is_loading() => t(k::LOADING, cx).into(),
+            None => t(k::NO_MONTH_LOGS, cx).into(),
+        };
+        let picker = select(
+            "month-select",
+            shown,
+            t(k::SELECT_MONTH, cx),
+            self.month_box.clone(),
+            Box::new(cx.listener(|this, _, window, cx| this.open(Which::Month, window, cx))),
+            window,
+            cx,
+        );
+        let accent = colors.is(color(0x00d2e0, 0.18), color(0x0284c7, 0.18));
+        let ground = colors.is(colors.surface_selected, color(0x0284c7, 0.08));
+        let raised = colors.is(colors.surface_hover, color(0x0284c7, 0.12));
+        let button = |id, name: &'static str, window: &mut Window, cx: &mut App| {
+            let hot = Hot::new(id, 180, window, cx);
+            let tint = mix(colors.text, colors.accent, hot.t);
+            let face = hot
+                .bind(div())
+                .role(Role::Button)
+                .aria_label(name)
+                .relative()
+                .top(px(-hot.t))
+                .h(px(40.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.0))
+                .border_1()
+                .border_color(mix(accent, colors.accent, hot.t))
+                .bg(mix(ground, raised, hot.t))
+                .active(|style| style.top(px(0.0)))
+                .children(hot.ring(8.0, cx));
+            (face, tint)
+        };
+        let (older, tint) = button("older", t(k::PREV_MONTH_BTN, cx), window, cx);
+        let older = older
+            .flex_1()
+            .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx)))
+            .child(icon("chevron-left", 16.8, tint));
+        let (now, tint) = button("this-month", t(k::THIS_MONTH_BTN, cx), window, cx);
+        // 原版是 1 : 2 : 1，但各自先扣掉 7 的內距。
+        let now = now
+            .w(px(89.5))
+            .on_click(cx.listener(|this, _, _, cx| this.show_month(report::this_month(), cx)))
+            .child(label(t(k::THIS_MONTH_BTN, cx), 12.5, ui::SEMIBOLD, tint));
+        let (newer, tint) = button("newer", t(k::NEXT_MONTH_BTN, cx), window, cx);
+        let newer = newer
+            .flex_1()
+            .on_click(cx.listener(|this, _, _, cx| this.step(1, cx)))
+            .child(icon("chevron-right", 16.8, tint));
+
+        let hot = Hot::new("reload", 180, window, cx);
+        let glyph = icon("refresh", 16.8, mix(colors.secondary, colors.accent, hot.t));
+        let busy = self.is_loading() && self.quiet;
+        let reload = hot
+            .bind(div())
+            .role(Role::Button)
+            .aria_label(t(k::RELOAD_DATA, cx))
+            .on_click(cx.listener(|this, _, _, cx| this.fetch(cx)))
+            .relative()
+            .top(px(-hot.t))
+            .w(px(38.0))
+            .h(px(40.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(mix(colors.border, colors.accent, hot.t))
+            .bg(mix(colors.surface_1, colors.surface_hover, hot.t))
+            .active(|style| style.top(px(0.0)))
+            .child(if busy {
+                spin(glyph, 1500).opacity(0.6)
+            } else {
+                glyph
+            })
+            .children(hot.ring(8.0, cx));
+        ui::column()
+            .gap(px(12.0))
+            .child(title(t(k::SELECT_MONTH, cx), cx))
+            .child(
+                ui::column().gap(px(7.0)).child(picker).child(
+                    div()
+                        .flex()
+                        .w(px(INNER))
+                        .gap(px(6.0))
+                        .child(older)
+                        .child(now)
+                        .child(newer)
+                        .child(reload),
+                ),
+            )
+    }
+}
+
+/// 太久沒收到某一台的資料時要標示，否則舊數字看起來和最新的一樣。
+fn stale_since(published: &str, cx: &App) -> Option<String> {
+    let days = chrono::DateTime::parse_from_rfc3339(published)
+        .map(|time| (chrono::Utc::now() - time.to_utc()).num_days())
+        .ok()?;
+    let time = report::local_time(published, "%Y-%m-%d %H:%M")?;
+    (days >= 3).then(|| m::device_last_published(i18n::lang(cx), time))
+}
+
+fn select(
+    id: &'static str,
+    shown: SharedString,
+    name: &'static str,
+    place: Place,
+    open: Click,
+    window: &mut Window,
+    cx: &mut App,
+) -> impl IntoElement + use<> {
+    let colors = palette(cx);
+    let hot = Hot::new(id, 180, window, cx);
+    let edge = if hot.focused {
+        colors.accent
+    } else {
+        mix(colors.border, colors.border_strong, hot.t)
+    };
+    hot.bind(ui::row())
+        .role(Role::ComboBox)
+        .aria_label(format!("{name}: {shown}"))
+        .on_click(open)
+        .relative()
+        .w(px(INNER))
+        // 原版淺色主題的內距多 1。
+        .h(px(if colors.dark { 44.0 } else { 46.0 }))
+        .pl(px(16.0))
+        .pr(px(16.0))
+        .justify_between()
+        .gap(px(8.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(edge)
+        .bg(mix(colors.select, colors.select_hover, hot.t))
+        .child(label(shown, 16.0, ui::MEDIUM, colors.text).cut())
+        .child(icon("select-chevron", 16.0, colors.chart_text))
+        .child(ui::remember(place))
+        .when(hot.focused, |select| {
+            select.child(
+                div()
+                    .absolute()
+                    .top(px(-4.0))
+                    .left(px(-4.0))
+                    .right(px(-4.0))
+                    .bottom(px(-4.0))
+                    .rounded(px(11.0))
+                    .border(px(3.0))
+                    .border_color(colors.border_focus),
+            )
+        })
+        .children(hot.ring(8.0, cx))
+}
+
+const _: () = assert!(INNER + 32.0 + GUTTER + 1.0 == SIDEBAR);

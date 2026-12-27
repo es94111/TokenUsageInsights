@@ -1,8 +1,8 @@
-//! 用真的後端與暫存資料庫操作月報。
+//! 用真的後端與暫存資料庫操作面板。
 
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
-    component::ThemeMode, px, size, test::TestWindowExt as _,
+    px, size, test::TestWindowExt as _,
 };
 use std::{
     path::PathBuf,
@@ -12,9 +12,10 @@ use std::{
 };
 use token_panel::{
     app,
-    i18n::Lang,
     lane::Lane,
-    monthly::{self, Monthly},
+    panel::Panel,
+    report::{self, Page, Query},
+    settings::{Settings, Store},
 };
 use token_usage_insights::{db, reader::Connection};
 
@@ -54,7 +55,7 @@ impl Drop for Database {
 }
 
 fn options() -> WindowOptions {
-    let bounds = Bounds::new(Default::default(), size(px(1280.), px(1500.)));
+    let bounds = Bounds::new(Default::default(), size(px(1280.), px(3000.)));
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         ..Default::default()
@@ -74,7 +75,7 @@ fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> 
     }
 }
 
-fn is_ready(view: &Entity<Monthly>, cx: &mut TestAppContext) -> bool {
+fn is_ready(view: &Entity<Panel>, cx: &mut TestAppContext) -> bool {
     view.read_with(cx, |view, _| !view.is_loading())
 }
 
@@ -86,21 +87,74 @@ fn label(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> 
     .unwrap()
 }
 
-#[gpui_kit::test]
-async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut TestAppContext) {
+fn english() -> Settings {
+    Settings {
+        language: Some("en".into()),
+        ..Settings::default()
+    }
+}
+
+type Load = Arc<dyn Fn(&Connection, &Query) -> Result<Page, String> + Send + Sync>;
+
+/// 開啟面板並等到第一份報表出現。
+async fn open(
+    database: PathBuf,
+    store: Store,
+    load: Load,
+    cx: &mut TestAppContext,
+) -> (AnyWindowHandle, Entity<Panel>) {
     cx.executor().allow_parking();
-    cx.update(|cx| app::init(ThemeMode::Dark, Some(Lang::En), cx));
-    let database = Database::new("months");
-    let lane = Rc::new(Lane::new("test", database.0.clone()));
+    cx.update(|cx| app::init(&english(), cx));
+    let lane = Rc::new(Lane::new("test", database));
     let (window, view) = cx
         .update(|cx| {
             gpui_kit::open_window(options(), cx, move |window, cx| {
-                cx.new(|cx| Monthly::new(lane, window, cx))
+                cx.new(|cx| Panel::with_loader(lane, load, store, window, cx))
             })
         })
         .await
         .unwrap();
     settle(cx, |cx| is_ready(&view, cx));
+    (window, view)
+}
+
+fn press(window: AnyWindowHandle, keys: &str, cx: &mut TestAppContext) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(keys, cx);
+    })
+    .unwrap();
+}
+
+fn has(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> bool {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+fn click(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+}
+
+fn click_row(window: AnyWindowHandle, id: (&'static str, usize), cx: &mut TestAppContext) {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut TestAppContext) {
+    let database = Database::new("months");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
 
     assert_eq!(label(window, "month", cx), "2026-12");
     assert!(label(window, "card-total", cx).contains("800k"));
@@ -111,78 +165,162 @@ async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut Test
         "{cost}"
     );
 
-    // 最新的月份不能再往後，往前則是 11 月。
-    for (keys, month) in [("secondary-]", "2026-12"), ("secondary-[", "2026-11")] {
-        cx.update_window(window, |_, window, cx| window.press(keys, cx))
-            .unwrap();
-        settle(cx, |cx| is_ready(&view, cx));
-        assert_eq!(label(window, "month", cx), month, "{keys}");
-    }
+    press(window, "secondary-[", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "month", cx), "2026-11");
     assert!(label(window, "card-cost", cx).contains("$0.50"));
 
-    cx.update_window(window, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("newer", cx);
-    })
-    .unwrap();
+    // 和原版一樣可以翻到沒有資料的月份，畫面會說明而不是留著舊數字。
+    for _ in 0..2 {
+        click(window, "newer", cx);
+        settle(cx, |cx| is_ready(&view, cx));
+    }
+    assert_eq!(label(window, "month", cx), "2027-01");
+    assert!(label(window, "notice", cx).contains("2027-01"));
+    assert!(!has(window, "card-total", cx));
+}
+
+#[gpui_kit::test]
+async fn an_agent_is_remembered_and_hides_the_combined_sections(cx: &mut TestAppContext) {
+    let database = Database::new("agent");
+    let file = database.0.with_extension("json");
+    let store = || Store(Some(file.clone()));
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), store(), load, cx).await;
+    assert!(has(window, "agents", cx) && has(window, "agent-trend", cx));
+
+    // 第一列是費用最高的 Codex。
+    click_row(window, ("share", 0), cx);
     settle(cx, |cx| is_ready(&view, cx));
-    assert_eq!(label(window, "month", cx), "2026-12");
+    assert!(label(window, "card-total", cx).contains("700k"));
+    assert!(!has(window, "agents", cx) && !has(window, "agent-trend", cx));
+    assert_eq!(store().load().agent, "codex");
+
+    click(window, "agent-all", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert!(has(window, "agents", cx));
+    std::fs::remove_file(file).unwrap();
+}
+
+#[gpui_kit::test]
+async fn a_model_opens_its_sessions_and_closes_again(cx: &mut TestAppContext) {
+    let database = Database::new("model");
+    let load = Arc::new(report::load);
+    let (window, _) = open(database.0.clone(), Store(None), load, cx).await;
+    let session = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let row = window.try_find(("session", 2usize))?;
+            Some(row.label().unwrap_or_default().to_string())
+        })
+        .unwrap()
+    };
+    assert_eq!(session(cx), None);
+    // 用量最大的是沒有官方價格的模型，只有一個會話 s4。
+    click_row(window, ("model-toggle", 0), cx);
+    settle(cx, |cx| session(cx).is_some());
+    assert!(session(cx).unwrap().ends_with("s4"));
+    click_row(window, ("model-toggle", 0), cx);
+    assert_eq!(session(cx), None);
+}
+
+#[gpui_kit::test]
+async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
+    let database = Database::new("menu");
+    let file = database.0.with_extension("menu.json");
+    let store = || Store(Some(file.clone()));
+    let load = Arc::new(report::load);
+    let (window, _) = open(database.0.clone(), store(), load, cx).await;
+    // 依序是側欄收合、搜尋、更多……一路按 Tab 總會走到「更多」。
+    let focused = |cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.find("more").focused() == Some(true)
+        })
+        .unwrap()
+    };
+    let mut steps = 0;
+    while !focused(cx) {
+        press(window, "tab", cx);
+        steps += 1;
+        assert!(steps < 80, "按 Tab 走不到「更多」");
+    }
+    press(window, "enter", cx);
+    assert!(has(window, "menu", cx));
+    press(window, "escape", cx);
+    assert!(!has(window, "menu", cx));
+    assert!(focused(cx), "關閉後焦點要回到按鈕");
+
+    // 同步、主題……第二項是切換主題。
+    press(window, "enter", cx);
+    press(window, "down", cx);
+    press(window, "down", cx);
+    press(window, "enter", cx);
+    assert!(!store().load().dark);
+    press(window, "secondary-b", cx);
+    assert!(store().load().collapsed);
+    std::fs::remove_file(file).unwrap();
 }
 
 #[gpui_kit::test]
 async fn an_older_answer_never_replaces_a_newer_one(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    cx.update(|cx| app::init(ThemeMode::Dark, Some(Lang::En), cx));
     let database = Database::new("stale");
-    let lane = Rc::new(Lane::new("test", database.0.clone()));
-    let (open, gate) = mpsc::channel::<()>();
+    let (go, gate) = mpsc::channel::<()>();
     let (gate, asked) = (Mutex::new(gate), Arc::new(Mutex::new(Vec::new())));
     let log = asked.clone();
-    // 11 月的查詢會卡住，直到使用者已經改按「新的月份」。
-    let load = Arc::new(move |conn: &Connection, month: Option<String>| {
-        log.lock().unwrap().push(month.clone());
-        if month.as_deref() == Some("2026-11") {
+    // 11 月的查詢會卡住，直到使用者已經改看別的月份。
+    let load = Arc::new(move |conn: &Connection, query: &Query| {
+        log.lock().unwrap().push(query.month.clone());
+        if query.month.as_deref() == Some("2026-11") {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }
-        monthly::load(conn, month)
+        report::load(conn, query)
     });
-    let (window, view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(options(), cx, move |window, cx| {
-                cx.new(|cx| Monthly::with_loader(lane, load, window, cx))
-            })
-        })
-        .await
-        .unwrap();
-    settle(cx, |cx| is_ready(&view, cx));
+    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
 
-    let press = |keys: &str, cx: &mut TestAppContext| {
-        cx.update_window(window, |_, window, cx| window.press(keys, cx))
-            .unwrap();
-    };
-    press("secondary-[", cx);
+    press(window, "secondary-[", cx);
     settle(cx, |_| asked.lock().unwrap().len() == 2);
-    press("secondary-r", cx);
-    open.send(()).unwrap();
+    press(window, "secondary-]", cx);
+    go.send(()).unwrap();
     settle(cx, |cx| is_ready(&view, cx));
     assert_eq!(label(window, "month", cx), "2026-12");
+    assert!(label(window, "card-total", cx).contains("800k"));
     assert_eq!(asked.lock().unwrap().len(), 3);
 }
 
 #[gpui_kit::test]
-async fn a_missing_database_is_explained_and_can_be_retried(cx: &mut TestAppContext) {
-    cx.executor().allow_parking();
-    cx.update(|cx| app::init(ThemeMode::Dark, Some(Lang::En), cx));
-    let lane = Rc::new(Lane::new("test", PathBuf::from("/nonexistent/none.db")));
-    let (window, view) = cx
-        .update(|cx| {
-            gpui_kit::open_window(options(), cx, move |window, cx| {
-                cx.new(|cx| Monthly::new(lane, window, cx))
-            })
-        })
-        .await
-        .unwrap();
+async fn a_failed_reload_keeps_the_page_that_is_still_shown(cx: &mut TestAppContext) {
+    let database = Database::new("failed");
+    let load = Arc::new(|conn: &Connection, query: &Query| {
+        if query.month.as_deref() == Some("2026-11") {
+            return Err("disk I/O error".to_string());
+        }
+        report::load(conn, query)
+    });
+    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
+    press(window, "secondary-[", cx);
     settle(cx, |cx| is_ready(&view, cx));
-    assert!(!label(window, "status", cx).is_empty());
-    assert_eq!(label(window, "month", cx), "—");
+    // 標題退回 12 月，才不會和還留著的內容對不上。
+    assert_eq!(label(window, "month", cx), "2026-12");
+    assert!(label(window, "card-total", cx).contains("800k"));
+    let toast = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find(("toast-box", 1usize))
+                .label()
+                .unwrap()
+                .to_string()
+        })
+        .unwrap();
+    assert!(toast.contains("disk I/O error"), "{toast}");
+}
+
+#[gpui_kit::test]
+async fn a_missing_database_is_explained_and_can_be_retried(cx: &mut TestAppContext) {
+    let load = Arc::new(report::load);
+    let missing = PathBuf::from("/nonexistent/none.db");
+    let (window, _) = open(missing, Store(None), load, cx).await;
+    assert!(!label(window, "notice", cx).is_empty());
+    assert!(has(window, "again", cx));
 }

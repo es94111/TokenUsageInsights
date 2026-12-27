@@ -1,0 +1,400 @@
+//! 各頁共用的小元件：單行文字、圖示、標誌，以及滑過與鍵盤焦點的狀態。
+
+use crate::{
+    agents, assets, i18n,
+    theme::{MONO, SANS, color, palette},
+};
+use gpui_kit::{
+    AnyView, App, Bounds, Div, Element, ElementId, Entity, FocusHandle, FontWeight,
+    GlobalElementId, Hsla, Img, InspectorElementId, InteractiveElement as _, LayoutId,
+    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Style,
+    Styled as _, StyledImage as _, Svg, TestSupportExt as _, TextRun, Window,
+    base::{ObservedElement, Transition, animation::cubic_bezier, transition},
+    canvas,
+    component::tooltip::Tooltip,
+    div, fill, img, point, px, size, svg,
+};
+use std::{cell::Cell, rc::Rc, time::Duration};
+
+pub const REGULAR: FontWeight = FontWeight::NORMAL;
+pub const MEDIUM: FontWeight = FontWeight::MEDIUM;
+pub const SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
+pub const BOLD: FontWeight = FontWeight::BOLD;
+
+/// 原版幾乎所有轉場都用的曲線。
+pub fn quart(t: f32) -> f32 {
+    cubic_bezier(0.25, 1.0, 0.5, 1.0)(t)
+}
+
+pub fn row() -> Div {
+    div().flex().items_center()
+}
+
+pub fn column() -> Div {
+    div().flex().flex_col()
+}
+
+/// 一行文字。GPUI 沒有字距，行高也只能是整數，所以自己排。
+///
+/// 基線的算法和 Chrome 相同：字型的上下緣各自取整數；有指定行高時，上方的留白
+/// 無條件捨去；沒有指定時，中文字型會把行撐高。
+pub struct Label {
+    text: SharedString,
+    family: &'static str,
+    size: f32,
+    weight: FontWeight,
+    color: Hsla,
+    spacing: f32,
+    /// `None` 由字型決定，等於 CSS 的 `line-height: normal`。
+    height: Option<f32>,
+    cut: bool,
+    strike: bool,
+}
+
+pub fn label(text: impl Into<SharedString>, size: f32, weight: FontWeight, color: Hsla) -> Label {
+    Label {
+        text: text.into(),
+        family: SANS,
+        size,
+        weight,
+        color,
+        spacing: 0.0,
+        height: None,
+        cut: false,
+        strike: false,
+    }
+}
+
+pub fn mono(text: impl Into<SharedString>, size: f32, weight: FontWeight, color: Hsla) -> Label {
+    Label {
+        family: MONO,
+        height: Some(size * 1.25),
+        ..label(text, size, weight, color)
+    }
+}
+
+impl Label {
+    pub fn spacing(self, spacing: f32) -> Self {
+        Self { spacing, ..self }
+    }
+
+    pub fn height(self, height: f32) -> Self {
+        let height = Some(height);
+        Self { height, ..self }
+    }
+
+    pub fn natural(self) -> Self {
+        let height = None;
+        Self { height, ..self }
+    }
+
+    /// 行高，以及基線離行頂多遠。
+    fn line(&self) -> (f32, f32) {
+        let edge = |em: f32| (self.size * em).round();
+        let (ascent, descent) = (edge(1.025), edge(0.275));
+        match self.height {
+            Some(height) => {
+                let lead = (height - ascent - descent) / 2.0;
+                (height, lead.floor() + ascent)
+            }
+            None if self.text.is_ascii() => (ascent + descent, ascent),
+            // 蘋方的上下緣。
+            None => {
+                let ascent = ascent.max(edge(1.06));
+                (ascent + descent.max(edge(0.34)), ascent)
+            }
+        }
+    }
+
+    /// 放不下時縮短並加上「…」。
+    pub fn cut(self) -> Self {
+        Self { cut: true, ..self }
+    }
+
+    pub fn strike(self, strike: bool) -> Self {
+        Self { strike, ..self }
+    }
+
+    fn shape(&self, text: SharedString, window: &Window, cx: &App) -> Shaped {
+        let run = TextRun {
+            len: text.len(),
+            font: i18n::font(self.family, self.weight, cx),
+            color: self.color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(text, px(self.size), &[run], None);
+        let glyphs: usize = line.runs.iter().map(|run| run.glyphs.len()).sum();
+        let width = f32::from(line.width) + self.spacing * glyphs as f32;
+        Shaped { line, width }
+    }
+
+    pub fn width(&self, window: &Window, cx: &App) -> f32 {
+        // 內附的等寬字型每個字都是 0.6em，不用排版就知道寬度。
+        if self.family == MONO && self.text.is_ascii() {
+            return self.text.len() as f32 * (self.size * 0.6 + self.spacing);
+        }
+        self.shape(self.text.clone(), window, cx).width
+    }
+
+    fn paint_at(&self, shaped: &Shaped, bounds: Bounds<Pixels>, window: &mut Window) {
+        let baseline = bounds.origin + point(px(0.0), px(self.line().1));
+        window.paint_layer(|window| {
+            let mut drawn = 0.0;
+            for run in &shaped.line.runs {
+                for glyph in run.glyphs.iter() {
+                    let at = baseline + glyph.position + point(px(drawn * self.spacing), px(0.0));
+                    let (font, size) = (run.font_id, px(self.size));
+                    // 單一個字畫不出來時略過，不影響其他文字。
+                    let _ = if glyph.is_emoji {
+                        window.paint_emoji(at, font, glyph.id, size)
+                    } else {
+                        window.paint_glyph(at, font, glyph.id, size, self.color)
+                    };
+                    drawn += 1.0;
+                }
+            }
+        });
+        if self.strike {
+            let line = Bounds {
+                origin: baseline - point(px(0.0), px(self.size * 0.35)),
+                size: size(px(shaped.width), px(1.0)),
+            };
+            window.paint_quad(fill(line, self.color));
+        }
+    }
+}
+
+pub struct Shaped {
+    line: gpui_kit::ShapedLine,
+    width: f32,
+}
+
+impl Element for Label {
+    type RequestLayoutState = Shaped;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Shaped) {
+        let shaped = self.shape(self.text.clone(), window, cx);
+        let mut style = Style::default();
+        style.size.width = px(shaped.width).into();
+        style.size.height = px(self.line().0).into();
+        style.flex_shrink = 0.0;
+        if self.cut {
+            style.flex_shrink = 1.0;
+            style.min_size.width = px(0.0).into();
+            style.max_size.width = gpui_kit::relative(1.0).into();
+        }
+        (window.request_layout(style, [], cx), shaped)
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        shaped: &mut Shaped,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let room = f32::from(bounds.size.width);
+        if self.cut && shaped.width > room + 0.6 {
+            let keep = room - self.shape("…".into(), window, cx).width;
+            let end = shaped.line.index_for_x(px(keep.max(0.0))).unwrap_or(0);
+            *shaped = self.shape(format!("{}…", &self.text[..end]).into(), window, cx);
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        shaped: &mut Shaped,
+        _: &mut (),
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        self.paint_at(shaped, bounds, window);
+    }
+}
+
+pub fn icon(name: &str, side: f32, color: Hsla) -> Svg {
+    svg()
+        .path(format!("{}icons/{name}.svg", assets::PREFIX))
+        .size(px(side))
+        .flex_none()
+        .text_color(color)
+}
+
+/// `side` 要是有備好的大小：12、16、24、30、40、56。
+pub fn logo(agent: &str, side: u32, cx: &App) -> Img {
+    let file = agents::logo(agent, palette(cx).dark);
+    let (stem, kind) = file.rsplit_once('.').unwrap();
+    img(SharedString::from(format!(
+        "{}logos/{stem}@{side}.{kind}",
+        assets::PREFIX
+    )))
+    .size(px(side as f32))
+    .flex_none()
+    .object_fit(gpui_kit::ObjectFit::Contain)
+}
+
+/// 表格與徽章裡的小標誌，外圍有一圈很淡的框。
+pub fn framed_logo(agent: &str, side: u32, cx: &App) -> Div {
+    div()
+        .size(px(side as f32))
+        .flex_none()
+        .rounded(px(3.0))
+        .border_1()
+        .border_color(color(0xffffff, 0.15))
+        .child(logo(agent, side - 2, cx).rounded(px(2.0)))
+}
+
+/// 一個可以點的元件目前的狀態。`t` 從 0（平常）到 1（滑過），中間是轉場。
+pub struct Hot {
+    id: ElementId,
+    pub t: f32,
+    pub on: bool,
+    pub focused: bool,
+    hovered: Entity<bool>,
+    focus: FocusHandle,
+}
+
+impl Hot {
+    pub fn new(id: impl Into<ElementId>, ms: u64, window: &mut Window, cx: &mut App) -> Self {
+        let id = id.into();
+        let key = |part: &'static str| ElementId::from((id.clone(), part));
+        let hovered = window.use_keyed_state(key("hover"), cx, |_, _| false);
+        let focus =
+            window.use_keyed_state(key("focus"), cx, |_, cx| cx.focus_handle().tab_stop(true));
+        let focus = focus.read(cx).clone();
+        let on = *hovered.read(cx);
+        let policy = Transition::new(Duration::from_millis(ms)).ease(quart);
+        let target = if on { 1.0 } else { 0.0 };
+        let t = transition(key("t"), target, policy, window, cx);
+        let focused = focus.is_focused(window) && window.last_input_was_keyboard();
+        Self {
+            id,
+            t,
+            on,
+            focused,
+            hovered,
+            focus,
+        }
+    }
+
+    pub fn bind(&self, element: Div) -> ObservedElement<Stateful<Div>> {
+        self.watch(element)
+            .track_focus(&self.focus)
+            .tab_index(0)
+            .cursor_pointer()
+    }
+
+    /// 只需要知道滑鼠在不在上面，不能點也不能聚焦。
+    pub fn watch(&self, element: Div) -> ObservedElement<Stateful<Div>> {
+        let hovered = self.hovered.clone();
+        element
+            .id(self.id.clone())
+            .test_support()
+            .on_hover(move |on, _, cx| {
+                hovered.update(cx, |state, cx| {
+                    if *state != *on {
+                        *state = *on;
+                        cx.notify();
+                    }
+                })
+            })
+    }
+
+    /// 鍵盤焦點：元件外 2px 處的 2px 主色線。
+    pub fn ring(&self, radius: f32, cx: &App) -> Option<Div> {
+        self.focused.then(|| {
+            div()
+                .absolute()
+                .top(px(-4.0))
+                .left(px(-4.0))
+                .right(px(-4.0))
+                .bottom(px(-4.0))
+                .rounded(px(radius + 4.0))
+                .border_2()
+                .border_color(palette(cx).accent)
+        })
+    }
+}
+
+/// 記住父元件畫在視窗的哪裡，下拉清單要貼著它。
+pub fn remember(place: Place) -> impl gpui_kit::IntoElement {
+    canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
+        .absolute()
+        .inset_0()
+}
+
+pub type Place = Rc<Cell<Bounds<Pixels>>>;
+
+/// 滑鼠停留時顯示完整內容。
+pub fn hint(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
+    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+}
+
+/// 名稱來自記錄檔。換行會讓文字排版出錯，過長則拖慢畫面。
+pub fn one_line(text: &str) -> String {
+    text.chars()
+        .take(200)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// `start` 之後第 `ix` 列的高度。版面只能對齊到半個像素，逐列各自取整數會讓
+/// 長表格越差越多。
+pub fn slot(start: f32, height: f32, ix: usize) -> f32 {
+    let edge = |ix: usize| ((start + height * ix as f32) * 2.0).round() / 2.0;
+    edge(ix + 1) - edge(ix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rows_of_a_long_table_add_up() {
+        let total: f32 = (0..30).map(|ix| slot(32.891, 35.406, ix)).sum();
+        assert_eq!(total, 1062.0);
+    }
+
+    #[test]
+    fn lines_match_the_boxes_chrome_reports() {
+        let line = |text: &'static str, size, height: Option<f32>| {
+            let text = label(text, size, REGULAR, Hsla::default());
+            Label { height, ..text }.line()
+        };
+        assert_eq!(line("2026-11", 28.0, Some(32.1875)), (32.1875, 26.0));
+        assert_eq!(line("Codex", 12.0, None), (15.0, 12.0));
+        assert_eq!(line("當月每日彙總", 15.68, None), (22.0, 17.0));
+        assert_eq!(line("資料載入中…", 13.6, None), (19.0, 14.0));
+        assert_eq!(line("全部 Agent", 12.8, None), (18.0, 14.0));
+    }
+
+    #[test]
+    fn names_from_logs_become_one_short_line() {
+        assert_eq!(one_line("a\nb\tc"), "a b c");
+        assert_eq!(one_line(&"字".repeat(500)).chars().count(), 200);
+    }
+}

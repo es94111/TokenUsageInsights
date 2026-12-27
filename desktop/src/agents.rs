@@ -1,30 +1,171 @@
-//! 各工具的名稱與代表色，和看板的 `ASSISTANT_META` 相同。
+//! 各工具的名稱、代表色與標誌，和看板的 `assistantMeta` 相同。
 
 use gpui_kit::{Hsla, rgb};
 
-const AGENTS: [(&str, &str, u32); 10] = [
-    ("antigravity", "Antigravity", 0x2fb8c5),
-    ("copilot", "GitHub Copilot", 0xb92b27),
-    ("codex", "Codex", 0x10b981),
-    ("claude", "Claude Code", 0x7aa7cf),
-    ("cursor", "Cursor", 0xa78bfa),
-    ("grok", "Grok Build", 0xf87171),
-    ("pi", "Pi Coding Agent", 0x818cf8),
-    ("omp", "OMP", 0x2dd4bf),
-    ("muse", "Muse Code", 0x3b82f6),
-    ("mcode", "MiniMax Code", 0xff8a6b),
+pub const ALL: &str = "all";
+
+struct Meta {
+    id: &'static str,
+    name: &'static str,
+    short: &'static str,
+    color: u32,
+    logo: &'static str,
+    /// 說明文字裡要用代表色標示的名稱，長的在前面。
+    marks: &'static [&'static str],
+}
+
+const fn meta(
+    id: &'static str,
+    (name, short): (&'static str, &'static str),
+    color: u32,
+    logo: &'static str,
+    marks: &'static [&'static str],
+) -> Meta {
+    Meta {
+        id,
+        name,
+        short,
+        color,
+        logo,
+        marks,
+    }
+}
+
+/// 側欄的順序。
+static AGENTS: [Meta; 10] = [
+    meta(
+        "antigravity",
+        ("Antigravity", "Antigravity"),
+        0x2fb8c5,
+        "antigravity.png",
+        &["Antigravity"],
+    ),
+    meta(
+        "copilot",
+        ("GitHub Copilot", "Copilot"),
+        0xb92b27,
+        "githubcopilot.png",
+        &["GitHub Copilot"],
+    ),
+    meta(
+        "codex",
+        ("Codex", "Codex"),
+        0x10b981,
+        "codex.png",
+        &["Codex Desktop", "Codex CLI"],
+    ),
+    meta(
+        "claude",
+        ("Claude Code", "Claude Code"),
+        0x7aa7cf,
+        "claude-code-logo.svg",
+        &["Claude Code"],
+    ),
+    meta(
+        "cursor",
+        ("Cursor", "Cursor"),
+        0xa78bfa,
+        "cursor-logo.svg",
+        &["Cursor"],
+    ),
+    meta(
+        "grok",
+        ("Grok Build", "Grok"),
+        0xf87171,
+        "grok-logo.svg",
+        &["Grok Build"],
+    ),
+    meta(
+        "pi",
+        ("Pi Coding Agent", "Pi"),
+        0x818cf8,
+        "pi-logo.svg",
+        &["Pi coding agent", "Pi Coding Agent"],
+    ),
+    meta("omp", ("OMP", "OMP"), 0x2dd4bf, "omp-logo.svg", &["OMP"]),
+    meta(
+        "muse",
+        ("Muse Code", "Muse"),
+        0x3b82f6,
+        "favicon-v2.png",
+        &["Muse Code"],
+    ),
+    meta(
+        "mcode",
+        ("MiniMax Code", "MiniMax Code"),
+        0xff8a6b,
+        "mcode-logo.svg",
+        &["MiniMax Code"],
+    ),
 ];
 const UNKNOWN_COLOR: u32 = 0x94a3b8;
 
-fn find(id: &str) -> Option<&'static (&'static str, &'static str, u32)> {
-    AGENTS.iter().find(|agent| agent.0 == id)
+fn find(id: &str) -> Option<&'static Meta> {
+    AGENTS.iter().find(|agent| agent.id == id)
+}
+
+pub fn ids() -> impl Iterator<Item = &'static str> {
+    AGENTS.iter().map(|agent| agent.id)
 }
 
 /// 不認得的工具直接顯示 ID，不可以默默略過。
 pub fn name(id: &str) -> String {
-    find(id).map_or(id, |agent| agent.1).to_string()
+    find(id).map_or(id, |agent| agent.name).to_string()
+}
+
+pub fn short_name(id: &str) -> String {
+    find(id).map_or(id, |agent| agent.short).to_string()
 }
 
 pub fn color(id: &str) -> Hsla {
-    rgb(find(id).map_or(UNKNOWN_COLOR, |agent| agent.2)).into()
+    rgb(find(id).map_or(UNKNOWN_COLOR, |agent| agent.color)).into()
+}
+
+/// 「全部」與不認得的工具使用程式本身的標誌。
+pub fn logo(id: &str, dark: bool) -> &'static str {
+    match find(id) {
+        // 原版在深色主題也用黑色標誌，幾乎看不到。
+        Some(agent) if agent.id == "cursor" && dark => "cursor-logo-light.svg",
+        Some(agent) => agent.logo,
+        None => "favicon-v2.png",
+    }
+}
+
+/// 把說明文字切成段落，`true` 代表要用代表色標示。
+pub fn marked<'a>(id: &str, text: &'a str) -> Vec<(&'a str, bool)> {
+    let marks = find(id).map_or(&[][..], |agent| agent.marks);
+    let mut parts = Vec::new();
+    let mut rest = text;
+    while let Some((at, mark)) = marks
+        .iter()
+        .filter_map(|mark| rest.find(mark).map(|at| (at, *mark)))
+        .min_by_key(|found| found.0)
+    {
+        parts.push((&rest[..at], false));
+        parts.push((&rest[at..at + mark.len()], true));
+        rest = &rest[at + mark.len()..];
+    }
+    parts.push((rest, false));
+    parts.retain(|part| !part.0.is_empty());
+    parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn product_names_are_marked_in_the_description() {
+        assert_eq!(
+            marked("codex", "分析 Codex Desktop 及 Codex CLI 的"),
+            [
+                ("分析 ", false),
+                ("Codex Desktop", true),
+                (" 及 ", false),
+                ("Codex CLI", true),
+                (" 的", false)
+            ]
+        );
+        assert_eq!(marked(ALL, "Codex CLI"), [("Codex CLI", false)]);
+    }
 }

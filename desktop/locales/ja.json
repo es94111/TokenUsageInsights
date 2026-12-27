@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_not_ready": "この機能はまだ作成中です。今はウェブ版をご利用ください",
   "period_switcher_label": "集計期間",
   "device_filter_title": "コンピューター",
   "device_filter_all": "すべてのコンピューター",

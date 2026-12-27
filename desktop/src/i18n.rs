@@ -1,5 +1,5 @@
 //! The interface language: messages, run-time switching and fonts.
-use gpui_kit::{App, FontFallbacks, Global, Styled as _, base, component};
+use gpui_kit::{App, Font, FontFallbacks, FontWeight, Global, Styled as _, base, component};
 use std::fmt::Display;
 
 /// Same order as `LANGS` in build.rs.
@@ -54,32 +54,6 @@ impl Lang {
         sys_locale::get_locales()
             .find_map(|tag| Lang::from_tag(&tag))
             .unwrap_or(Lang::ZhTw)
-    }
-
-    /// The main font, when the system's own would draw the wrong Han shapes.
-    fn main_font(self) -> &'static str {
-        const SYSTEM: &str = ".SystemUIFont";
-        if cfg!(target_os = "windows") {
-            // A Chinese or Japanese Windows uses a UI font with Han glyphs of
-            // its own, so a fallback font would never be asked.
-            return match self {
-                Lang::ZhTw => "Microsoft JhengHei UI",
-                Lang::ZhCn => "Microsoft YaHei UI",
-                Lang::Ja => "Yu Gothic UI",
-                Lang::Ko => "Malgun Gothic",
-                Lang::En => SYSTEM,
-            };
-        }
-        // Core Text draws PingFang under the system font in the first Chinese
-        // of the system's language list, whichever PingFang is asked for.
-        let system = sys_locale::get_locales()
-            .find(|tag| tag.starts_with("zh"))
-            .and_then(|tag| Lang::from_tag(&tag));
-        match self {
-            Lang::ZhTw if cfg!(target_os = "macos") && system == Some(Lang::ZhCn) => "PingFang TC",
-            Lang::ZhCn if cfg!(target_os = "macos") && system == Some(Lang::ZhTw) => "PingFang SC",
-            _ => SYSTEM,
-        }
     }
 
     /// Han fonts to try before the system's own order, which follows the
@@ -152,8 +126,22 @@ pub fn set_language(choice: Option<Lang>, cx: &mut App) {
         fallbacks,
     });
     component::set_locale(shown.tag());
-    component::Theme::update(cx, |theme| theme.font_family = shown.main_font().into());
     cx.refresh_windows();
+}
+
+/// For text that is painted directly instead of laid out as an element.
+pub fn font(family: &'static str, weight: FontWeight, cx: &App) -> Font {
+    Font {
+        weight,
+        fallbacks: Some(cx.global::<Language>().fallbacks.clone()),
+        ..gpui_kit::font(family)
+    }
+}
+
+/// The first Han font, for text that is drawn as SVG.
+pub fn han_font(cx: &App) -> String {
+    let fonts = cx.global::<Language>().fallbacks.fallback_list();
+    fonts.first().cloned().unwrap_or_default()
 }
 
 pub fn choice(cx: &App) -> Option<Lang> {

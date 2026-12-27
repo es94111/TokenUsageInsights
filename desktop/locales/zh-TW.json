@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_not_ready": "這個功能還在製作中，請先使用網頁版",
   "period_switcher_label": "統計期間",
   "device_filter_title": "電腦",
   "device_filter_all": "全部電腦",

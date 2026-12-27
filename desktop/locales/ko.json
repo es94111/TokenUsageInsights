@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_not_ready": "이 기능은 아직 만드는 중입니다. 지금은 웹 버전을 이용해 주세요",
   "period_switcher_label": "집계 기간",
   "device_filter_title": "컴퓨터",
   "device_filter_all": "모든 컴퓨터",

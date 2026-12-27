@@ -1,22 +1,38 @@
 //! 啟動流程。測試也呼叫 [`init`]，快捷鍵寫錯時會在測試中發現。
 
-use crate::{chart, i18n, monthly, theme};
+use crate::{assets, chart, i18n, panel, panel::popup, settings::Settings, theme};
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions, component::ThemeMode};
 
-actions!(panel, [Quit]);
+actions!(app, [Quit]);
 
-pub fn init(mode: ThemeMode, language: Option<i18n::Lang>, cx: &mut App) {
+pub fn init(settings: &Settings, cx: &mut App) {
     gpui_kit::init(cx);
+    assets::load_fonts(cx);
+    let mode = if settings.dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
     theme::apply(mode, cx);
-    i18n::init(language, cx);
+    i18n::init(settings.lang(), cx);
     chart::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    let page = Some(monthly::CONTEXT);
+    let (page, list) = (Some(panel::CONTEXT), Some(popup::CONTEXT));
     let keys = [
         bind("secondary-q", Quit, None, cx),
-        bind("secondary-r", monthly::Reload, page, cx),
-        bind("secondary-[", monthly::OlderMonth, page, cx),
-        bind("secondary-]", monthly::NewerMonth, page, cx),
+        bind("secondary-r", panel::Reload, page, cx),
+        bind("secondary-[", panel::OlderMonth, page, cx),
+        bind("secondary-]", panel::NewerMonth, page, cx),
+        bind("secondary-b", panel::ToggleSidebar, page, cx),
+        bind("secondary-k", panel::Search, page, cx),
+        bind("up", popup::Previous, list, cx),
+        bind("down", popup::Next, list, cx),
+        bind("home", popup::First, list, cx),
+        bind("end", popup::Last, list, cx),
+        bind("enter", popup::Confirm, list, cx),
+        bind("space", popup::Confirm, list, cx),
+        bind("escape", popup::Close, list, cx),
+        bind("tab", popup::Close, list, cx),
     ];
     // 選單建立時就會讀取快捷鍵，所以要先綁定。
     cx.bind_keys(keys);

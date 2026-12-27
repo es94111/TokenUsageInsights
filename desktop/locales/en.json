@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_not_ready": "This part is still being built. Please use the web page for now.",
   "period_switcher_label": "Reporting period",
   "device_filter_title": "Computer",
   "device_filter_all": "All computers",

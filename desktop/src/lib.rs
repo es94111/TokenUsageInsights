@@ -2,9 +2,13 @@
 
 pub mod agents;
 pub mod app;
+pub mod assets;
 pub mod calc;
 pub mod chart;
 pub mod i18n;
 pub mod lane;
-pub mod monthly;
+pub mod panel;
+pub mod report;
+pub mod settings;
 pub mod theme;
+pub mod ui;

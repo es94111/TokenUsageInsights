@@ -1,0 +1,669 @@
+//! 面板的外框：目前看什麼、讀取資料、快捷鍵、選單與通知。
+
+mod header;
+mod models;
+mod monthly;
+pub mod popup;
+mod sidebar;
+mod table;
+
+use crate::{
+    agents,
+    chart::{
+        OnPick,
+        stacked::{Agent, Metric, Stacked},
+        trend::{self, Trend},
+    },
+    i18n::{self, Lang, k, t},
+    lane::Lane,
+    report::{self, Page, Query, is_all},
+    settings::{Settings, Store},
+    theme::{self, palette},
+    ui::{self, icon, label, mono, quart},
+};
+use gpui_kit::{
+    App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
+    WindowControlArea, actions,
+    base::{
+        Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarThumbStyle, ScrollbarTrackStyle,
+        Transition, transition,
+    },
+    canvas,
+    component::ThemeMode,
+    div, fill, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _,
+    px, size,
+};
+use popup::Popup;
+use std::{rc::Rc, sync::Arc, time::Duration};
+use token_usage_insights::{reader::Connection, sync::DeviceScope};
+
+actions!(
+    panel,
+    [OlderMonth, NewerMonth, Reload, ToggleSidebar, Search]
+);
+
+pub const CONTEXT: &str = "Panel";
+const SIDEBAR: f32 = 292.0;
+/// 捲軸的寬度，內容右側會留下這個位置。
+const GUTTER: f32 = 8.0;
+/// 主區左右的留白。
+const MARGIN: f32 = 32.0;
+/// macOS 的紅黃綠按鈕需要的高度。
+const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
+
+type Load = Arc<dyn Fn(&Connection, &Query) -> Result<Page, String> + Send + Sync>;
+
+type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Info,
+    Error,
+}
+
+struct Toast {
+    id: usize,
+    kind: Kind,
+    text: SharedString,
+    leaving: bool,
+}
+
+pub struct Panel {
+    lane: Rc<Lane>,
+    load: Load,
+    store: Store,
+    settings: Settings,
+    /// 使用者要看的範圍，標題與側欄跟著它；內容在查到之前維持舊的並變淡。
+    wanted: Query,
+    page: Option<Page>,
+    error: Option<SharedString>,
+    /// 換掉它就會停止舊的查詢。
+    query: Option<Task<()>>,
+    /// 同一範圍重新讀取時不變淡。
+    quiet: bool,
+    stacked: Option<Entity<Stacked>>,
+    trend: Entity<Trend>,
+    daily: monthly::Sort,
+    models: models::Drill,
+    popup: Option<Popup>,
+    toasts: Vec<Toast>,
+    toast_count: usize,
+    scroll: ScrollHandle,
+    side_scroll: ScrollHandle,
+    table_scroll: [ScrollHandle; 4],
+    month_box: ui::Place,
+    device_box: ui::Place,
+    language_box: ui::Place,
+    focus: FocusHandle,
+    /// 有紅黃綠按鈕的視窗才需要上方那一條。
+    title_bar: bool,
+    _language: Subscription,
+}
+
+impl Panel {
+    pub fn new(lane: Rc<Lane>, store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_loader(lane, Arc::new(report::load), store, window, cx)
+    }
+
+    pub fn with_loader(
+        lane: Rc<Lane>,
+        load: Load,
+        store: Store,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let settings = store.load();
+        let open = Self::opener(cx);
+        let mut this = Self {
+            lane,
+            load,
+            wanted: Query {
+                agent: settings.agent.clone(),
+                month: None,
+                device: DeviceScope::All,
+            },
+            store,
+            settings,
+            page: None,
+            error: None,
+            query: None,
+            quiet: false,
+            stacked: None,
+            trend: cx.new(|cx| Trend::new(open, cx)),
+            daily: monthly::Sort::default(),
+            models: models::Drill::default(),
+            popup: None,
+            toasts: Vec::new(),
+            toast_count: 0,
+            scroll: ScrollHandle::new(),
+            side_scroll: ScrollHandle::new(),
+            table_scroll: Default::default(),
+            month_box: Default::default(),
+            device_box: Default::default(),
+            language_box: Default::default(),
+            focus,
+            title_bar: false,
+            _language: i18n::observe(cx, |_, cx| cx.notify()),
+        };
+        this.fetch(cx);
+        this
+    }
+
+    /// 視窗沒有系統標題列時，在上方留一條可以拖曳的區域。
+    pub fn with_title_bar(mut self) -> Self {
+        self.title_bar = true;
+        self
+    }
+
+    /// 點圖表的某一天要開啟那天的日報。
+    fn opener(cx: &mut Context<Self>) -> OnPick {
+        let panel = cx.entity().downgrade();
+        Rc::new(move |_, _, cx| {
+            panel.update(cx, |panel, cx| panel.not_ready(cx)).ok();
+        })
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.query.is_some()
+    }
+
+    fn is_dimmed(&self) -> bool {
+        self.is_loading() && !self.quiet && self.page.is_some()
+    }
+
+    fn show(&mut self, wanted: Query, cx: &mut Context<Self>) {
+        self.wanted = wanted;
+        self.fetch(cx);
+    }
+
+    fn fetch(&mut self, cx: &mut Context<Self>) {
+        // 讀取執行緒一次只做一件事，先停掉舊的查詢才不用排在它後面。
+        self.query = None;
+        self.quiet = (self.page.as_ref()).is_some_and(|page| page.query == self.wanted);
+        let (load, wanted) = (self.load.clone(), self.wanted.clone());
+        let pending = self.lane.read(move |conn| load(conn, &wanted));
+        self.query = Some(cx.spawn(async move |this, cx| {
+            let result = pending.await;
+            this.update(cx, |this, cx| this.receive(result, cx)).ok();
+        }));
+        cx.notify();
+    }
+
+    fn receive(&mut self, result: Result<Page, String>, cx: &mut Context<Self>) {
+        self.query = None;
+        match result {
+            Ok(page) => {
+                let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
+                self.wanted = page.query.clone();
+                self.error = None;
+                self.page = Some(page);
+                self.rebuild_charts(cx);
+                self.refresh_sessions(same, cx);
+            }
+            Err(error) => {
+                let text = format!("{}: {error}", t(k::MONTHLY_LOAD_FAILED, cx));
+                match &self.page {
+                    // 退回還看得到的那一份，標題才不會配上別的月份的內容。
+                    Some(page) => {
+                        self.wanted = page.query.clone();
+                        self.notify(Kind::Error, text, cx);
+                    }
+                    None => self.error = Some(text.into()),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, by: i32, cx: &mut Context<Self>) {
+        let month = self.wanted.month.as_deref();
+        if let Some(month) = month.and_then(|month| report::shift(month, by)) {
+            self.show_month(month, cx);
+        }
+    }
+
+    fn show_month(&mut self, month: String, cx: &mut Context<Self>) {
+        let month = Some(month);
+        self.show(
+            Query {
+                month,
+                ..self.wanted.clone()
+            },
+            cx,
+        );
+    }
+
+    fn show_agent(&mut self, agent: &str, cx: &mut Context<Self>) {
+        if self.wanted.agent == agent {
+            return;
+        }
+        let agent = agent.to_string();
+        self.save(|settings| settings.agent = agent.clone());
+        self.show(
+            Query {
+                agent,
+                ..self.wanted.clone()
+            },
+            cx,
+        );
+    }
+
+    fn save(&mut self, change: impl FnOnce(&mut Settings)) {
+        change(&mut self.settings);
+        self.store.save(&self.settings);
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.save(|settings| settings.collapsed = !settings.collapsed);
+        cx.notify();
+    }
+
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.save(|settings| settings.dark = !settings.dark);
+        let mode = if self.settings.dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        theme::apply(mode, cx);
+        cx.refresh_windows();
+    }
+
+    fn set_language(&mut self, language: Option<Lang>, cx: &mut Context<Self>) {
+        self.save(|settings| settings.language = language.map(|lang| lang.tag().into()));
+        i18n::set_language(language, cx);
+    }
+
+    fn set_metric(&mut self, metric: Metric, cx: &mut Context<Self>) {
+        if self.settings.metric() != metric {
+            self.save(|settings| settings.by_tokens = metric == Metric::Tokens);
+            self.rebuild_stacked(cx);
+            cx.notify();
+        }
+    }
+
+    fn rebuild_charts(&mut self, cx: &mut Context<Self>) {
+        self.rebuild_stacked(cx);
+        let report = self.page.as_ref().and_then(|page| page.report.as_ref());
+        let Some(report) = report else { return };
+        let days = &report.daily_breakdown;
+        let data = trend::Data {
+            labels: monthly::day_labels(days),
+            series: [
+                days.iter().map(|day| day.total_tokens).collect(),
+                days.iter().map(|day| day.total_cache_read_tokens).collect(),
+                days.iter().map(|day| day.sessions_count as u64).collect(),
+            ],
+        };
+        self.trend.update(cx, |trend, cx| trend.show(data, cx));
+    }
+
+    fn rebuild_stacked(&mut self, cx: &mut Context<Self>) {
+        let metric = self.settings.metric();
+        let page = self.page.as_ref().filter(|page| is_all(&page.query.agent));
+        let report = page.and_then(|page| page.report.as_ref());
+        let data = report.map(|report| {
+            let days = &report.daily_breakdown;
+            let agents = report.agent_breakdown.keys().map(|id| Agent {
+                id: id.clone().into(),
+                name: agents::name(id).into(),
+                color: agents::color(id),
+                values: days
+                    .iter()
+                    .map(|day| match (day.agents.get(id), metric) {
+                        (None, _) => 0.0,
+                        (Some(usage), Metric::Cost) => usage.cost_usd,
+                        (Some(usage), Metric::Tokens) => usage.total_tokens as f64,
+                    })
+                    .collect(),
+            });
+            (monthly::day_labels(days), agents.collect())
+        });
+        let open = Self::opener(cx);
+        self.stacked = data
+            .map(|(labels, agents)| cx.new(|cx| Stacked::new(labels, agents, metric, open, cx)));
+    }
+
+    fn not_ready(&mut self, cx: &mut Context<Self>) {
+        self.notify(Kind::Info, t(k::PANEL_NOT_READY, cx), cx);
+    }
+
+    fn notify(&mut self, kind: Kind, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.toast_count += 1;
+        let id = self.toast_count;
+        self.toasts.push(Toast {
+            id,
+            kind,
+            text: text.into(),
+            leaving: false,
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let wait = |ms| Duration::from_millis(ms);
+            cx.background_executor().timer(wait(3000)).await;
+            this.update(cx, |this, cx| {
+                if let Some(toast) = this.toasts.iter_mut().find(|toast| toast.id == id) {
+                    toast.leaving = true;
+                }
+                cx.notify();
+            })
+            .ok();
+            cx.background_executor().timer(wait(300)).await;
+            this.update(cx, |this, cx| {
+                this.toasts.retain(|toast| toast.id != id);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// 上方拖曳區的高度，全螢幕時沒有紅黃綠按鈕。
+    fn strip(&self, window: &Window) -> f32 {
+        if self.title_bar && !window.is_fullscreen() {
+            TITLE_BAR
+        } else {
+            0.0
+        }
+    }
+
+    /// 主區內容可用的寬度，用來分配表格欄寬。
+    fn room(&self, sidebar: f32, window: &Window) -> f32 {
+        f32::from(window.viewport_size().width) - sidebar - GUTTER - MARGIN * 2.0
+    }
+
+    fn content(&self, sidebar: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let Some(page) = &self.page else {
+            return match self.error.clone() {
+                Some(error) => self.failed(error, window, cx),
+                None => div(),
+            };
+        };
+        match &page.report {
+            Some(report) => self.monthly(page, report, self.room(sidebar, window), window, cx),
+            None => self.no_data(page, window, cx),
+        }
+    }
+
+    fn toast_list(&self, window: &mut Window, cx: &mut App) -> Div {
+        let colors = palette(cx);
+        let ease = |ms| {
+            let curve = gpui_kit::base::animation::cubic_bezier(0.4, 0.0, 0.2, 1.0);
+            Transition::new(Duration::from_millis(ms)).ease(curve)
+        };
+        let toasts = self.toasts.iter().map(|toast| {
+            let born = window.use_keyed_state(("toast-born", toast.id), cx, |_, _| false);
+            let is_born = *born.read(cx);
+            if !is_born {
+                // 第一格先畫在起點，下一格才開始移動。
+                born.update(cx, |born, cx| {
+                    *born = true;
+                    cx.notify();
+                });
+            }
+            let goal = if is_born && !toast.leaving { 1.0 } else { 0.0 };
+            let shown = transition(
+                ElementId::from(("toast", toast.id)),
+                goal,
+                ease(300),
+                window,
+                cx,
+            );
+            let shift = (1.0 - shown) * if toast.leaving { -20.0 } else { 20.0 };
+            let (tag, color) = match toast.kind {
+                Kind::Info => ("INFO", colors.accent),
+                Kind::Error => ("ERR", colors.red),
+            };
+            ui::row()
+                .id(("toast-box", toast.id))
+                .test_support()
+                .role(gpui_kit::Role::Alert)
+                .aria_label(toast.text.clone())
+                .relative()
+                .top(px(shift))
+                .opacity(shown)
+                .h(px(46.0))
+                .max_w(px(640.0))
+                .px(px(20.0))
+                .gap(px(10.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(colors.border)
+                .bg(colors.surface_1)
+                .shadow(colors.floating())
+                .child(
+                    ui::row()
+                        .h(px(20.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(colors.surface_2)
+                        .child(mono(tag, 10.88, ui::BOLD, color).spacing(0.44)),
+                )
+                .child(label(toast.text.clone(), 13.0, ui::MEDIUM, color).cut())
+        });
+        ui::column()
+            .absolute()
+            .right(px(24.0))
+            .bottom(px(24.0))
+            .items_end()
+            .gap(px(10.0))
+            .children(toasts)
+    }
+
+    fn loading_chip(&self, sidebar: f32, window: &Window, cx: &App) -> Div {
+        let colors = palette(cx);
+        let top = (f32::from(window.viewport_size().height) * 0.22).clamp(96.0, 220.0);
+        div()
+            .absolute()
+            .top(px(top))
+            .left(px(sidebar))
+            .right(px(GUTTER))
+            .flex()
+            .justify_center()
+            .child(
+                ui::row()
+                    .h(px(41.0))
+                    .px(px(18.0))
+                    .gap(px(10.0))
+                    .rounded(px(20.5))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface_1)
+                    .shadow(colors.floating())
+                    .child(
+                        div()
+                            .relative()
+                            .size(px(16.0))
+                            .rounded_full()
+                            .border_2()
+                            .border_color(colors.border)
+                            .child(
+                                spin(icon("spinner", 16.0, colors.accent), 900)
+                                    .absolute()
+                                    .top(px(-2.0))
+                                    .left(px(-2.0)),
+                            ),
+                    )
+                    .child(label(
+                        t(k::LOADING_DATA, cx),
+                        13.6,
+                        ui::REGULAR,
+                        colors.secondary,
+                    )),
+            )
+    }
+}
+
+/// 等速旋轉。由視窗在每一格畫面前更新，不會重新排版。
+fn spin(icon: gpui_kit::Svg, ms: u64) -> gpui_kit::Svg {
+    use gpui_kit::{TimedTransformation, Transformation};
+    icon.with_timed_transformation(TimedTransformation::rotation(
+        Duration::from_millis(ms),
+        Transformation::default(),
+    ))
+}
+
+/// 底色上每 24px 一條直線，加上由上往下淡出的青色。
+fn backdrop(cx: &App) -> impl IntoElement + use<> {
+    let colors = palette(cx);
+    canvas(
+        |_, _, _| {},
+        move |area, _, window, _| {
+            window.paint_quad(fill(area, colors.app));
+            let width: f32 = area.size.width.into();
+            for ix in 0..(width / 24.0).ceil() as usize {
+                let line = gpui_kit::Bounds {
+                    origin: area.origin + point(px(ix as f32 * 24.0), px(0.0)),
+                    size: size(px(1.0), area.size.height),
+                };
+                window.paint_quad(fill(line, colors.stripe));
+            }
+            let glow = gpui_kit::Bounds {
+                origin: area.origin,
+                size: size(
+                    area.size.width,
+                    px(colors.glow_height).min(area.size.height),
+                ),
+            };
+            let shade = linear_gradient(
+                180.0,
+                linear_color_stop(colors.glow, 0.0),
+                linear_color_stop(colors.glow.alpha(0.0), 1.0),
+            );
+            window.paint_quad(fill(glow, shade));
+        },
+    )
+    .absolute()
+    .inset_0()
+}
+
+fn scrollbar(
+    id: &'static str,
+    handle: &(impl ScrollbarHandle + Clone),
+    vertical: bool,
+    cx: &App,
+) -> Scrollbar {
+    let colors = palette(cx);
+    let bar = if vertical {
+        Scrollbar::vertical(handle)
+    } else {
+        Scrollbar::horizontal(handle)
+    };
+    bar.id(id).mode(ScrollbarMode::Always).styles(|styles| {
+        let track = |track: ScrollbarTrackStyle| track.width(px(GUTTER));
+        let thumb = |color| {
+            move |thumb: ScrollbarThumbStyle| {
+                let thumb = thumb.bg(color).width(px(GUTTER));
+                thumb
+                    .inset(px(0.0))
+                    .radius(px(GUTTER / 2.0))
+                    .min_length(px(18.0))
+            }
+        };
+        styles
+            .track(track)
+            .track_hover(track)
+            .track_active(track)
+            .thumb(thumb(colors.scrollbar))
+            .thumb_hover(thumb(colors.accent))
+            .thumb_active(thumb(colors.accent))
+    })
+}
+
+impl Render for Panel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let goal = if self.settings.collapsed {
+            0.0
+        } else {
+            SIDEBAR
+        };
+        let slide = Transition::new(Duration::from_millis(300)).ease(quart);
+        let sidebar = transition("sidebar-width", goal, slide, window, cx);
+        let fade = Transition::new(Duration::from_millis(150));
+        // 完成時立即恢復，只有變淡需要轉場。
+        let dim = if self.is_dimmed() {
+            transition("dim", 0.45, fade, window, cx)
+        } else {
+            transition("dim", 1.0, Transition::new(Duration::ZERO), window, cx)
+        };
+        let head = header::height(window);
+        let strip = self.strip(window) > 0.0;
+
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                div()
+                    .id("content")
+                    .size_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .pt(px(head + 14.0))
+                            .pb(px(MARGIN))
+                            .pl(px(MARGIN))
+                            .pr(px(MARGIN + GUTTER))
+                            .opacity(dim)
+                            .child(self.content(sidebar, window, cx)),
+                    ),
+            )
+            .child(self.header(head, window, cx))
+            .child(scrollbar("content-bar", &self.scroll, true, cx));
+        let body = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .child(self.sidebar(sidebar, window, cx))
+            .child(main)
+            .child(self.sidebar_toggle(window, cx))
+            // 第一次載入還沒有舊內容，也要說明正在做什麼。
+            .when(self.is_loading() && !self.quiet, |body| {
+                body.child(self.loading_chip(sidebar, window, cx))
+            })
+            .children(self.popups(window, cx))
+            .child(self.toast_list(window, cx));
+
+        ui::column()
+            .id("panel")
+            .relative()
+            .size_full()
+            .key_context(CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &OlderMonth, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &NewerMonth, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &Reload, _, cx| this.fetch(cx)))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &Search, _, cx| this.not_ready(cx)))
+            .text_color(colors.text)
+            .child(backdrop(cx))
+            .when(strip, |panel| {
+                let side = (sidebar - 1.0).max(0.0);
+                let edge = if sidebar > 0.0 { 1.0 } else { 0.0 };
+                panel.child(
+                    div()
+                        .id("title-bar")
+                        .relative()
+                        .h(px(TITLE_BAR))
+                        .w_full()
+                        .flex_none()
+                        .flex()
+                        .window_control_area(WindowControlArea::Drag)
+                        .child(div().w(px(side)).h_full().bg(colors.sidebar))
+                        .child(div().w(px(edge)).h_full().bg(colors.border))
+                        .child(div().flex_1().h_full().bg(colors.header)),
+                )
+            })
+            .child(body)
+    }
+}

@@ -5,8 +5,8 @@
 
 use crate::db::{self, DatedUsageEntry};
 use crate::handlers::{
-    aggregate_usage_details, dated_entries, MonthlyDailyBreakdown, MonthlyDetailsResponse,
-    UsageDetailsResponse, YearlyDetailsResponse, YearlyMonthlyBreakdown,
+    self, aggregate_usage_details, dated_entries, ModelSessionDetail, MonthlyDailyBreakdown,
+    MonthlyDetailsResponse, UsageDetailsResponse, YearlyDetailsResponse, YearlyMonthlyBreakdown,
 };
 use crate::pricing::Pricing;
 use crate::reporting::build_period_report;
@@ -61,6 +61,18 @@ pub fn monthly(
 ) -> Result<Option<MonthlyDetailsResponse>, String> {
     let entries = db::get_usage_entries_by_month(conn, year_month, assistant, scope)?;
     Ok(by_day(year_month.to_string(), &entries))
+}
+
+/// 月報、年報或區間報表中某一列模型的所有會話，由新到舊。
+pub fn model_sessions(
+    conn: &Connection,
+    period: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+    model: &str,
+    mode: Option<&str>,
+) -> Result<Vec<ModelSessionDetail>, String> {
+    handlers::monthly::model_sessions(conn, period, assistant, scope, model, mode)
 }
 
 /// `start` 與 `end` 都包含在內，格式必須先由呼叫端驗證。

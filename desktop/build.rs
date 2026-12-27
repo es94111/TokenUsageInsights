@@ -30,6 +30,7 @@ const AGENTS: [&str; 11] = [
 
 fn main() {
     println!("cargo::rerun-if-changed=locales");
+    embed_assets();
     let mut problems = Vec::new();
     let tables: Vec<Table> = LANGS
         .iter()
@@ -48,6 +49,32 @@ fn main() {
     }
     let out = Path::new(&env::var_os("OUT_DIR").unwrap()).join("messages.rs");
     fs::write(out, rust).unwrap();
+}
+
+/// Fonts, icons and logos, compiled into the program.
+fn embed_assets() {
+    println!("cargo::rerun-if-changed=assets");
+    let root = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let mut out = String::from("&[\n");
+    for folder in ["fonts", "icons", "logos"] {
+        let mut names: Vec<String> = fs::read_dir(format!("assets/{folder}"))
+            .unwrap_or_else(|e| panic!("assets/{folder}: {e}"))
+            .map(|file| file.unwrap().file_name().into_string().unwrap())
+            .filter(|name| !name.starts_with('.'))
+            .collect();
+        names.sort();
+        for name in names {
+            let _ = writeln!(
+                out,
+                "    ({:?}, include_bytes!({:?})),",
+                format!("{folder}/{name}"),
+                format!("{root}/assets/{folder}/{name}")
+            );
+        }
+    }
+    out.push(']');
+    let file = Path::new(&env::var_os("OUT_DIR").unwrap()).join("assets.rs");
+    fs::write(file, out).unwrap();
 }
 
 struct Table(BTreeMap<String, String>);
