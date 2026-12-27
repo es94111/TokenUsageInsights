@@ -658,7 +658,7 @@ docker/tui-docker.sh up bob 'https://<account>.blob.core.windows.net/<container>
 
 | 變數 | 預設值 | 用途 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | 看板服務綁定的 IPv4 或 IPv6 位址 |
+| `HOST` | `127.0.0.1` | 看板服務綁定的本機位址，例如 `127.0.0.1` 或 `::1`。其他位址會自動改成 `127.0.0.1` |
 | `PORT` | `3003` | 看板服務埠號 |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; 其他平台: `~/.token-usage-insights` | SQLite 資料庫目錄 |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 是否在啟動時自動檢查更新（設為 `0`、`false`、`no` 或 `off` 可停用） |
@@ -785,18 +785,18 @@ pricing:
 - **優先順序**：供應商回報的實際費用（`reported_cost_usd`）仍優先於這裡的估算價格。
 
 
-> **預設綁定 `0.0.0.0`，同一區網內的其他裝置可能連線到看板。只需在本機瀏覽時，請將 `HOST` 設為 `127.0.0.1`。**
+> **看板沒有登入機制，只接受這台電腦的連線，同一區網的其他裝置連不進來。舊版設定的 `HOST=0.0.0.0` 會自動改成 `127.0.0.1`。要查看其他電腦的用量，請使用[多台電腦同步](#多台電腦同步sync)。**
 
 範例：
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell 範例：
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *

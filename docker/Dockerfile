@@ -49,6 +49,7 @@ COPY pricing.csv /app/pricing.csv
 # INSIGHTS_DIR 指向獨立的資料磁碟區；容器內沒有任何 AI 工具的本機日誌，資料只來自 import
 ENV INSIGHTS_DIR=/data \
     HOST=0.0.0.0 \
+    TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE=1 \
     PORT=3003 \
     HOME=/home/app \
     TOKEN_USAGE_INSIGHTS_SERVICE=1

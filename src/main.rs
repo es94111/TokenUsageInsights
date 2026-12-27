@@ -5,7 +5,7 @@ use axum::{
     Router,
 };
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 use tower_http::cors::CorsLayer;
@@ -44,7 +44,9 @@ mod vscode;
 use handlers::*;
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
-const DEFAULT_BIND_HOST: &str = "0.0.0.0";
+const DEFAULT_BIND_HOST: &str = "127.0.0.1";
+/// 只供容器使用：容器內必須綁定所有介面，才能由主機端的 `-p 127.0.0.1:...` 轉入。
+const ALLOW_REMOTE_ENV: &str = "TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE";
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ISO date (YYYY-MM-DD) of the source commit, or empty when git metadata was unavailable.
 const APP_BUILD_DATE: &str = env!("APP_BUILD_DATE");
@@ -106,11 +108,32 @@ fn parse_bind_address(host: &str, port: u16) -> Result<SocketAddr, String> {
 
 fn configured_bind_address(port: u16) -> Result<SocketAddr, String> {
     let host = std::env::var("HOST").unwrap_or_else(|_| DEFAULT_BIND_HOST.to_string());
-    parse_bind_address(&host, port)
+    let requested = parse_bind_address(&host, port)?;
+    let allow_remote = std::env::var(ALLOW_REMOTE_ENV).is_ok_and(|value| value.trim() == "1");
+    let bind_address = restrict_to_this_computer(requested, allow_remote);
+    if bind_address != requested {
+        eprintln!(
+            "⚠️ HOST={} 會讓其他電腦連到看板，已改為只接受這台電腦的連線（{}）。",
+            requested.ip(),
+            bind_address.ip()
+        );
+    }
+    Ok(bind_address)
+}
+
+/// 看板沒有登入機制，只能由這台電腦連線。舊版安裝的服務設定會帶著 `HOST=0.0.0.0`，
+/// 自動更新又不會改寫服務設定，因此在這裡改成本機位址，而不是拒絕啟動。
+fn restrict_to_this_computer(requested: SocketAddr, allow_remote: bool) -> SocketAddr {
+    if allow_remote || requested.ip().is_loopback() {
+        requested
+    } else {
+        SocketAddr::new(Ipv4Addr::LOCALHOST.into(), requested.port())
+    }
 }
 
 fn browser_url_for_bind_address(bind_address: SocketAddr) -> String {
-    if bind_address.ip().is_unspecified() {
+    // 沿用 localhost：瀏覽器依網址保存主題與語言，換成 127.0.0.1 會讓既有設定消失。
+    if bind_address.ip().is_unspecified() || bind_address.ip() == Ipv4Addr::LOCALHOST {
         format!("http://localhost:{}", bind_address.port())
     } else {
         format!("http://{bind_address}")
@@ -815,7 +838,29 @@ mod tests {
     }
 
     #[test]
-    fn browser_url_uses_localhost_for_unspecified_addresses() {
+    fn only_this_computer_can_connect_unless_a_container_allows_it() {
+        let restricted = |address: &str, allow_remote| {
+            restrict_to_this_computer(address.parse().unwrap(), allow_remote).to_string()
+        };
+        for address in ["0.0.0.0:3010", "192.168.1.20:3010", "[::]:3010"] {
+            assert_eq!(restricted(address, false), "127.0.0.1:3010", "{address}");
+            assert_eq!(restricted(address, true), address);
+        }
+        for address in ["127.0.0.1:3010", "127.0.0.2:3010", "[::1]:3010"] {
+            assert_eq!(restricted(address, false), address);
+        }
+        assert!(parse_bind_address(DEFAULT_BIND_HOST, 3003)
+            .unwrap()
+            .ip()
+            .is_loopback());
+    }
+
+    #[test]
+    fn browser_url_uses_localhost_for_default_and_unspecified_addresses() {
+        assert_eq!(
+            browser_url_for_bind_address("127.0.0.1:3003".parse().unwrap()),
+            "http://localhost:3003"
+        );
         assert_eq!(
             browser_url_for_bind_address("0.0.0.0:3003".parse().unwrap()),
             "http://localhost:3003"
@@ -829,8 +874,8 @@ mod tests {
     #[test]
     fn browser_url_preserves_specific_ipv4_and_ipv6_addresses() {
         assert_eq!(
-            browser_url_for_bind_address("127.0.0.1:3003".parse().unwrap()),
-            "http://127.0.0.1:3003"
+            browser_url_for_bind_address("127.0.0.2:3003".parse().unwrap()),
+            "http://127.0.0.2:3003"
         );
         assert_eq!(
             browser_url_for_bind_address("[::1]:3003".parse().unwrap()),

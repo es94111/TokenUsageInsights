@@ -224,7 +224,15 @@ if require_unit_file "$unit_three" "升級既有單元"; then
   check_environment "$unit_three" "HOST" "127.0.0.1" "升級既有單元"
 fi
 
-begin_scenario "情境 4：shell/token-usage-insights.service 範本"
+begin_scenario "情境 4：舊版安裝的 0.0.0.0 改成只接受這台電腦的連線"
+sed -i.bak 's/HOST=127\.0\.0\.1/HOST=0.0.0.0/' "$unit_three"
+check_environment "$unit_three" "HOST" "0.0.0.0" "重裝前"
+install_into "$install_three" "$home_three"
+check_environment "$unit_three" "HOST" "127.0.0.1" "重裝後"
+check_environment "$unit_three" "PORT" "3999" "重裝後"
+check_environment "$unit_one" "HOST" "127.0.0.1" "全新安裝"
+
+begin_scenario "情境 5：shell/token-usage-insights.service 範本"
 template="${repo_root}/shell/token-usage-insights.service"
 if [[ ! -f "$template" ]]; then
   fail "範本不存在：${template}"
@@ -238,7 +246,7 @@ else
   fi
 fi
 
-begin_scenario "情境 5：systemd-analyze --user verify（僅在可用時執行）"
+begin_scenario "情境 6：systemd-analyze --user verify（僅在可用時執行）"
 if ! command -v systemd-analyze >/dev/null 2>&1; then
   printf 'skip - 找不到 systemd-analyze，略過此檢查\n'
 elif systemd-analyze --user verify "$unit_one" > "${tmp_root}/systemd-analyze.log" 2>&1; then

@@ -633,7 +633,8 @@ try {
     Assert-Equal $false ($installDualRegistrationResult.Events -contains "StartStartupShortcut") "install.ps1 should suppress Startup shortcut launch when scheduled task is present."
 
     $installWildcardResult = Invoke-InstallServiceTest -HostAddress "::" -Port 3003
-    Assert-True ($installWildcardResult.Output -contains "  http://localhost:3003") "install.ps1 should print localhost for unspecified IPv6 dashboard URLs."
+    Assert-True ($installWildcardResult.Output -contains "  http://localhost:3003") "install.ps1 should print localhost for the default dashboard URL."
+    Assert-True ($installWildcardResult.LastRegisteredTaskArguments -match '-HostAddress "?127\.0\.0\.1"?') "install.ps1 should only register loopback addresses."
 
     $installFallbackResult = Invoke-InstallServiceTest -HostAddress "127.0.0.1" -Port 3003 -FailScheduledTaskAction
     Assert-True ($installFallbackResult.Events -contains "SaveShortcut") "install.ps1 should create a Startup shortcut when scheduled task registration setup fails."
@@ -738,6 +739,27 @@ if ($env:TOKEN_USAGE_INSIGHTS_UPDATE_INTERVAL_HOURS -ne "24") { throw "TOKEN_USA
     } finally {
         $env:TOKEN_USAGE_INSIGHTS_AUTO_UPDATE = $origAutoUpdate
         $env:TOKEN_USAGE_INSIGHTS_UPDATE_INTERVAL_HOURS = $origUpdateInterval
+    }
+
+    # 既有排程帶著舊的綁定位址時，執行腳本必須改成程式實際監聽的本機位址，否則健康檢查會誤判失敗
+    $testBindRunner = @'
+param($runServicePath)
+$content = Get-Content -Raw -LiteralPath $runServicePath
+$ast = [System.Management.Automation.Language.Parser]::ParseInput($content, [ref]$null, [ref]$null)
+$paramBlockText = $ast.ParamBlock.Extent.Text
+$stmts = $ast.EndBlock.Statements | Where-Object { $_.Extent.Text -match '(?i)parsedHostAddress|\$env:HOST' }
+$newline = [Environment]::NewLine
+$sb = [scriptblock]::Create($paramBlockText + $newline + (($stmts | ForEach-Object { $_.Extent.Text }) -join $newline) + $newline + '$HostAddress')
+foreach ($case in @(@("0.0.0.0", "127.0.0.1"), @("192.168.1.20", "127.0.0.1"), @("::", "127.0.0.1"), @("127.0.0.1", "127.0.0.1"), @("::1", "::1"))) {
+    $actual = & $sb -InstallDir "/tmp" -HostAddress $case[0]
+    if ($actual -ne $case[1] -or $env:HOST -ne $case[1]) { throw "run-service.ps1 should use $($case[1]) for $($case[0]), got $actual / $env:HOST" }
+}
+'@
+    $origHost = $env:HOST
+    try {
+        & ([scriptblock]::Create($testBindRunner)) (Join-Path $PSScriptRoot "run-service.ps1")
+    } finally {
+        $env:HOST = $origHost
     }
 
     # Test Rotate-ServiceLog behavior from run-service.ps1

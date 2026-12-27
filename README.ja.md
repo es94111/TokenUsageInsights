@@ -576,7 +576,7 @@ claude       legacy             /Volumes/SSD/old-claude                         
 
 | 変数 | デフォルト値 | 用途 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | ダッシュボードサービスがバインドする IPv4 または IPv6 アドレス |
+| `HOST` | `127.0.0.1` | ダッシュボードのループバックアドレス（`127.0.0.1` や `::1` など）。それ以外のアドレスは `127.0.0.1` に変更されます |
 | `PORT` | `3003` | ダッシュボードサービスのポート番号 |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; その他のプラットフォーム: `~/.token-usage-insights` | SQLite データベースディレクトリ |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 起動時に自動更新をチェックするかどうか（`0`、`false`、`no`、`off` で無効化） |
@@ -692,18 +692,18 @@ pricing:
 - **優先順位**：プロバイダーが報告した実費（`reported_cost_usd`）は、ここで設定した推定料金より優先されます。
 
 
-> **デフォルトのバインド先は `0.0.0.0` で、同じローカルネットワーク上の他のデバイスからダッシュボードに接続できる可能性があります。ローカルだけで閲覧する場合は `HOST` を `127.0.0.1` に設定してください。**
+> **ダッシュボードにはログイン機能がないため、このコンピューターからの接続だけを受け付けます。同じネットワーク上の他のデバイスからは開けません。以前のインストールで設定された `HOST=0.0.0.0` は自動的に `127.0.0.1` に変更されます。**
 
 例：
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell の例：
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *

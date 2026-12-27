@@ -137,7 +137,7 @@ docker exec tui-alice /app/token-usage-insights import --url 'https://...'
 
 - **資料隔離**：容器內設定 `INSIGHTS_DIR=/data`，資料庫存放在每個名稱專屬的具名磁碟區，容器內也沒有任何 AI 工具的日誌目錄，所以看板只會顯示匯入的資料。
 - **匯入在主機端協調**：腳本以 `docker exec` 在容器內執行 `import`，不把來源寫進容器設定，因此 SAS URL 不會出現在 `docker inspect`，重新啟動容器也不會重複匯入或因 SAS 過期而啟動失敗。終端機只顯示不含 query string 的網址。
-- **只綁定本機**：埠號以 `127.0.0.1:<埠號>:3003` 發布，區域網路上的其他電腦無法連線。
+- **只綁定本機**：埠號以 `127.0.0.1:<埠號>:3003` 發布，區域網路上的其他電腦無法連線。容器內的程式必須綁定所有介面才能轉入，映像檔因此設定了 `TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE=1`；請勿在容器外使用這個變數。
 - **停用自我更新**：容器以 `--no-auto-update` 啟動，且映像檔刻意不放 `VERSION` 檔，避免程式把 `/app` 判定為標準安裝目錄。要升級版本請重新建置映像檔。
 - **非 root 執行**：程式以 `app` 使用者身分執行，並設定 `TOKEN_USAGE_INSIGHTS_SERVICE=1`，不會嘗試在容器內開啟瀏覽器。
 - **HTTPS 憑證**：程式使用 rustls 與內建的 webpki 根憑證，映像檔不需要另外安裝 `ca-certificates`。

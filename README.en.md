@@ -576,7 +576,7 @@ Paths specified by environment variables are authoritative and do not need to be
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | IPv4 or IPv6 address to which the dashboard service binds |
+| `HOST` | `127.0.0.1` | Loopback address of the dashboard, such as `127.0.0.1` or `::1`. Any other address is changed to `127.0.0.1` |
 | `PORT` | `3003` | Dashboard service port |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; other platforms: `~/.token-usage-insights` | SQLite database directory |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | Whether to automatically check for updates on startup (`0`, `false`, `no`, or `off` disables it) |
@@ -692,18 +692,18 @@ pricing:
 - **Precedence**: a provider-reported actual cost (`reported_cost_usd`) still wins over these estimated rates.
 
 
-> **The default binding is `0.0.0.0`, so other devices on the same local network may connect to the dashboard. For local-only browsing, set `HOST` to `127.0.0.1`.**
+> **The dashboard has no login and only accepts connections from this computer. Other devices on the same network cannot open it. `HOST=0.0.0.0` from an older installation is changed to `127.0.0.1` automatically.**
 
 Example:
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell example:
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *

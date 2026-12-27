@@ -576,7 +576,7 @@ claude       legacy             /Volumes/SSD/old-claude                         
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | 看板服务绑定的 IPv4 或 IPv6 地址 |
+| `HOST` | `127.0.0.1` | 看板服务绑定的本机地址，例如 `127.0.0.1` 或 `::1`。其他地址会自动改成 `127.0.0.1` |
 | `PORT` | `3003` | 看板服务端口号 |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; 其他平台：`~/.token-usage-insights` | SQLite 数据库目录 |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 是否在启动时自动检查更新（设为 `0`、`false`、`no` 或 `off` 可停用） |
@@ -691,18 +691,18 @@ pricing:
 - **优先顺序**：供应商回报的实际费用（`reported_cost_usd`）仍优先于这里的估算价格。
 
 
-> **默认绑定 `0.0.0.0`，同一局域网内的其他设备可能连接到看板。只需在本机浏览时，请将 `HOST` 设置为 `127.0.0.1`。**
+> **看板没有登录机制，只接受这台电脑的连接，同一局域网的其他设备无法打开。旧版设置的 `HOST=0.0.0.0` 会自动改成 `127.0.0.1`。**
 
 示例：
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell 示例：
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *
