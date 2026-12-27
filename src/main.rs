@@ -1,6 +1,11 @@
 use axum::{
     extract::DefaultBodyLimit,
-    http::{header::CACHE_CONTROL, header::CONTENT_TYPE, HeaderValue, Method},
+    http::{
+        header::{
+            CACHE_CONTROL, CONTENT_SECURITY_POLICY as CONTENT_SECURITY_POLICY_HEADER, CONTENT_TYPE,
+        },
+        HeaderValue, Method,
+    },
     routing::{delete, get, post},
     Router,
 };
@@ -21,6 +26,10 @@ const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
 const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 /// 只供容器使用：容器內必須綁定所有介面，才能由主機端的 `-p 127.0.0.1:...` 轉入。
 const ALLOW_REMOTE_ENV: &str = "TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE";
+
+/// 對話內容來自 AI 工具的記錄，不可信任。只允許執行本機的程式檔，也不允許連到外部，
+/// 即使惡意內容混進頁面，也無法執行或把對話送出去。
+const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 fn import_usage_route() -> axum::routing::MethodRouter {
     post(import_usage_day).layer(DefaultBodyLimit::max(MAX_IMPORT_PAYLOAD_BYTES))
@@ -430,6 +439,10 @@ async fn main() {
                 ))
                 .service(ServeDir::new(&static_dir)),
         )
+        .layer(SetResponseHeaderLayer::overriding(
+            CONTENT_SECURITY_POLICY_HEADER,
+            HeaderValue::from_static(CONTENT_SECURITY_POLICY),
+        ))
         .layer(build_cors_layer());
 
     let port = std::env::var("PORT")
@@ -852,6 +865,24 @@ mod tests {
             browser_url_for_bind_address("[::1]:3003".parse().unwrap()),
             "http://[::1]:3003"
         );
+    }
+
+    #[test]
+    fn the_page_loads_nothing_the_content_security_policy_would_block() {
+        let page = include_str!("../static/index.html");
+        // 一般連結（<a>）由使用者點選才會開啟，不算載入。
+        assert!(!page.contains("src=\"http"));
+        for link in page.split("<link").skip(1) {
+            let tag = link.split('>').next().unwrap();
+            assert!(!tag.contains("http"), "<link{tag}>");
+        }
+        // 行內程式會被擋下，所以每個 <script> 都必須指向檔案。
+        for script in page.split("<script").skip(1) {
+            let tag = script.split('>').next().unwrap();
+            assert!(tag.contains("src=\"/static/"), "<script{tag}>");
+        }
+        assert!(!CONTENT_SECURITY_POLICY.contains("http"));
+        HeaderValue::from_static(CONTENT_SECURITY_POLICY);
     }
 
     #[tokio::test]

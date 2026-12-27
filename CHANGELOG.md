@@ -10,6 +10,7 @@
 
 ### 安全性
 
+- 看板不再從外部網站載入程式與字型。Chart.js、marked 與 DOMPurify 改放在安裝目錄，離線也能使用，並加上 Content-Security-Policy，禁止頁面執行外來程式或把對話內容傳到外部。
 - 更新 `serde_json`、`url`、`rustls-webpki`、`webpki-roots`、`quinn-proto`、`quinn-udp` 等相依套件，修正已公告的弱點。其中 `serde_json` 的弱點會讓特製的記錄檔造成程式當掉。
 
 ## [1.13.0] - 2026-12-27
