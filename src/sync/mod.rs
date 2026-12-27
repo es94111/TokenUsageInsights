@@ -8,6 +8,7 @@
 //! Session 身分（後端 `SessionIdentity`、前端 `sessionIdentityKey`）本來就包含這個
 //! 欄位，所以兩台電腦的同名 Session 會自然分開，不需要另外新增身分欄位。
 
+pub(crate) mod auto;
 pub(crate) mod cli;
 pub(crate) mod device;
 pub(crate) mod folder;

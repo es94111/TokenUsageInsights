@@ -9,7 +9,7 @@ use std::path::PathBuf;
 const EXPORT_VERSION: u8 = 1;
 const HELP_TEXT: &str = r#"用法:
   token-usage-insights [子命令] [參數]
-  不帶參數時啟動看板；HOST 預設 0.0.0.0，PORT 預設 3003。
+  不帶參數時啟動看板；HOST 預設 127.0.0.1，只接受這台電腦的連線；PORT 預設 3003。
   INSIGHTS_DIR 可指定資料庫目錄。
   --help, -h         顯示此說明
   --version, -V      顯示版本資訊

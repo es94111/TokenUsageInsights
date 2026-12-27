@@ -110,26 +110,50 @@ fn month_of(date: &str) -> &str {
         .unwrap_or(OTHER_MONTH)
 }
 
-/// 讀出本機收集的所有列。手動匯入的列屬於別的來源，不可當成這台電腦的資料再送出去。
-pub(crate) fn build(
+/// 只有本機收集的列。手動匯入的列屬於別的來源，不可當成這台電腦的資料再送出去。
+const LOCAL_ROWS: &str = "usage_entries WHERE import_batch_id IS NULL";
+/// 與 [`is_valid_month`] 相同的規則，寫成 SQLite 的 `GLOB`。
+const DATED: &str = "[0-9][0-9][0-9][0-9]-[0-9][0-9]*";
+
+/// 各月份的本機筆數。
+pub(crate) fn month_counts(conn: &rusqlite::Connection) -> Result<BTreeMap<String, usize>, String> {
+    conn.prepare(&format!(
+        "SELECT CASE WHEN date GLOB '{DATED}' THEN substr(date, 1, 7) ELSE '{OTHER_MONTH}' END,
+                COUNT(*)
+         FROM {LOCAL_ROWS} GROUP BY 1"
+    ))
+    .and_then(|mut stmt| {
+        stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    })
+    .map_err(|error| format!("讀取本機使用量失敗: {error}"))
+}
+
+/// 產生一個月份的快照。一次只處理一個月，資料累積多年後也不必全部放進記憶體。
+pub(crate) fn build_month(
     conn: &rusqlite::Connection,
     device_id: &str,
-) -> Result<BTreeMap<String, MonthSnapshot>, String> {
+    month: &str,
+) -> Result<MonthSnapshot, String> {
     let select = COLUMNS
         .iter()
         .map(|column| column.local)
         .collect::<Vec<_>>()
         .join(", ");
+    let (operator, pattern) = match month {
+        OTHER_MONTH => ("NOT GLOB", DATED.to_string()),
+        month => ("GLOB", format!("{month}*")),
+    };
     let mut stmt = conn
         .prepare(&format!(
-            "SELECT {select} FROM usage_entries WHERE import_batch_id IS NULL"
+            "SELECT {select} FROM {LOCAL_ROWS} AND date {operator} ?"
         ))
         .map_err(|error| format!("準備讀取本機使用量失敗: {error}"))?;
     let mut rows = stmt
-        .query([])
+        .query([pattern])
         .map_err(|error| format!("讀取本機使用量失敗: {error}"))?;
 
-    let mut months: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut lines = Vec::new();
     while let Some(row) = rows
         .next()
         .map_err(|error| format!("讀取本機使用量失敗: {error}"))?
@@ -143,35 +167,21 @@ pub(crate) fn build(
                 record.insert(column.name.to_string(), value);
             }
         }
-        let date = record
-            .get("date")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let month = month_of(date).to_string();
-        let line = serde_json::to_string(&record).map_err(|error| error.to_string())?;
-        months.entry(month).or_default().push(line);
+        lines.push(serde_json::to_string(&record).map_err(|error| error.to_string())?);
     }
 
-    Ok(months
-        .into_iter()
-        .map(|(month, mut lines)| {
-            // 收集器重讀對話時會刪除再新增，列的順序與 id 都會變；排序後內容相同
-            // 就得到相同雜湊，不會為了沒有變化的資料重寫檔案。
-            lines.sort_unstable();
-            let rows = lines.len();
-            let mut content = lines.join("\n").into_bytes();
-            content.push(b'\n');
-            let sha256 = hex::encode(Sha256::digest(&content));
-            (
-                month,
-                MonthSnapshot {
-                    content,
-                    sha256,
-                    rows,
-                },
-            )
-        })
-        .collect())
+    // 收集器重讀對話時會刪除再新增，列的順序與 id 都會變；排序後內容相同
+    // 就得到相同雜湊，不會為了沒有變化的資料重寫檔案。
+    lines.sort_unstable();
+    let rows = lines.len();
+    let mut content = lines.join("\n").into_bytes();
+    content.push(b'\n');
+    let sha256 = hex::encode(Sha256::digest(&content));
+    Ok(MonthSnapshot {
+        content,
+        sha256,
+        rows,
+    })
 }
 
 fn to_json(column: &Column, value: ValueRef<'_>, device_id: &str) -> Option<serde_json::Value> {

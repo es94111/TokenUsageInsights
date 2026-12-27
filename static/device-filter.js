@@ -26,14 +26,35 @@ export function resolveSelectedDevice(devices, selected) {
   return selected === 'local' ? findDevice(devices, null) : findDevice(devices, selected);
 }
 
+const STALE_AFTER_MS = 3 * 24 * 60 * 60 * 1000;
+
+// 太久沒收到某一台的資料時要標示，否則舊數字看起來和最新的一樣。
+export function isStaleDevice(device, now = Date.now()) {
+  const published = Date.parse(device?.published_at || '');
+  return Number.isFinite(published) && now - published > STALE_AFTER_MS;
+}
+
+// 今天只顯示時間，其他日子加上日期。
+export function formatSyncTime(iso, now = new Date()) {
+  const time = new Date(iso);
+  if (Number.isNaN(time.getTime())) return '';
+  const pad = value => String(value).padStart(2, '0');
+  const clock = `${pad(time.getHours())}:${pad(time.getMinutes())}`;
+  return time.toDateString() === now.toDateString()
+    ? clock
+    : `${time.getFullYear()}-${pad(time.getMonth() + 1)}-${pad(time.getDate())} ${clock}`;
+}
+
 // 各台小計，用量多的排前面。找不到名稱時顯示 ID，不可默默略過而讓小計對不上總數。
 export function deviceUsageRows(devices, usage) {
   const total = usage.reduce((sum, item) => sum + (Number(item.total_tokens) || 0), 0);
   return usage
     .map(item => {
       const tokens = Number(item.total_tokens) || 0;
+      const device = findDevice(devices, item.device_id);
       return {
-        name: findDevice(devices, item.device_id)?.name || item.device_id || 'local',
+        name: device?.name || item.device_id || 'local',
+        staleSince: isStaleDevice(device) ? device.published_at : null,
         isLocal: !item.device_id,
         tokens,
         cost: Number(item.cost_usd) || 0,

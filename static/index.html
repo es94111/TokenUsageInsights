@@ -20,7 +20,7 @@
     document.documentElement.setAttribute('data-theme', savedTheme);
   </script>
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="/static/styles.css?v=42">
+  <link rel="stylesheet" href="/static/styles.css?v=43">
   <!-- Chart.js for beautiful charts -->
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
   <!-- Marked.js for rendering markdown response -->
@@ -109,11 +109,12 @@
         <button type="button" id="tab-btn-range" data-period="range" aria-pressed="false" data-i18n="tab_range">區間</button>
       </div>
 
-      <!-- 電腦篩選：有其他電腦的資料時才顯示 -->
+      <!-- 電腦篩選：有其他電腦的資料，或已開啟自動同步時才顯示 -->
       <div class="sidebar-section hidden" id="device-section">
         <h3><label for="device-select" data-i18n="device_filter_title">電腦</label></h3>
         <select id="device-select" class="premium-select" style="margin: 0; box-sizing: border-box; width: 100%;"></select>
         <ul id="device-usage" class="device-usage hidden"></ul>
+        <p id="device-sync-status" class="device-sync-status hidden"></p>
       </div>
 
       <!-- Section 1: Daily Selector (for daily tab) -->
@@ -1719,6 +1720,6 @@ cd TokenUsageInsights</code></pre>
   <div class="sidebar-overlay" id="sidebar-overlay"></div>
 
   <!-- Frontend Javascript logic -->
-  <script type="module" src="/static/app.js?v=86"></script>
+  <script type="module" src="/static/app.js?v=87"></script>
 </body>
 </html>

@@ -5,7 +5,7 @@ param(
         else { Join-Path $HOME "AppData\Local\TokenUsageInsights" }
     ),
     [string]$BinDir = $(Join-Path $HOME "bin"),
-    [string]$HostAddress = $(if ($env:HOST) { $env:HOST } else { "0.0.0.0" }),
+    [string]$HostAddress = $(if ($env:HOST) { $env:HOST } else { "127.0.0.1" }),
     [int]$Port = $(if ($env:PORT) { [int]$env:PORT } else { 3003 }),
     [switch]$Service,
     [string]$AutoUpdate = $(if ($env:TOKEN_USAGE_INSIGHTS_AUTO_UPDATE) { $env:TOKEN_USAGE_INSIGHTS_AUTO_UPDATE } else { "" }),
@@ -240,15 +240,23 @@ function Stop-ExistingServiceInstance {
     }
 }
 
+function ConvertTo-LoopbackHost {
+    param([string]$HostAddress)
+
+    # 看板沒有登入機制，程式只接受這台電腦的連線。舊版安裝的 0.0.0.0 也在這裡改掉。
+    $parsedIpAddress = $null
+    if ([System.Net.IPAddress]::TryParse($HostAddress, [ref]$parsedIpAddress) -and [System.Net.IPAddress]::IsLoopback($parsedIpAddress)) {
+        return $HostAddress
+    }
+    return "127.0.0.1"
+}
+
 function Get-DashboardDisplayHost {
     param([string]$HostAddress)
 
     $parsedIpAddress = $null
     if ([System.Net.IPAddress]::TryParse($HostAddress, [ref]$parsedIpAddress)) {
-        if (
-            $parsedIpAddress.Equals([System.Net.IPAddress]::Any) -or
-            $parsedIpAddress.Equals([System.Net.IPAddress]::IPv6Any)
-        ) {
+        if ($parsedIpAddress.Equals([System.Net.IPAddress]::Loopback)) {
             return "localhost"
         }
 
@@ -536,6 +544,7 @@ if ($PSCmdlet.ShouldProcess($InstallDir, "Install Token Usage Insights")) {
             }
         }
     }
+    $HostAddress = ConvertTo-LoopbackHost -HostAddress $HostAddress
     if ($null -eq $persistedPort) {
         foreach ($candArgs in $candidateServiceArguments) {
             $existingPort = Get-RunnerArgumentValue -Arguments $candArgs -ParameterName "Port"

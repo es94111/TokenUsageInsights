@@ -8,8 +8,17 @@ default_bin_dir="${HOME}/.local/bin"
 install_dir="${TOKEN_USAGE_INSIGHTS_INSTALL_DIR:-$default_install_dir}"
 bin_dir="${TOKEN_USAGE_INSIGHTS_BIN_DIR:-$default_bin_dir}"
 port="${PORT:-3003}"
-host="${HOST:-0.0.0.0}"
+host="${HOST:-127.0.0.1}"
 install_service=false
+
+# 看板沒有登入機制，程式只接受這台電腦的連線。舊版安裝的 0.0.0.0 也在這裡改掉。
+loopback_host() {
+  case "$1" in
+    127.*|::1) printf '%s' "$1" ;;
+    *) printf '127.0.0.1' ;;
+  esac
+}
+host="$(loopback_host "$host")"
 
 usage() {
   cat <<USAGE
@@ -18,7 +27,7 @@ Usage: ./install.sh [--service]
 Environment:
   TOKEN_USAGE_INSIGHTS_INSTALL_DIR  Install directory. Default: ${default_install_dir}
   TOKEN_USAGE_INSIGHTS_BIN_DIR      Directory for the executable link. Default: ${default_bin_dir}
-  HOST                              Dashboard bind address. Default: 0.0.0.0
+  HOST                              Loopback address of the dashboard. Default: 127.0.0.1
   PORT                              Dashboard port. Default: 3003
 
 Options:
@@ -186,7 +195,7 @@ if [[ "$install_service" == true ]]; then
         if [[ -z "${HOST+x}" ]]; then
           existing_host="$(sed -n -E 's/^[[:space:]]*Environment="?HOST=(([^"\\]|\\.)*)"?$/\1/p' "$service_file" | tail -n 1)"
           if [[ -n "$existing_host" ]]; then
-            host="$(systemd_unescape_value "$existing_host")"
+            host="$(loopback_host "$(systemd_unescape_value "$existing_host")")"
           fi
         fi
 
@@ -303,7 +312,7 @@ SERVICE
         fi
         if [[ -z "${HOST+x}" ]]; then
           if existing_host="$(plutil -extract EnvironmentVariables.HOST raw -o - "$launch_agent_file" 2>/dev/null)" && [[ -n "$existing_host" ]]; then
-            host="$existing_host"
+            host="$(loopback_host "$existing_host")"
           fi
         fi
 

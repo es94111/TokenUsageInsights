@@ -576,7 +576,7 @@ claude       legacy             /Volumes/SSD/old-claude                         
 
 | 변수 | 기본값 | 용도 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | 대시보드 서비스가 바인딩할 IPv4 또는 IPv6 주소 |
+| `HOST` | `127.0.0.1` | 대시보드의 루프백 주소(예: `127.0.0.1`, `::1`). 다른 주소는 `127.0.0.1`로 변경됩니다 |
 | `PORT` | `3003` | 대시보드 서비스 포트 |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; 기타 플랫폼: `~/.token-usage-insights` | SQLite 데이터베이스 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 서비스 시작 시 자동 업데이트 확인 여부 (`0`, `false`, `no`, `off`로 비활성화) |
@@ -692,18 +692,18 @@ pricing:
 - **우선순위**: 제공자가 보고한 실제 비용(`reported_cost_usd`)은 여기서 설정한 추정 요금보다 우선합니다.
 
 
-> **기본 바인딩은 `0.0.0.0`이므로 같은 로컬 네트워크의 다른 장치가 대시보드에 연결할 수 있습니다. 로컬에서만 보려면 `HOST`를 `127.0.0.1`로 설정하세요.**
+> **대시보드에는 로그인 기능이 없으므로 이 컴퓨터의 연결만 허용합니다. 같은 네트워크의 다른 장치에서는 열 수 없습니다. 이전 설치에서 설정된 `HOST=0.0.0.0`은 자동으로 `127.0.0.1`로 변경됩니다.**
 
 예:
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell 예:
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *
@@ -885,14 +885,14 @@ token-usage-insights update --check
 # 최신 버전으로 자동 업데이트 (--force, --target-version 지원)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.12.0
+token-usage-insights update --target-version v1.13.0
 ```
 
 환경 변수로 버전과 설치 경로를 제어할 수 있습니다(모두 선택 사항).
 
 | 변수 | 대상 플랫폼 | 설명 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.12.0`); 기본값은 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.13.0`); 기본값은 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh`에 전달할 설치 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh`에 전달할 실행 파일 링크 디렉터리 |
 

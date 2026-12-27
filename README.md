@@ -563,16 +563,25 @@ cargo build --release --bin token-usage-insights
 每台電腦把自己的用量寫到同一個共用資料夾（例如雲端硬碟），再讀取其他電腦的檔案。讀取後，看板側欄會出現「電腦」篩選、各台小計，每個 Session 也會標示來自哪一台。
 
 ```bash
-# 每台電腦各執行一次：取一個看得懂的名稱
+# 每台電腦各執行一次：取一個看得懂的名稱，並開啟自動同步
 token-usage-insights sync rename "實驗室 Windows"
+token-usage-insights sync auto --dir "<共用資料夾>"
 
-# 送出這台的用量，再讀取其他電腦的用量
+# 查看目前設定，或關閉自動同步
+token-usage-insights sync auto
+token-usage-insights sync auto --off
+
+# 不想等下一次自動同步時，也可以手動送出與讀取
 token-usage-insights sync publish --dir "<共用資料夾>"
 token-usage-insights sync pull --dir "<共用資料夾>"
 
 # 列出所有電腦
 token-usage-insights sync devices
 ```
+
+自動同步在看板執行時運作，每 30 分鐘送出一次，每 5 分鐘讀取其他電腦，開啟或關閉都不必重新啟動看板。側欄會顯示最近一次成功的時間，失敗時顯示原因並自動重試。超過 3 天沒有更新的電腦會標示最後發布時間。
+
+看板沒有執行時不會同步。要在登入後自動執行看板，請用 `--service`（Windows 為 `-Service`）安裝背景服務。
 
 - **會送出**：時間、Agent、模型、Token 數、費用、Session ID 與標題。多數 Agent 以第一句提示詞的前 100 字當標題，這段文字會出現在共用資料夾。
 - **不送出**：其餘對話內容、工作目錄、檔案路徑，以及從其他檔案匯入的用量。
@@ -583,8 +592,6 @@ token-usage-insights sync devices
 - 電腦 ID 存在資料目錄的 `device.json`。不要把這個檔案複製到另一台電腦。
 - 其他電腦的對話內容只能在原本那台查看。看板的匯出按鈕只包含這台電腦的資料。
 - 費用由正在看的這台電腦計算。各台的價格設定不同時，同一筆用量顯示的金額可能不同。
-
-目前需要手動執行 `publish` 與 `pull`。
 
 ### 來源診斷與快取重置（`sources` / `reset`）
 
@@ -651,7 +658,7 @@ docker/tui-docker.sh up bob 'https://<account>.blob.core.windows.net/<container>
 
 | 變數 | 預設值 | 用途 |
 | --- | --- | --- |
-| `HOST` | `0.0.0.0` | 看板服務綁定的 IPv4 或 IPv6 位址 |
+| `HOST` | `127.0.0.1` | 看板服務綁定的本機位址，例如 `127.0.0.1` 或 `::1`。其他位址會自動改成 `127.0.0.1` |
 | `PORT` | `3003` | 看板服務埠號 |
 | `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; 其他平台: `~/.token-usage-insights` | SQLite 資料庫目錄 |
 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 是否在啟動時自動檢查更新（設為 `0`、`false`、`no` 或 `off` 可停用） |
@@ -778,18 +785,18 @@ pricing:
 - **優先順序**：供應商回報的實際費用（`reported_cost_usd`）仍優先於這裡的估算價格。
 
 
-> **預設綁定 `0.0.0.0`，同一區網內的其他裝置可能連線到看板。只需在本機瀏覽時，請將 `HOST` 設為 `127.0.0.1`。**
+> **看板沒有登入機制，只接受這台電腦的連線，同一區網的其他裝置連不進來。舊版設定的 `HOST=0.0.0.0` 會自動改成 `127.0.0.1`。要查看其他電腦的用量，請使用[多台電腦同步](#多台電腦同步sync)。**
 
 範例：
 
 ```bash
-HOST="127.0.0.1" INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
+INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
 ```
 
 Windows PowerShell 範例：
 
 ```powershell
-$env:HOST = '127.0.0.1'; $env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
+$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
 ```
 
 * * *
@@ -981,14 +988,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支援 --force 強制覆蓋、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.12.0
+token-usage-insights update --target-version v1.13.0
 ```
 
 環境變數可控制版本與安裝路徑（皆為選用）：
 
 | 變數 | 適用平台 | 說明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.12.0`。預設 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.13.0`。預設 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安裝目錄，會轉交給 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 執行檔連結目錄，會轉交給 `install.sh` |
 

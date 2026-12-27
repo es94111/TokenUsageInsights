@@ -12,6 +12,9 @@ const MAX_NAME_CHARS: usize = 60;
 pub(crate) struct LocalDevice {
     pub id: String,
     pub name: String,
+    /// 自動同步使用的共用資料夾；省略代表沒有開啟。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_sync_folder: Option<PathBuf>,
 }
 
 fn device_file() -> PathBuf {
@@ -46,6 +49,7 @@ pub(crate) fn load_or_create() -> Result<LocalDevice, String> {
     let device = LocalDevice {
         id: Uuid::now_v7().hyphenated().to_string(),
         name: crate::blob_export::computer_name(),
+        auto_sync_folder: None,
     };
     save(&device)?;
     Ok(device)
@@ -57,6 +61,12 @@ pub(crate) fn rename(name: &str) -> Result<LocalDevice, String> {
     device.name = name;
     save(&device)?;
     Ok(device)
+}
+
+pub(crate) fn set_auto_sync_folder(folder: Option<PathBuf>) -> Result<(), String> {
+    let mut device = load_or_create()?;
+    device.auto_sync_folder = folder;
+    save(&device)
 }
 
 fn save(device: &LocalDevice) -> Result<(), String> {
@@ -93,6 +103,17 @@ mod tests {
         );
         assert_eq!(clean_name(" \t\n"), None);
         assert_eq!(clean_name(&"a".repeat(200)).unwrap().len(), MAX_NAME_CHARS);
+    }
+
+    #[test]
+    fn identity_files_from_before_auto_sync_still_load() {
+        let old = r#"{"id":"019b5a00-0000-7000-8000-00000000000a","name":"舊電腦"}"#;
+        let mut device: LocalDevice = serde_json::from_str(old).unwrap();
+        assert_eq!(device.auto_sync_folder, None);
+        assert_eq!(serde_json::to_string(&device).unwrap(), old);
+        device.auto_sync_folder = Some(PathBuf::from("雲端 硬碟/sync"));
+        let saved = serde_json::to_string(&device).unwrap();
+        assert_eq!(serde_json::from_str::<LocalDevice>(&saved).unwrap(), device);
     }
 
     #[test]

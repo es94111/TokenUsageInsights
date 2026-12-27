@@ -781,6 +781,42 @@ mod tests {
     }
 
     #[test]
+    fn claude_5_6_models_are_not_priced_as_the_older_5_series() {
+        let rules = load_pricing_rules();
+
+        // 輸入 $4 + 輸出 $20 + 快取讀取 $0.20；沒有這一列時會誤用 Opus 5 的 $5/$25/$0.50
+        assert_packaged_cost_per_million(
+            &rules,
+            &[
+                "claude-opus-5-6",
+                "Claude Opus 5.6",
+                "claude-opus-5-6-1m · high",
+                "opus-5-6",
+            ],
+            24.2,
+            "Opus 5.6",
+        );
+        // Fast Mode 為 2x
+        assert_packaged_cost_per_million(
+            &rules,
+            &["claude-opus-5-6-fast", "claude-opus-5-6-fast · high"],
+            48.4,
+            "Opus 5.6 fast",
+        );
+        // 輸入 $2 + 輸出 $10 + 快取讀取 $0.10；Sonnet 5 的快取讀取是 $0.20
+        assert_packaged_cost_per_million(
+            &rules,
+            &[
+                "claude-sonnet-5-6",
+                "Claude Sonnet 5.6",
+                "claude-sonnet-5-6-1m · high",
+            ],
+            12.1,
+            "Sonnet 5.6",
+        );
+    }
+
+    #[test]
     fn claude_sonnet_5_5_variants_use_packaged_pricing() {
         let rules = load_pricing_rules();
 

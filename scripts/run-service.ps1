@@ -5,7 +5,7 @@
 [CmdletBinding()]
 param(
     [string]$InstallDir = (Split-Path -Parent $PSScriptRoot),
-    [string]$HostAddress = $(if ($env:HOST) { $env:HOST } else { "0.0.0.0" }),
+    [string]$HostAddress = $(if ($env:HOST) { $env:HOST } else { "127.0.0.1" }),
     [int]$Port = $(if ($env:PORT) { [int]$env:PORT } else { 3003 }),
     [AllowNull()][string]$AutoUpdate = $null,
     [AllowNull()][string]$UpdateIntervalHours = $null
@@ -28,6 +28,13 @@ if (Test-Path -LiteralPath $serviceEnvFile) {
             }
         }
     } catch {}
+}
+
+# 程式只接受這台電腦的連線。既有排程可能仍帶著 0.0.0.0 或區網位址，若不一併改掉，
+# 下方的健康檢查會連到沒有人監聽的位址，把正常的新版誤判為失敗並還原。
+$parsedHostAddress = $null
+if (-not ([System.Net.IPAddress]::TryParse($HostAddress, [ref]$parsedHostAddress) -and [System.Net.IPAddress]::IsLoopback($parsedHostAddress))) {
+    $HostAddress = "127.0.0.1"
 }
 
 $env:PORT = "$Port"
@@ -308,10 +315,7 @@ function Test-ServicePortResponding {
         return $false
     }
 
-    $target = $HostAddress
-    if ((-not $target) -or $target -eq "0.0.0.0" -or $target -eq "::" -or $target -eq "*") {
-        $target = "127.0.0.1"
-    }
+    $target = if ($HostAddress) { $HostAddress } else { "127.0.0.1" }
 
     try {
         $client = New-Object System.Net.Sockets.TcpClient

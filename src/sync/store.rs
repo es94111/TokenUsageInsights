@@ -13,9 +13,17 @@ pub(crate) struct RemoteDevice {
     pub published_at: String,
 }
 
-pub(crate) struct MonthRows {
-    pub sha256: String,
-    pub rows: Vec<Vec<Value>>,
+#[derive(Debug)]
+pub(crate) enum ReplaceError {
+    /// 驗證後、寫入前檔案又讀不到了，例如對方剛好發布新版本。下次再讀即可。
+    Unreadable(String),
+    Database(rusqlite::Error),
+}
+
+impl From<rusqlite::Error> for ReplaceError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Database(error)
+    }
 }
 
 pub(crate) fn init_schema(conn: &Connection) -> Result<(), String> {
@@ -103,70 +111,72 @@ pub(crate) fn applied_months(
     Ok(months)
 }
 
-/// 在同一筆交易內整月替換。`current` 是對方目錄列出的全部月份，不在其中的舊月份
-/// 代表對方已經沒有那個月的資料。
+/// 在同一筆交易內整月替換，任何一個月失敗就全部維持原樣。`current` 是對方目錄列出的
+/// 全部月份，不在其中的舊月份代表對方已經沒有那個月的資料。
+///
+/// `load` 逐月提供 `changed` 的內容，不必把所有月份同時放進記憶體。交易期間其他寫入
+/// 都要等待，所以呼叫前要先確認檔案已經在本機。
 pub(crate) fn replace_months(
     conn: &mut Connection,
     device: &RemoteDevice,
     current: &BTreeMap<String, String>,
-    changed: BTreeMap<String, MonthRows>,
-) -> Result<(), String> {
-    let run = |conn: &mut Connection| -> rusqlite::Result<()> {
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    changed: &[String],
+    load: impl Fn(&str) -> Result<Vec<Vec<Value>>, String>,
+) -> Result<(), ReplaceError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute(
+        "INSERT INTO sync_devices (device_id, name, platform, app_version, published_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(device_id) DO UPDATE SET
+            name = excluded.name, platform = excluded.platform,
+            app_version = excluded.app_version, published_at = excluded.published_at",
+        params![
+            device.id,
+            device.name,
+            device.platform,
+            device.app_version,
+            device.published_at
+        ],
+    )?;
+
+    let stored: Vec<String> = tx
+        .prepare("SELECT month FROM sync_months WHERE device_id = ?")?
+        .query_map([&device.id], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let gone = stored.iter().filter(|month| !current.contains_key(*month));
+    for month in gone.chain(changed) {
         tx.execute(
-            "INSERT INTO sync_devices (device_id, name, platform, app_version, published_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(device_id) DO UPDATE SET
-                name = excluded.name, platform = excluded.platform,
-                app_version = excluded.app_version, published_at = excluded.published_at",
-            params![
-                device.id,
-                device.name,
-                device.platform,
-                device.app_version,
-                device.published_at
-            ],
+            "DELETE FROM remote_usage_entries WHERE device_id = ? AND month = ?",
+            params![device.id, month],
         )?;
+        tx.execute(
+            "DELETE FROM sync_months WHERE device_id = ? AND month = ?",
+            params![device.id, month],
+        )?;
+    }
 
-        let stored: Vec<String> = tx
-            .prepare("SELECT month FROM sync_months WHERE device_id = ?")?
-            .query_map([&device.id], |row| row.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        let gone = stored.iter().filter(|month| !current.contains_key(*month));
-        for month in gone.chain(changed.keys()) {
-            tx.execute(
-                "DELETE FROM remote_usage_entries WHERE device_id = ? AND month = ?",
-                params![device.id, month],
-            )?;
-            tx.execute(
-                "DELETE FROM sync_months WHERE device_id = ? AND month = ?",
-                params![device.id, month],
-            )?;
+    let names = COLUMNS
+        .iter()
+        .map(|column| column.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut insert = tx.prepare(&format!(
+        "INSERT INTO remote_usage_entries (device_id, month, {names}) VALUES (?, ?{})",
+        ", ?".repeat(COLUMNS.len())
+    ))?;
+    for month in changed {
+        for row in load(month).map_err(ReplaceError::Unreadable)? {
+            let values = [Value::Text(device.id.clone()), Value::Text(month.clone())]
+                .into_iter()
+                .chain(row);
+            insert.execute(rusqlite::params_from_iter(values))?;
         }
-
-        let names = COLUMNS
-            .iter()
-            .map(|column| column.name)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut insert = tx.prepare(&format!(
-            "INSERT INTO remote_usage_entries (device_id, month, {names}) VALUES (?, ?{})",
-            ", ?".repeat(COLUMNS.len())
-        ))?;
-        for (month, content) in changed {
-            for row in content.rows {
-                let values = [Value::Text(device.id.clone()), Value::Text(month.clone())]
-                    .into_iter()
-                    .chain(row);
-                insert.execute(rusqlite::params_from_iter(values))?;
-            }
-            tx.execute(
-                "INSERT INTO sync_months (device_id, month, sha256) VALUES (?, ?, ?)",
-                params![device.id, month, content.sha256],
-            )?;
-        }
-        drop(insert);
-        tx.commit()
-    };
-    run(conn).map_err(|error| format!("寫入「{}」的資料失敗: {error}", device.name))
+        tx.execute(
+            "INSERT INTO sync_months (device_id, month, sha256) VALUES (?, ?, ?)",
+            params![device.id, month, current[month]],
+        )?;
+    }
+    drop(insert);
+    tx.commit()?;
+    Ok(())
 }
