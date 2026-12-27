@@ -22,6 +22,8 @@ mod tests_folder;
 use uuid::Uuid;
 
 const REMOTE_KEY_PREFIX: &str = "device:";
+/// 遠大於任何真實的單筆數字。沒有上限時，一筆異常就會讓報表的總數溢位。
+pub(crate) const MAX_COUNT: i64 = 1_000_000_000_000;
 
 /// 報表要納入哪些電腦的資料。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]

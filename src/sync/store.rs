@@ -114,14 +114,14 @@ pub(crate) fn applied_months(
 /// 在同一筆交易內整月替換，任何一個月失敗就全部維持原樣。`current` 是對方目錄列出的
 /// 全部月份，不在其中的舊月份代表對方已經沒有那個月的資料。
 ///
-/// `load` 逐月提供 `changed` 的內容，不必把所有月份同時放進記憶體。交易期間其他寫入
+/// `load` 逐列提供 `changed` 的內容，不必把整個月份放進記憶體。交易期間其他寫入
 /// 都要等待，所以呼叫前要先確認檔案已經在本機。
 pub(crate) fn replace_months(
     conn: &mut Connection,
     device: &RemoteDevice,
     current: &BTreeMap<String, String>,
     changed: &[String],
-    load: impl Fn(&str) -> Result<Vec<Vec<Value>>, String>,
+    load: impl Fn(&str, &mut dyn FnMut(Vec<Value>) -> rusqlite::Result<()>) -> Result<(), ReplaceError>,
 ) -> Result<(), ReplaceError> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     tx.execute(
@@ -165,12 +165,13 @@ pub(crate) fn replace_months(
         ", ?".repeat(COLUMNS.len())
     ))?;
     for month in changed {
-        for row in load(month).map_err(ReplaceError::Unreadable)? {
+        load(month, &mut |row| {
             let values = [Value::Text(device.id.clone()), Value::Text(month.clone())]
                 .into_iter()
                 .chain(row);
             insert.execute(rusqlite::params_from_iter(values))?;
-        }
+            Ok(())
+        })?;
         tx.execute(
             "INSERT INTO sync_months (device_id, month, sha256) VALUES (?, ?, ?)",
             params![device.id, month, current[month]],

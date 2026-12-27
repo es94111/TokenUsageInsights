@@ -8343,6 +8343,12 @@ fn query_usage_entries(
     }
 }
 
+/// 匯入檔與損壞的記錄可能帶有負數或不可能的大數字，不可以讓報表的總數溢位。
+fn token_count(row: &rusqlite::Row<'_>, index: usize) -> Result<Option<u64>, String> {
+    let count: Option<i64> = row.get(index).map_err(|error| error.to_string())?;
+    Ok(count.map(|count| count.clamp(0, crate::sync::MAX_COUNT) as u64))
+}
+
 fn query_usage_rows(
     conn: &rusqlite::Connection,
     source: &str,
@@ -8405,38 +8411,14 @@ fn query_usage_rows(
     let mut entries = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let ast_type = row.get::<_, String>(30).map_err(|e| e.to_string())?;
-        let tokens_input: Option<u64> = row
-            .get::<_, Option<i64>>(9)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_output: Option<u64> = row
-            .get::<_, Option<i64>>(10)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_read: Option<u64> = row
-            .get::<_, Option<i64>>(11)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write: Option<u64> = row
-            .get::<_, Option<i64>>(12)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write_5m: Option<u64> = row
-            .get::<_, Option<i64>>(13)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write_1h: Option<u64> = row
-            .get::<_, Option<i64>>(14)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_reasoning: Option<u64> = row
-            .get::<_, Option<i64>>(15)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_total: Option<u64> = row
-            .get::<_, Option<i64>>(16)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
+        let tokens_input = token_count(row, 9)?;
+        let tokens_output = token_count(row, 10)?;
+        let tokens_cache_read = token_count(row, 11)?;
+        let tokens_cache_write = token_count(row, 12)?;
+        let tokens_cache_write_5m = token_count(row, 13)?;
+        let tokens_cache_write_1h = token_count(row, 14)?;
+        let tokens_reasoning = token_count(row, 15)?;
+        let tokens_total = token_count(row, 16)?;
 
         let tokens = if let (Some(input), Some(output), Some(total)) =
             (tokens_input, tokens_output, tokens_total)
@@ -8455,38 +8437,14 @@ fn query_usage_rows(
             None
         };
 
-        let delta_input: Option<u64> = row
-            .get::<_, Option<i64>>(17)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_output: Option<u64> = row
-            .get::<_, Option<i64>>(18)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_read: Option<u64> = row
-            .get::<_, Option<i64>>(19)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write: Option<u64> = row
-            .get::<_, Option<i64>>(20)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write_5m: Option<u64> = row
-            .get::<_, Option<i64>>(21)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write_1h: Option<u64> = row
-            .get::<_, Option<i64>>(22)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_reasoning: Option<u64> = row
-            .get::<_, Option<i64>>(23)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_total: Option<u64> = row
-            .get::<_, Option<i64>>(24)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
+        let delta_input = token_count(row, 17)?;
+        let delta_output = token_count(row, 18)?;
+        let delta_cache_read = token_count(row, 19)?;
+        let delta_cache_write = token_count(row, 20)?;
+        let delta_cache_write_5m = token_count(row, 21)?;
+        let delta_cache_write_1h = token_count(row, 22)?;
+        let delta_reasoning = token_count(row, 23)?;
+        let delta_total = token_count(row, 24)?;
 
         let delta_tokens = if let (Some(input), Some(output), Some(total)) =
             (delta_input, delta_output, delta_total)
@@ -11947,6 +11905,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(imported_rows, 1);
+    }
+
+    #[test]
+    fn impossible_token_counts_never_overflow_the_totals() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        for (turn, tokens) in [(1, i64::MAX), (2, i64::MAX), (3, -1), (4, 100)] {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                    source_kind, model, delta_input, delta_output, delta_total)
+                 VALUES ('codex', '2026-12-01T00:00:00Z', '2026-12-01', 's', ?1, 'legacy',
+                    'gpt-5.5', ?2, 0, ?2)",
+                params![turn, tokens],
+            )
+            .unwrap();
+        }
+        let report = crate::reports::yearly(&conn, "2026", "all", &DeviceScope::Local).unwrap();
+        let limit = crate::sync::MAX_COUNT as u64;
+        assert_eq!(report.unwrap().summary.total_tokens, 2 * limit + 100);
     }
 
     #[test]
