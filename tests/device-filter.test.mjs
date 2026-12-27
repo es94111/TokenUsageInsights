@@ -3,6 +3,8 @@ import test from 'node:test';
 import {
   ALL_DEVICES,
   deviceUsageRows,
+  formatSyncTime,
+  isStaleDevice,
   normalizeDeviceParam,
   resolveSelectedDevice,
   withDevice,
@@ -46,4 +48,25 @@ test('subtotals keep every row and sort by usage', () => {
   assert.deepEqual(rows.map(row => row.name), ['MacBook', '實驗室 Windows', 'removed-device']);
   assert.deepEqual(rows.map(row => row.percent), [75, 25, 0]);
   assert.equal(rows[1].isLocal, true);
+});
+
+test('a computer is stale only after three days without new data', () => {
+  const now = Date.parse('2026-12-27T00:00:00Z');
+  assert.equal(isStaleDevice({ published_at: '2026-12-24T00:00:00Z' }, now), false);
+  assert.equal(isStaleDevice({ published_at: '2026-12-23T23:59:59Z' }, now), true);
+  // 本機沒有發布時間，也可能找不到電腦，都不算過期。
+  assert.equal(isStaleDevice({ is_local: true }, now), false);
+  assert.equal(isStaleDevice(null, now), false);
+  const [row] = deviceUsageRows(
+    [{ id: REMOTE, name: 'MacBook', published_at: '2020-01-01T00:00:00Z' }],
+    [{ device_id: REMOTE, total_tokens: 1 }],
+  );
+  assert.equal(row.staleSince, '2020-01-01T00:00:00Z');
+});
+
+test('sync time shows the date only when it is not today', () => {
+  const now = new Date(2026, 11, 27, 18, 0);
+  assert.equal(formatSyncTime(new Date(2026, 11, 27, 9, 5).toISOString(), now), '09:05');
+  assert.equal(formatSyncTime(new Date(2026, 11, 26, 23, 59).toISOString(), now), '2026-12-26 23:59');
+  assert.equal(formatSyncTime('not a date', now), '');
 });

@@ -333,3 +333,51 @@ async fn two_computers_exchange_usage_through_a_shared_folder() {
     assert_eq!(a.total(&format!("/api/all/usage/{DATE}")).await, 190);
     assert!(!published_text(&folder).contains("SECRET"));
 }
+
+#[tokio::test]
+async fn dashboards_exchange_usage_by_themselves_once_auto_sync_is_on() {
+    let root = TempRoot(std::env::temp_dir().join(format!(
+        "insights-auto-sync-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    )));
+    let folder = root.0.join("共用 資料夾");
+    fs::create_dir_all(&folder).unwrap();
+    let folder_arg = folder.to_str().unwrap();
+    codex_session(&root.0.join("a"), "session-a", &[100]);
+    codex_session(&root.0.join("b"), "session-b", &[40]);
+    let a = Computer::start(root.0.join("a")).await;
+    let b = Computer::start(root.0.join("b")).await;
+    a.wait_for_local_total(100).await;
+    b.wait_for_local_total(40).await;
+    assert!(a.sync(&["auto"]).contains("沒有開啟"));
+
+    // 看板已經在執行，開啟後不必重新啟動。先等 B 送出，A 第一次讀取就看得到。
+    for computer in [&b, &a] {
+        computer.sync(&["auto", "--dir", folder_arg]);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let (_, body) = computer.get("/api/devices").await.unwrap();
+            let status = &body["auto_sync"];
+            assert_eq!(status["error"], Value::Null, "{body}");
+            if status["last_success"].is_string() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{body}");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+    assert_eq!(a.total(&format!("/api/all/usage/{DATE}")).await, 140);
+    assert!(!published_text(&folder).contains("SECRET"));
+
+    // 改名不可以把自動同步關掉。
+    a.sync(&["rename", "新名稱"]);
+    assert!(a.sync(&["auto"]).contains("共用 資料夾"));
+    a.sync(&["auto", "--off"]);
+    let (_, body) = a.get("/api/devices").await.unwrap();
+    assert_eq!(body.get("auto_sync"), None);
+    assert_eq!(body["devices"].as_array().unwrap().len(), 2);
+}

@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=44';
+import i18n from './i18n.js?v=45';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -12,11 +12,12 @@ import {
 import {
   ALL_DEVICES,
   deviceUsageRows,
+  formatSyncTime,
   findDevice,
   normalizeDeviceParam,
   resolveSelectedDevice,
   withDevice,
-} from './device-filter.js?v=1';
+} from './device-filter.js?v=2';
 import {
   buildSessionParentIndex,
   compareSessionRows,
@@ -1828,6 +1829,8 @@ function stopLiveRefresh() {
 // =========================================================================
 // 電腦篩選
 // =========================================================================
+let autoSync = null;
+
 async function loadDevices() {
   let changed = false;
   try {
@@ -1837,6 +1840,7 @@ async function loadDevices() {
     const latest = Array.isArray(payload.devices) ? payload.devices : [];
     changed = JSON.stringify(latest) !== JSON.stringify(devices);
     devices = latest;
+    autoSync = payload.auto_sync || null;
   } catch (error) {
     // 清單暫時讀不到時保留原本的篩選，不要讓畫面突然跳回全部電腦。
     console.error('載入電腦清單失敗:', error);
@@ -1846,6 +1850,7 @@ async function loadDevices() {
     await selectDevice(ALL_DEVICES);
     return;
   }
+  renderAutoSync();
   if (!changed) return;
   renderDeviceFilter();
   // 開機時資料可能先於電腦清單抵達，補上列表中的電腦標籤。
@@ -1878,11 +1883,30 @@ async function selectDevice(value) {
   if (activeTab === 'range') await loadRangeData(currentAssistant);
 }
 
+// 自動同步的結果。失敗時一定要看得到，否則使用者會以為資料還在更新。
+function renderAutoSync() {
+  const noDevices = devices.length === 0;
+  document.getElementById('device-section')?.classList.toggle('hidden', noDevices && !autoSync);
+  document.getElementById('device-select')?.classList.toggle('hidden', noDevices);
+  const status = document.getElementById('device-sync-status');
+  if (!status) return;
+  status.classList.toggle('hidden', !autoSync);
+  status.classList.toggle('is-error', Boolean(autoSync?.error));
+  if (!autoSync) {
+    status.textContent = '';
+  } else if (autoSync.error) {
+    status.textContent = t('device_sync_failed').replace('{reason}', () => autoSync.error);
+  } else if (autoSync.last_success) {
+    status.textContent = t('device_sync_ok').replace('{time}', formatSyncTime(autoSync.last_success));
+  } else {
+    status.textContent = t('device_sync_pending');
+  }
+}
+
 function renderDeviceFilter() {
-  const section = document.getElementById('device-section');
   const select = document.getElementById('device-select');
-  if (!section || !select) return;
-  section.classList.toggle('hidden', devices.length === 0);
+  if (!select) return;
+  renderAutoSync();
 
   const allOption = new Option(t('device_filter_all'), ALL_DEVICES);
   select.replaceChildren(allOption, ...devices.map(device => {
@@ -1890,7 +1914,7 @@ function renderDeviceFilter() {
     const option = new Option(label, device.id);
     if (device.published_at) {
       option.title = t('device_last_published')
-        .replace('{time}', formatLocalTime(device.published_at, true));
+        .replace('{time}', formatSyncTime(device.published_at));
     }
     return option;
   }));
@@ -1911,6 +1935,7 @@ function renderDeviceUsage(usage) {
       <span class="device-usage-tokens">${escapeHtml(formatToken(row.tokens))}</span>
       <span class="device-usage-bar" aria-hidden="true"><span style="width: ${row.percent.toFixed(1)}%;"></span></span>
       <span class="device-usage-detail">${escapeHtml(formatCost(row.cost))} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
+      ${row.staleSince ? `<span class="device-usage-detail is-stale">${escapeHtml(t('device_last_published').replace('{time}', formatSyncTime(row.staleSince)))}</span>` : ''}
     </li>
   `).join('');
 }
@@ -1925,8 +1950,7 @@ function getDeviceBadge(session) {
 
 async function refreshLiveData() {
   try {
-    // 從未同步過就不必每次刷新都多問一次；新增的電腦在按「同步」或重新整理後出現。
-    if (devices.length > 0) void loadDevices();
+    void loadDevices();
     const todayStr = getUtcDateString();
     const res = await fetch(withDevice(`/api/${currentAssistant}/dates`, currentDevice));
     const data = await res.json();

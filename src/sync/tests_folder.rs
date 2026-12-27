@@ -2,6 +2,7 @@
 
 use super::device::LocalDevice;
 use super::folder::{publish, pull, PullStatus};
+use super::store::{self, RemoteDevice, ReplaceError};
 use super::{remote_device_id, DeviceScope};
 use crate::db::{self, DatedUsageEntry, UsageDayRecordWithAssistant};
 use crate::pricing::load_prepared_pricing_rules;
@@ -36,6 +37,7 @@ impl Computer {
         let device = LocalDevice {
             id: id.to_string(),
             name: name.to_string(),
+            auto_sync_folder: None,
         };
         Self { conn, device }
     }
@@ -588,4 +590,75 @@ fn unrelated_files_in_the_shared_folder_are_never_removed() {
     a.add_session("s", "2026-12-01", 2, 1);
     a.publish(&folder);
     assert!(mine.exists() && odd.exists());
+}
+
+#[test]
+fn every_row_lands_in_exactly_one_month_even_with_odd_dates() {
+    let folder = Folder::new();
+    let mut a = Computer::new(ID_A, "A");
+    let b = Computer::new(ID_B, "B");
+    for (index, date) in [
+        "2026-11-30",
+        "2026-12-01",
+        "2026-12",
+        "unknown",
+        "",
+        "2026/12/01",
+        "20261201",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        b.add_session(&format!("s{index}"), date, 1, 10);
+    }
+    let report = b.publish(&folder);
+    assert_eq!(report.rows, 7);
+    assert_eq!(report.written_months, ["2026-11", "2026-12", "other"]);
+    assert_eq!(
+        folder
+            .published_text(ID_B)
+            .matches("\"session_id\"")
+            .count(),
+        7
+    );
+    assert!(matches!(a.pull(&folder)[..], [PullStatus::Updated(_)]));
+    let pulled: usize = a
+        .conn
+        .query_row("SELECT COUNT(*) FROM remote_usage_entries", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert_eq!(pulled, 7);
+}
+
+#[test]
+fn a_file_that_vanishes_while_writing_leaves_the_previous_data_untouched() {
+    let folder = Folder::new();
+    let mut a = Computer::new(ID_A, "A");
+    let b = Computer::new(ID_B, "舊名稱");
+    b.add_session("s1", "2026-11-01", 1, 10);
+    b.add_session("s2", "2026-12-01", 1, 20);
+    b.publish(&folder);
+    a.pull(&folder);
+    let before = store::applied_months(&a.conn, ID_B).unwrap();
+
+    let device = RemoteDevice {
+        name: "新名稱".to_string(),
+        ..store::list_devices(&a.conn).unwrap().remove(0)
+    };
+    let changed = ["2026-11".to_string(), "2026-12".to_string()];
+    let result = store::replace_months(
+        &mut a.conn,
+        &device,
+        &before,
+        &changed,
+        |month| match month {
+            "2026-11" => Ok(Vec::new()),
+            _ => Err("檔案還沒到".to_string()),
+        },
+    );
+    assert!(matches!(result, Err(ReplaceError::Unreadable(_))));
+    assert_eq!(a.total(&remote(ID_B)), 30);
+    assert_eq!(store::applied_months(&a.conn, ID_B).unwrap(), before);
+    assert_eq!(store::list_devices(&a.conn).unwrap()[0].name, "舊名稱");
 }

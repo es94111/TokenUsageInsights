@@ -1,15 +1,18 @@
 //! `sync` 子命令。
 
 use super::folder::{self, PullStatus};
-use super::{device, report};
+use super::{auto, device, report};
 use std::path::PathBuf;
 
 const HELP: &str = "sync usage:
+  token-usage-insights sync auto --dir <共用資料夾>
+  token-usage-insights sync auto [--off]
   token-usage-insights sync publish --dir <共用資料夾> [--force]
   token-usage-insights sync pull --dir <共用資料夾>
   token-usage-insights sync devices
   token-usage-insights sync rename <電腦名稱>
 
+auto     看板執行時自動 publish 與 pull，設定一次即可；--off 關閉，不加參數則顯示目前設定。
 publish  把這台電腦收集的使用量寫到共用資料夾，只會寫自己的檔案。
 pull     讀取其他電腦的使用量，看板即可依電腦篩選。
 devices  列出這台與其他電腦的名稱和 ID。
@@ -30,6 +33,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
     let result = match command.as_str() {
         "publish" => parse_folder(&args[1..], true).map(|(dir, force)| publish(dir, force)),
         "pull" => parse_folder(&args[1..], false).map(|(dir, _)| pull(dir)),
+        "auto" => parse_auto(&args[1..]).map(auto),
         "devices" if args.len() == 1 => Ok(devices()),
         "rename" if args.len() == 2 => Ok(rename(&args[1])),
         "devices" => Err("devices 不接受參數".to_string()),
@@ -47,6 +51,50 @@ pub(crate) fn run(args: &[String]) -> i32 {
             2
         }
     }
+}
+
+enum Auto {
+    Show,
+    Off,
+    On(PathBuf),
+}
+
+fn parse_auto(args: &[String]) -> Result<Auto, String> {
+    match args {
+        [] => Ok(Auto::Show),
+        [flag] if flag == "--off" => Ok(Auto::Off),
+        args => parse_folder(args, false).map(|(dir, _)| Auto::On(dir)),
+    }
+}
+
+fn auto(action: Auto) -> Result<i32, String> {
+    match action {
+        Auto::Show => match device::load()?.and_then(|device| device.auto_sync_folder) {
+            Some(folder) => println!("自動同步已開啟：{}", folder.display()),
+            None => println!("自動同步沒有開啟。用 sync auto --dir <共用資料夾> 開啟。"),
+        },
+        Auto::Off => {
+            if device::load()?.is_some() {
+                device::set_auto_sync_folder(None)?;
+            }
+            println!("✅ 已關閉自動同步。已經讀取的資料會保留。");
+        }
+        Auto::On(dir) => {
+            if !dir.is_dir() {
+                return Err(format!("找不到共用資料夾: {}", dir.display()));
+            }
+            // 背景服務的工作目錄與這裡不同，必須存成絕對路徑。
+            let folder = crate::config::absolute_root(&dir);
+            device::set_auto_sync_folder(Some(folder.clone()))?;
+            println!("✅ 已開啟自動同步：{}", folder.display());
+            println!(
+                "   看板執行時，每 {} 分鐘送出一次，每 {} 分鐘讀取其他電腦。結果會顯示在側欄。",
+                auto::PUBLISH_EVERY.as_secs() / 60,
+                auto::PULL_EVERY.as_secs() / 60
+            );
+        }
+    }
+    Ok(0)
 }
 
 fn parse_folder(args: &[String], accepts_force: bool) -> Result<(PathBuf, bool), String> {

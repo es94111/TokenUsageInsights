@@ -11,7 +11,7 @@
 
 use super::device::{clean_name, LocalDevice};
 use super::snapshot;
-use super::store::{self, MonthRows, RemoteDevice};
+use super::store::{self, RemoteDevice, ReplaceError};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -101,8 +101,11 @@ pub(crate) fn publish(
         }
         Err(ManifestError::Invalid(_)) => None,
     };
-    let months = snapshot::build(conn, &device.id)?;
-    let rows: usize = months.values().map(|month| month.rows).sum();
+    // 各月份分開讀取，用同一筆交易確保看到的是同一個時間點的資料。
+    let conn = conn
+        .unchecked_transaction()
+        .map_err(|error| format!("讀取本機使用量失敗: {error}"))?;
+    let months = snapshot::month_counts(&conn)?;
     let previous_months = previous.map(|manifest| manifest.months).unwrap_or_default();
     if !allow_shrink {
         check_shrink(&previous_months, &months)?;
@@ -111,7 +114,8 @@ pub(crate) fn publish(
     fs::create_dir_all(&dir).map_err(|error| format!("無法建立 {}: {error}", dir.display()))?;
     let mut manifest_months = BTreeMap::new();
     let mut written_months = Vec::new();
-    for (month, snapshot) in &months {
+    for month in months.keys() {
+        let snapshot = snapshot::build_month(&conn, &device.id, month)?;
         let path = dir.join(month_file_name(month, &snapshot.sha256));
         let unchanged = previous_months.get(month).filter(|entry| {
             entry.sha256 == snapshot.sha256
@@ -154,7 +158,7 @@ pub(crate) fn publish(
         .filter(|month| !months.contains_key(month))
         .collect();
     Ok(PublishReport {
-        rows,
+        rows: months.values().sum(),
         written_months,
         removed_months,
     })
@@ -164,12 +168,12 @@ pub(crate) fn publish(
 /// 的副本也許是最後一份。
 fn check_shrink(
     previous: &BTreeMap<String, ManifestMonth>,
-    current: &BTreeMap<String, snapshot::MonthSnapshot>,
+    current: &BTreeMap<String, usize>,
 ) -> Result<(), String> {
     let mut lost = 0;
     let mut details = Vec::new();
     for (month, before) in previous {
-        let after = current.get(month).map_or(0, |month| month.rows);
+        let after = current.get(month).copied().unwrap_or(0);
         if after * 2 < before.rows {
             lost += before.rows - after;
             details.push(format!("{month} 從 {} 筆變成 {after} 筆", before.rows));
@@ -261,28 +265,23 @@ fn pull_device(
         .iter()
         .map(|(month, entry)| (month.clone(), entry.sha256.clone()))
         .collect();
-    let mut changed = BTreeMap::new();
+    // 先逐月確認全部到齊且內容正確，這時可能要等雲端硬碟下載，不可以佔著資料庫。
+    let mut changed = Vec::new();
     for (month, entry) in &manifest.months {
         if applied.get(month) == Some(&entry.sha256) {
             continue;
         }
-        match read_month(dir, month, entry) {
-            Ok(rows) => {
-                let sha256 = entry.sha256.clone();
-                changed.insert(month.clone(), MonthRows { sha256, rows });
-            }
-            Err(reason) => {
-                let reason = format!("{month}：{reason}");
-                return Ok(report(&name, PullStatus::Waiting(reason)));
-            }
+        if let Err(reason) = read_month(dir, month, entry) {
+            return Ok(report(&name, PullStatus::Waiting(reason)));
         }
+        changed.push(month.clone());
     }
 
     let status = if applied == current {
         PullStatus::Unchanged
     } else {
         let gone = applied.keys().filter(|month| !current.contains_key(*month));
-        PullStatus::Updated(changed.keys().chain(gone).cloned().collect())
+        PullStatus::Updated(changed.iter().chain(gone).cloned().collect())
     };
     let device = RemoteDevice {
         id: device_id.clone(),
@@ -291,8 +290,12 @@ fn pull_device(
         app_version: manifest.app_version,
         published_at: manifest.published_at,
     };
-    store::replace_months(conn, &device, &current, changed)?;
-    Ok(report(&name, status))
+    let load = |month: &str| read_month(dir, month, &manifest.months[month]);
+    match store::replace_months(conn, &device, &current, &changed, load) {
+        Ok(()) => Ok(report(&name, status)),
+        Err(ReplaceError::Unreadable(reason)) => Ok(report(&name, PullStatus::Waiting(reason))),
+        Err(ReplaceError::Database(error)) => Err(format!("寫入「{name}」的資料失敗: {error}")),
+    }
 }
 
 enum ManifestError {
@@ -335,6 +338,14 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, ManifestError> {
 }
 
 fn read_month(
+    dir: &Path,
+    month: &str,
+    entry: &ManifestMonth,
+) -> Result<Vec<Vec<rusqlite::types::Value>>, String> {
+    read_month_file(dir, month, entry).map_err(|reason| format!("{month}：{reason}"))
+}
+
+fn read_month_file(
     dir: &Path,
     month: &str,
     entry: &ManifestMonth,

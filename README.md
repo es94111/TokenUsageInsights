@@ -563,16 +563,25 @@ cargo build --release --bin token-usage-insights
 每台電腦把自己的用量寫到同一個共用資料夾（例如雲端硬碟），再讀取其他電腦的檔案。讀取後，看板側欄會出現「電腦」篩選、各台小計，每個 Session 也會標示來自哪一台。
 
 ```bash
-# 每台電腦各執行一次：取一個看得懂的名稱
+# 每台電腦各執行一次：取一個看得懂的名稱，並開啟自動同步
 token-usage-insights sync rename "實驗室 Windows"
+token-usage-insights sync auto --dir "<共用資料夾>"
 
-# 送出這台的用量，再讀取其他電腦的用量
+# 查看目前設定，或關閉自動同步
+token-usage-insights sync auto
+token-usage-insights sync auto --off
+
+# 不想等下一次自動同步時，也可以手動送出與讀取
 token-usage-insights sync publish --dir "<共用資料夾>"
 token-usage-insights sync pull --dir "<共用資料夾>"
 
 # 列出所有電腦
 token-usage-insights sync devices
 ```
+
+自動同步在看板執行時運作，每 30 分鐘送出一次，每 5 分鐘讀取其他電腦，開啟或關閉都不必重新啟動看板。側欄會顯示最近一次成功的時間，失敗時顯示原因並自動重試。超過 3 天沒有更新的電腦會標示最後發布時間。
+
+看板沒有執行時不會同步。要在登入後自動執行看板，請用 `--service`（Windows 為 `-Service`）安裝背景服務。
 
 - **會送出**：時間、Agent、模型、Token 數、費用、Session ID 與標題。多數 Agent 以第一句提示詞的前 100 字當標題，這段文字會出現在共用資料夾。
 - **不送出**：其餘對話內容、工作目錄、檔案路徑，以及從其他檔案匯入的用量。
@@ -583,8 +592,6 @@ token-usage-insights sync devices
 - 電腦 ID 存在資料目錄的 `device.json`。不要把這個檔案複製到另一台電腦。
 - 其他電腦的對話內容只能在原本那台查看。看板的匯出按鈕只包含這台電腦的資料。
 - 費用由正在看的這台電腦計算。各台的價格設定不同時，同一筆用量顯示的金額可能不同。
-
-目前需要手動執行 `publish` 與 `pull`。
 
 ### 來源診斷與快取重置（`sources` / `reset`）
 

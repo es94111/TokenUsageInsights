@@ -461,6 +461,7 @@ async fn main() {
 
     // HTTP 先開始監聽；可能耗時的遷移與 transcript 同步在 blocking thread 執行。
     let usage_sync_task = spawn_usage_sync_task();
+    let auto_sync = sync::auto::start();
     let pid_guard = updater::create_server_pid_guard();
     if let updater::EnvironmentKind::StandardInstalled { install_dir, .. } =
         updater::detect_environment()
@@ -518,6 +519,7 @@ async fn main() {
     // 必須等待其確實結束後才繼續停機或更新流程。`.server.pid` 刻意保留到此時才移除，
     // 讓更新程序與服務 runner 能以 PID 檔消失作為「停機與資料庫寫入皆已完成」的可觀察訊號
     usage_sync_task.shutdown().await;
+    auto_sync.shutdown().await;
 
     drop(pid_guard);
 
