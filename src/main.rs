@@ -17,8 +17,7 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use token_usage_insights::{
-    browser, cli, config, db, handlers::*, paths, prices, pricing, pricing_config, session_search,
-    sync, updater,
+    browser, cli, config, db, handlers::*, paths, prices, pricing, session_search, sync, updater,
 };
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
@@ -244,19 +243,6 @@ fn announce_additional_sources() {
     }
 }
 
-/// 啟動時印出 `config.yaml` 的 `pricing.models` 自訂價格與其設定警告。
-///
-/// 與 `additional_sources` 相同，設定檔在每次計價請求都會重新讀取，因此這段
-/// 提示只在啟動流程輸出一次，執行期警告則由 `pricing` 去重後另行回報。
-fn announce_pricing_config() {
-    let base_rules = pricing::load_pricing_rules();
-    let overrides = pricing_config::load_overrides(&base_rules);
-    if let Some(report) = pricing_config::startup_report(&overrides) {
-        println!("{report}");
-        pricing::mark_pricing_config_warnings_reported(&overrides);
-    }
-}
-
 #[tokio::main]
 async fn main() {
     updater::wait_for_parent_exit_if_requested().await;
@@ -456,8 +442,8 @@ async fn main() {
         });
     println!("🌐 服務綁定位址: {bind_address}");
     announce_additional_sources();
-    announce_pricing_config();
     prices::feed::load_saved();
+    pricing::announce_own_prices();
     let browser_url = browser_url_for_bind_address(bind_address);
     browser::announce_dashboard(&browser_url);
 

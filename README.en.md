@@ -96,7 +96,7 @@ Drive letters, paths containing spaces or non-ASCII characters, and UNC paths ar
 - Daily, monthly, and yearly token statistics
 - “All Agents” combined view: aggregates token usage and estimated cost from every coding agent on the machine, with per-agent shares and daily/monthly trends stacked by agent
 - Breakdown of input, output, cache read, cache write, and reasoning tokens
-- Local cost estimates based on `pricing.csv`
+- Costs at the official price in force when the usage happened, with prices updated daily
 - Session count, request count, and API duration statistics
 - Model usage rankings
 - Cursor sessions can be attributed to specific models from local `state.vscdb` `agentKv` records; unmatched sessions remain `Unknown Model`
@@ -342,7 +342,7 @@ Usage:
 3. Select Cursor on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-Cursor's local data does not contain exact token counts or official billing details, so tokens are estimated from text content. Costs are estimated only when `pricing.csv` contains the matching model and do not represent the official bill. Use `CURSOR_DIR` and `CURSOR_STATE_DB` for non-default locations.
+Cursor's local data does not contain exact token counts or official billing details, so tokens are estimated from text content. Costs are calculated only when an official price is available and do not represent the official bill. Use `CURSOR_DIR` and `CURSOR_STATE_DB` for non-default locations.
 
 * * *
 
@@ -365,7 +365,7 @@ Usage:
 3. Select Grok Build on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-A Grok Build session may provide only a context token snapshot, or may also include provider usage and cost. The dashboard prioritizes provider usage/cost; when only a context snapshot is available, cost is estimated using the xAI API prices in `pricing.csv` and the session list labels it `Context`. This does not represent the weekly quota of SuperGrok or other subscription plans.
+A Grok Build session may provide only a context token snapshot, or may also include provider usage and cost. The dashboard prioritizes provider usage/cost; when only a context snapshot is available, cost is estimated at the official xAI API price at the time and the session list labels it `Context`. This does not represent the weekly quota of SuperGrok or other subscription plans.
 
 * * *
 
@@ -428,7 +428,7 @@ Usage:
 3. Select Muse Code on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-Muse Code costs are estimated from the model reported by the session and `pricing.csv`. If the data is not in the default location, set `MUSE_DIR` to the Muse Code data directory that contains `sessions`.
+Muse Code costs use the model reported by the session and the official price at the time. If the data is not in the default location, set `MUSE_DIR` to the Muse Code data directory that contains `sessions`.
 
 * * *
 
@@ -449,7 +449,7 @@ Usage:
 3. Select MiniMax Code on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-MiniMax Code local logs do not report a cost field, so the dashboard estimates cost from the tokens each session reports against the model prices in `pricing.csv`. The working directory and session name are read read-only from MiniMax Code's runtime `runtime-state.sqlite`; this project never writes to or modifies that database. If the data is not in the default location, set `MCODE_DIR` to the MiniMax Code data directory that contains `sessions`.
+MiniMax Code local logs do not report a cost field, so the dashboard estimates cost from the tokens each session reports at the official price in force at the time. The working directory and session name are read read-only from MiniMax Code's runtime `runtime-state.sqlite`; this project never writes to or modifies that database. If the data is not in the default location, set `MCODE_DIR` to the MiniMax Code data directory that contains `sessions`.
 
 * * *
 
@@ -663,32 +663,31 @@ Extra Cursor roots can include that computer's `state.vscdb` (copied from `User/
 
 <a id="custom-model-pricing"></a>
 
-#### Custom model pricing: models missing from pricing.csv
+#### Custom model pricing
 
-Add `pricing.models` to the same `config.yaml` to give a rate to models that `pricing.csv` does not cover (local models, in-house aliases such as `duotify-dev`), or to declare that a model costs the same as an existing one. This removes the `計算成本失敗: ... 找不到可用的模型價格規則` warning.
+Costs use the official price in force when the usage happened, so later discounts or increases never change earlier costs. This project's GitHub Actions compare prices with the official pages every day and publish one price file, which the dashboard downloads once a day. If it cannot connect, it keeps using the previous prices. It always downloads the whole file, so the request does not reveal which models you use.
+
+Models without an official price are marked as unpriced. They are never priced as a similarly named model or treated as free. To price them yourself, add `pricing.models` to the same `config.yaml`, or declare that a model costs the same as an existing one:
 
 ```yaml
 pricing:
   models:
-    # 1) Explicit rates in USD per 1M tokens
     qwen3-coder-local:
       input: 0.20
-      cache_input: 0.02   # optional, defaults to 0
+      cache_input: 0.02
       output: 0.80
-    # 2) Same price as an existing model: inherits its full rules,
-    #    including long-context tiers and cache-write rates
-    duotify-dev: 'GPT-5.5'
+    # Same price as an existing model: uses its official price at the time
+    duotify-dev: gpt-5.5
 ```
 
-- **Units**: `input`, `cache_input`, and `output` are USD per 1M tokens. `input` and `output` are required; `0` means free and also silences the warning.
-- **Name matching ignores case and punctuation**: `duotify-dev`, `Duotify Dev`, `duotify-dev:1017`, and `duotify-dev · low` all match one entry; when both `duotify` and `duotify-dev` are defined, the longer key wins.
-- **Aliases win over pricing.csv**: the alias rewrites the model name before pricing, so the target model's long-context tiers and Claude cache-write rates apply too. Alias matching is substring-based (the longer key wins), so decorated names such as `:1017`, `-high`, or ` · low` still match; avoid very short or generic aliases that could capture unrelated models.
-- **Overriding a bundled model**: when a custom name matches a `pricing.csv` model, the custom rate replaces all of that model's tiered rules.
-- **Configuration errors only warn**: invalid or incomplete entries are skipped with a `⚠️` log line while the remaining entries still apply; the server and dashboard keep working.
+- **Units**: `input`, `cache_input`, and `output` are USD per 1M tokens. `input` and `output` are required; `0` means free.
+- **Name matching ignores case and punctuation**: `duotify-dev`, `Duotify Dev`, `duotify-dev:1017`, `duotify-dev-high`, and `duotify-dev · low` all match one entry. The name must be complete: a custom `gpt-5` does not affect `gpt-5.5` or `gpt-5-mini`.
+- **Custom prices win over official prices**: a fixed rate applies to that model at all times.
+- **Aliases need the full model name**: for example `gpt-5.5`, or with the billing platform, `github-copilot/mai-code-2`. Search for names in the pricing dialog.
+- **Configuration errors only warn**: invalid or incomplete entries are skipped with a `⚠️` log line while the remaining entries still apply.
 - **The file name is `config.yaml`**: `config.yml` is not read.
-- **No restart needed**: pricing and the cost table reload the file on every request, so saving and refreshing the page is enough. Costs are computed on read, so historical data picks up the new rates automatically.
-- **Where it appears**: the cost table labels custom rates `config.yaml 自訂` and aliases `config.yaml 別名`; the startup log lists how many entries were loaded and the config path.
-- **Precedence**: a provider-reported actual cost (`reported_cost_usd`) still wins over these estimated rates.
+- **No restart needed**: save the file and refresh the page. Custom prices also apply to historical data.
+- **Precedence**: an actual cost reported by the tool (`reported_cost_usd`) wins. A reported cost of `0` means the tool does not know the price, so the rules above still apply.
 
 
 > **The dashboard has no login and only accepts connections from this computer. Other devices on the same network cannot open it. `HOST=0.0.0.0` from an older installation is changed to `127.0.0.1` automatically.**
@@ -908,7 +907,7 @@ If you do not want to execute a remote script directly, download the archive for
 
 - A single-platform executable
 - Frontend assets in `static/`
-- The model pricing table `pricing.csv`
+- The former pricing table `pricing.csv` (needed by older updaters, no longer used for pricing)
 - Status Line and service scripts in `shell/`
 - The `scripts/` directory (including `install.sh`, `install.ps1`, `get.sh`, `get.ps1`, and `run-service.ps1`)
 - README, LICENSE, and VERSION
@@ -952,7 +951,7 @@ Custom Windows installation location and port:
 The `Release` workflow runs the corresponding installation script (`install.sh` / `install.ps1`) on Linux, macOS, and Windows for every build, then starts the executable and verifies that:
 
 - The service responds to `/api/<assistant>/pricing` on the specified port
-- The response actually loads the `pricing.csv` packaged with the application
+- The response contains the official prices
 - A new `INSIGHTS_DIR` is created and an SQLite database is generated
 
 `get.sh` and `get.ps1` also undergo syntax checks (`bash -n` and PowerShell AST parsing) before every build, ensuring the version published to the Release can run correctly.
@@ -1126,7 +1125,8 @@ src/                 Rust 後端、API、SQLite 同步、價格與時間軸解�
 static/              前端 HTML、JavaScript、CSS 與圖片資產
 shell/               Bash/PowerShell Status Line collector 與 systemd 服務範本
 scripts/             Linux/macOS、Windows 安裝與 Windows smoke test
-pricing.csv          模型價格表，本地估算費用依此檔案載入
+prices/              官方價格檔，每天由 GitHub Actions 核對並發布
+pricing.csv          舊版模型價格表，只為相容舊版的更新程式而保留
 ```
 
 * * *

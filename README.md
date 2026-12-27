@@ -97,7 +97,7 @@ Windows 預設使用下列原生路徑：
 - 每日、月度、年度 Token 統計
 - 「全部 Agent」合併檢視：彙總整台電腦所有 Coding Agent 的 Token 用量與估算費用，並列出各 Agent 佔比與依 Agent 堆疊的每日／每月趨勢
 - 輸入、輸出、快取讀取、快取寫入、推理 Token 分拆
-- 依 `pricing.csv` 進行本地估算費用
+- 依用量發生當時的官方公告價計算費用，價格每天自動更新
 - Session 數、請求次數與 API 耗時統計
 - 模型使用量排名
 - Cursor 可由本機 `state.vscdb` 的 `agentKv` 記錄歸因至具體模型；無法唯一比對時保留為 `Unknown Model`
@@ -345,7 +345,7 @@ Cursor 會將對話與 Agent transcript 保存於專案目錄下。看板也會�
 3. 在左側選擇 Cursor。
 4. 按右上角同步按鈕，或等待背景同步。
 
-Cursor 本機資料不包含精確 Token 或官方帳務明細，因此 Token 依文字內容估算；只有在 `pricing.csv` 存在對應模型時才會估算費用，結果不等同官方帳單。非預設資料位置可使用 `CURSOR_DIR` 與 `CURSOR_STATE_DB` 指定。
+Cursor 本機資料不包含精確 Token 或官方帳務明細，因此 Token 依文字內容估算；只有在有官方公告價格時才會計算費用，結果不等同官方帳單。非預設資料位置可使用 `CURSOR_DIR` 與 `CURSOR_STATE_DB` 指定。
 
 * * *
 
@@ -368,7 +368,7 @@ Cursor 本機資料不包含精確 Token 或官方帳務明細，因此 Token �
 3. 在左側選擇 Grok Build。
 4. 按右上角同步按鈕，或等待背景同步。
 
-Grok Build Session 可能只提供 context token snapshot，也可能包含 provider usage 與成本。看板會優先使用 provider usage/cost；只有 context snapshot 時，費用會依 `pricing.csv` 的 xAI API 價格估算，並在 Session 清單標示 `Context`，不代表 SuperGrok 或其他訂閱方案的週配額。
+Grok Build Session 可能只提供 context token snapshot，也可能包含 provider usage 與成本。看板會優先使用 provider usage/cost；只有 context snapshot 時，費用會依當時的 xAI API 官方價格估算，並在 Session 清單標示 `Context`，不代表 SuperGrok 或其他訂閱方案的週配額。
 
 * * *
 
@@ -431,7 +431,7 @@ Muse Code 會將 Session 依日期與 Session ID 分層保存為 `session.jsonl`
 3. 在左側選擇 Muse Code。
 4. 按右上角同步按鈕，或等待背景同步。
 
-Muse Code 的費用會依 Session 回報的模型與 `pricing.csv` 估算。若資料不在預設位置，可設定 `MUSE_DIR` 指向包含 `sessions` 的 Muse Code 資料目錄。
+Muse Code 的費用會依 Session 回報的模型與當時的官方價格計算。若資料不在預設位置，可設定 `MUSE_DIR` 指向包含 `sessions` 的 Muse Code 資料目錄。
 
 * * *
 
@@ -452,7 +452,7 @@ MiniMax Code 會將每個 Session 依年份、月份與日期分層保存，並�
 3. 在左側選擇 MiniMax Code。
 4. 按右上角同步按鈕，或等待背景同步。
 
-MiniMax Code 的本地日誌不提供費用欄位，因此本看板會依 Session 回報的 Token 數量，對照 `pricing.csv` 的模型單價估算費用。工作目錄與 Session 名稱會以唯讀方式讀取 MiniMax Code 執行期的 `runtime-state.sqlite` 取得，本專案不會寫入或修改該資料庫。若資料不在預設位置，可設定 `MCODE_DIR` 指向包含 `sessions` 的 MiniMax Code 資料目錄。
+MiniMax Code 的本地日誌不提供費用欄位，因此本看板會依 Session 回報的 Token 數量，以當時的官方公告價估算費用。工作目錄與 Session 名稱會以唯讀方式讀取 MiniMax Code 執行期的 `runtime-state.sqlite` 取得，本專案不會寫入或修改該資料庫。若資料不在預設位置，可設定 `MCODE_DIR` 指向包含 `sessions` 的 MiniMax Code 資料目錄。
 
 * * *
 
@@ -757,31 +757,31 @@ additional_sources:
 
 <a id="custom-model-pricing"></a>
 
-#### 自訂模型價格：pricing.csv 未收錄的模型
+#### 自訂模型價格
 
-在同一份 `config.yaml` 加入 `pricing.models`，即可為 `pricing.csv` 沒收錄的模型（本地模型、公司內部別名，例如 `duotify-dev`）指定單價，或聲明「等同某個既有模型」，避免出現 `計算成本失敗: ... 找不到可用的模型價格規則` 的警告。
+費用使用「用量發生當時」的官方公告價，之後的特價或漲價不會改到更早的費用。價格檔由本專案的 GitHub Actions 每天對照官方頁面後發布，看板每天下載一次；無法連線時繼續使用原本的價格。下載的是完整檔案，不會透露你使用了哪些模型。
+
+找不到官方價格的模型會標示為「未計價」，不會套用名稱相近的模型，也不會當成免費。可在同一份 `config.yaml` 的 `pricing.models` 指定單價，或聲明「等同某個既有模型」：
 
 ```yaml
 pricing:
   models:
-    # 1) 直接指定單價（每 1M tokens 的美金價格）
     qwen3-coder-local:
       input: 0.20
-      cache_input: 0.02   # 選填，預設 0
+      cache_input: 0.02
       output: 0.80
-    # 2) 等同既有模型的價格：沿用該模型的完整規則（含長上下文分段與快取寫入）
-    duotify-dev: 'GPT-5.5'
+    # 等同既有模型的價格：依用量時間使用該模型的官方價格
+    duotify-dev: gpt-5.5
 ```
 
-- **單價單位**：`input`、`cache_input`、`output` 皆為「每 1M tokens 的美金價格」。`input` 與 `output` 必填，可填 `0` 表示免費並同時消除警告。
-- **名稱比對忽略大小寫與符號**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev · low` 都會命中同一條設定；同時設定 `duotify` 與 `duotify-dev` 時，較長的鍵優先。
-- **別名優先於 pricing.csv**：別名會把模型名改寫成目標模型再計價，因此目標模型的長上下文分段與 Claude 快取寫入費率都一併沿用。別名採子字串比對（較長的鍵優先），可吸收 `:1017`、`-high`、` · low` 等裝飾後綴；請避免使用過短或過通用的別名，以免誤命中其他模型。
-- **同名覆寫**：自訂名稱與 `pricing.csv` 的模型相同時，自訂價格會整組取代該模型的所有分段規則。
-- **設定錯誤只警告不中斷**：格式錯誤或缺欄位的項目會略過並在日誌以 `⚠️` 提示，其餘有效項目照常生效，服務與看板不受影響。
+- **單價單位**：`input`、`cache_input`、`output` 皆為「每 1M tokens 的美金價格」。`input` 與 `output` 必填，可填 `0` 表示免費。
+- **名稱比對忽略大小寫與符號**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev-high`、`duotify-dev · low` 都會命中同一條設定。名稱必須完整，自訂 `gpt-5` 不會影響 `gpt-5.5` 或 `gpt-5-mini`。
+- **自訂價格優先於官方價格**：固定單價適用於該模型的所有時間。
+- **別名要寫完整的模型名稱**：例如 `gpt-5.5`，或加上付費平台 `github-copilot/mai-code-2`。可在「費用標準」畫面搜尋。
+- **設定錯誤只警告不中斷**：格式錯誤或缺欄位的項目會略過並在日誌以 `⚠️` 提示，其餘有效項目照常生效。
 - **檔名固定為 `config.yaml`**：`config.yml` 不會被讀取。
-- **不用重新啟動**：計價與「費用標準」表格每次查詢都會重新讀取設定，存檔後重新整理頁面即可。費用為讀取時計算，歷史資料也會自動套用新價格。
-- **顯示位置**：「費用標準」表格把自訂價格標示為 `config.yaml 自訂`、別名標示為 `config.yaml 別名`；啟動日誌也會列出實際載入的筆數與設定檔路徑。
-- **優先順序**：供應商回報的實際費用（`reported_cost_usd`）仍優先於這裡的估算價格。
+- **不用重新啟動**：存檔後重新整理頁面即可，歷史資料也會套用新的自訂價格。
+- **優先順序**：工具回報的實際費用（`reported_cost_usd`）優先。回報為 `0` 代表工具不知道價格，仍會以上述方式計價。
 
 
 > **看板沒有登入機制，只接受這台電腦的連線，同一區網的其他裝置連不進來。舊版設定的 `HOST=0.0.0.0` 會自動改成 `127.0.0.1`。要查看其他電腦的用量，請使用[多台電腦同步](#多台電腦同步sync)。**
@@ -1011,7 +1011,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/es94111/TokenUsageInsig
 
 - 單一平台可執行檔
 - `static/` 前端資產
-- `pricing.csv` 模型費用表
+- `pricing.csv` 舊版模型費用表（舊版的更新程式需要，目前不用於計價）
 - `shell/` 目錄下的 Status Line 與服務腳本
 - `scripts/` 目錄（含 `install.sh`、`install.ps1`、`get.sh`、`get.ps1`、`run-service.ps1`）
 - README、LICENSE 與 VERSION
@@ -1057,7 +1057,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Service
 - **格式與前端**：`cargo fmt --check`、`cargo clippy` 與 `npm test`，並確認各處版本號一致、`CHANGELOG.md` 有這個版本的內容。
 - **四個平台**：Linux x86_64、Intel macOS、Apple Silicon macOS 與 Windows x86_64。除了 Rust 測試與零警告 release 建置，也會實際執行安裝腳本（`install.sh` / `install.ps1`），再啟動安裝好的程式確認：
   - 服務會在指定埠號回應 `/api/<assistant>/pricing`
-  - 回應內容確實載入了套件內的 `pricing.csv`
+  - 回應內容確實包含官方價格
   - 全新的 `INSIGHTS_DIR` 會被建立並產生 SQLite 資料庫
 
 `get.sh` 與 `get.ps1` 也會在每次建置時先做語法檢查（`bash -n` 與 PowerShell AST 剖析），確保推送到 Release 的版本可以正常執行。
@@ -1236,7 +1236,8 @@ src/                 Rust 後端、API、SQLite 同步、價格與時間軸解�
 static/              前端 HTML、JavaScript、CSS 與圖片資產
 shell/               Bash/PowerShell Status Line collector 與 systemd 服務範本
 scripts/             Linux/macOS、Windows 安裝與 Windows smoke test
-pricing.csv          模型價格表，本地估算費用依此檔案載入
+prices/              官方價格檔，每天由 GitHub Actions 核對並發布
+pricing.csv          舊版模型價格表，只為相容舊版的更新程式而保留
 ```
 
 * * *

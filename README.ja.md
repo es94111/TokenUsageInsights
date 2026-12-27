@@ -96,7 +96,7 @@ Windows ではデフォルトで次のネイティブパスを使用します：
 - 日別・月別・年別の Token 統計
 - 「すべての Agent」合算ビュー：マシン上のすべての Coding Agent の Token 使用量と推定費用を集計し、Agent 別の比率と Agent 別に積み上げた日別・月別の推移を表示
 - 入力、出力、キャッシュ読み取り、キャッシュ書き込み、推論 Token の内訳
-- `pricing.csv` に基づくローカルコスト推定
+- 使用した時点の公式料金によるコスト計算（料金は毎日自動更新）
 - Session 数、リクエスト数、API 所要時間の統計
 - モデル使用量ランキング
 - ローカル `state.vscdb` の `agentKv` 記録から Cursor を具体的なモデルに帰属。 一意に照合できない場合は `Unknown Model` のまま表示
@@ -342,7 +342,7 @@ Cursor は会話と Agent の transcript をプロジェクトディレクトリ
 3. 左側で Cursor を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-Cursor のローカルデータには正確な Token 数や公式の請求明細が含まれないため、Token はテキスト内容から推定します。コストは `pricing.csv` に対応するモデルがある場合のみ推定され、公式請求額とは一致しません。デフォルト以外の場所には `CURSOR_DIR` と `CURSOR_STATE_DB` を使用できます。
+Cursor のローカルデータには正確な Token 数や公式の請求明細が含まれないため、Token はテキスト内容から推定します。コストは公式料金がある場合のみ計算され、公式請求額とは一致しません。デフォルト以外の場所には `CURSOR_DIR` と `CURSOR_STATE_DB` を使用できます。
 
 * * *
 
@@ -365,7 +365,7 @@ Grok Build が内部保存する Session stream を使用します。旧形式�
 3. 左側で Grok Build を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-Grok Build Session は context token snapshot だけを提供する場合も、provider usage とコストを含む場合もあります。ダッシュボードは provider usage/cost を優先します。context snapshot だけの場合は、`pricing.csv` の xAI API 価格でコストを推定し、Session 一覧に `Context` と表示します。これは SuperGrok や他のサブスクリプションプランの週間クォータを意味しません。
+Grok Build Session は context token snapshot だけを提供する場合も、provider usage とコストを含む場合もあります。ダッシュボードは provider usage/cost を優先します。context snapshot だけの場合は、その時点の xAI API 公式料金でコストを推定し、Session 一覧に `Context` と表示します。これは SuperGrok や他のサブスクリプションプランの週間クォータを意味しません。
 
 * * *
 
@@ -428,7 +428,7 @@ Muse Code は Session を日付と Session ID ごとの `session.jsonl` とし�
 3. 左側で Muse Code を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-Muse Code のコストは、Session が報告するモデルと `pricing.csv` から推定します。データがデフォルトの場所にない場合は、`MUSE_DIR` に `sessions` を含む Muse Code データディレクトリを指定します。
+Muse Code のコストは、Session が報告するモデルとその時点の公式料金から計算します。データがデフォルトの場所にない場合は、`MUSE_DIR` に `sessions` を含む Muse Code データディレクトリを指定します。
 
 * * *
 
@@ -449,7 +449,7 @@ MiniMax Code は各 Session を年、月、日の階層ディレクトリに保�
 3. 左側で MiniMax Code を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-MiniMax Code のローカルログには費用欄がないため、本ダッシュボードは Session が報告する Token 数から `pricing.csv` のモデル単価で費用を推定します。作業ディレクトリと Session 名は MiniMax Code 実行期の `runtime-state.sqlite` から読み取り専用で取得し、本プロジェクトはこのデータベースへ書き込みや変更を行いません。データがデフォルトの場所にない場合は、`MCODE_DIR` に `sessions` を含む MiniMax Code データディレクトリを指定します。
+MiniMax Code のローカルログには費用欄がないため、本ダッシュボードは Session が報告する Token 数とその時点の公式料金から費用を推定します。作業ディレクトリと Session 名は MiniMax Code 実行期の `runtime-state.sqlite` から読み取り専用で取得し、本プロジェクトはこのデータベースへ書き込みや変更を行いません。データがデフォルトの場所にない場合は、`MCODE_DIR` に `sessions` を含む MiniMax Code データディレクトリを指定します。
 
 * * *
 
@@ -663,32 +663,31 @@ Cursor の追加ルートには、その PC の `state.vscdb`（元は `User/glo
 
 <a id="custom-model-pricing"></a>
 
-#### カスタムモデル料金：pricing.csv に未収録のモデル
+#### カスタムモデル料金
 
-同じ `config.yaml` に `pricing.models` を追加すると、`pricing.csv` に未収録のモデル（ローカルモデルや社内別名 `duotify-dev` など）に単価を指定したり、既存モデルと同じ料金として扱ったりできます。`計算成本失敗: ... 找不到可用的模型價格規則` の警告も解消されます。
+費用には「使用した時点」の公式料金を使うため、後の割引や値上げで過去の費用が変わることはありません。本プロジェクトの GitHub Actions が毎日公式ページと照合して料金ファイルを公開し、ダッシュボードは 1 日 1 回ダウンロードします。接続できない場合は以前の料金を使い続けます。常にファイル全体をダウンロードするため、使用しているモデルが知られることはありません。
+
+公式料金が見つからないモデルは「料金未設定」と表示します。名前の似たモデルの料金を当てはめたり、無料として扱ったりはしません。同じ `config.yaml` の `pricing.models` で単価を指定するか、既存モデルと同じ料金として扱えます。
 
 ```yaml
 pricing:
   models:
-    # 1) 1M Token あたりの USD 単価を直接指定
     qwen3-coder-local:
       input: 0.20
-      cache_input: 0.02   # 任意、既定値は 0
+      cache_input: 0.02
       output: 0.80
-    # 2) 既存モデルと同じ料金：長文コンテキストの段階料金や
-    #    キャッシュ書き込み料金も含めてルールを継承
-    duotify-dev: 'GPT-5.5'
+    # 既存モデルと同じ料金：使用した時点の公式料金を適用
+    duotify-dev: gpt-5.5
 ```
 
-- **単位**：`input`、`cache_input`、`output` はすべて 1M Token あたりの USD です。`input` と `output` は必須で、`0` は無料を意味し警告も解消されます。
-- **名前の照合は大文字小文字と記号を無視**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev · low` は同じ設定に一致します。`duotify` と `duotify-dev` の両方を定義した場合は長いキーが優先されます。
-- **別名は pricing.csv より優先**：別名は料金計算の前にモデル名を書き換えるため、対象モデルの段階料金と Claude のキャッシュ書き込み料金もそのまま適用されます。別名は部分文字列で照合し（長いキーが優先）、`:1017`、`-high`、` · low` などの装飾が付いた名前にも一致します。短すぎる一般的な別名は他のモデルに誤って一致する可能性があるため避けてください。
-- **同名の上書き**：カスタム名が `pricing.csv` のモデルと一致する場合、そのモデルの段階ルールはまとめてカスタム料金に置き換わります。
-- **設定エラーは警告のみ**：書式エラーや項目不足の設定は `⚠️` のログを出してスキップし、残りの有効な設定はそのまま適用されます。サーバーとダッシュボードは停止しません。
+- **単位**：`input`、`cache_input`、`output` はすべて 1M Token あたりの USD です。`input` と `output` は必須で、`0` は無料を意味します。
+- **名前の照合は大文字小文字と記号を無視**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev-high`、`duotify-dev · low` は同じ設定に一致します。名前は完全に一致する必要があり、`gpt-5` の設定は `gpt-5.5` や `gpt-5-mini` に影響しません。
+- **カスタム料金は公式料金より優先**：固定単価はそのモデルのすべての期間に適用されます。
+- **別名には完全なモデル名を指定**：例えば `gpt-5.5`、または課金先を付けた `github-copilot/mai-code-2`。料金表の画面で検索できます。
+- **設定エラーは警告のみ**：書式エラーや項目不足の設定は `⚠️` のログを出してスキップし、残りの有効な設定はそのまま適用されます。
 - **ファイル名は `config.yaml` 固定**：`config.yml` は読み込まれません。
-- **再起動は不要**：料金計算と料金表はリクエストごとに設定を読み直すため、保存してページを再読み込みすれば反映されます。費用は読み取り時に計算されるので、過去のデータにも新しい料金が自動的に適用されます。
-- **表示場所**：料金表ではカスタム料金を `config.yaml 自訂`、別名を `config.yaml 別名` と表示し、起動ログには読み込んだ件数と設定ファイルのパスを出力します。
-- **優先順位**：プロバイダーが報告した実費（`reported_cost_usd`）は、ここで設定した推定料金より優先されます。
+- **再起動は不要**：保存してページを再読み込みすれば反映されます。過去のデータにも新しいカスタム料金が適用されます。
+- **優先順位**：ツールが報告した実費（`reported_cost_usd`）が優先されます。`0` はツールが料金を知らないことを意味するため、上記の方法で計算します。
 
 
 > **ダッシュボードにはログイン機能がないため、このコンピューターからの接続だけを受け付けます。同じネットワーク上の他のデバイスからは開けません。以前のインストールで設定された `HOST=0.0.0.0` は自動的に `127.0.0.1` に変更されます。**
@@ -908,7 +907,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/doggy8088/TokenUsageIns
 
 - 単一プラットフォーム用の実行ファイル
 - `static/` のフロントエンドアセット
-- モデル料金表 `pricing.csv`
+- 旧モデル料金表 `pricing.csv`（旧バージョンの更新機能に必要。現在は料金計算に使いません）
 - `shell/` の Status Line およびサービススクリプト
 - `scripts/` ディレクトリ（`install.sh`、`install.ps1`、`get.sh`、`get.ps1`、`run-service.ps1` を含む）
 - README、LICENSE、VERSION
@@ -952,7 +951,7 @@ Windows のインストール先とポートをカスタマイズ：
 `Release` workflow は各ビルドで Linux、macOS、Windows 上の対応するインストールスクリプト（`install.sh` / `install.ps1`）を実行し、インストール後に実行ファイルを起動して次を確認します：
 
 - 指定したポートでサービスが `/api/<assistant>/pricing` に応答する
-- 応答内容がパッケージ内の `pricing.csv` を実際に読み込んでいる
+- 応答内容に公式料金が含まれている
 - 新しい `INSIGHTS_DIR` が作成され、SQLite データベースが生成される
 
 `get.sh` と `get.ps1` も各ビルド前に構文チェック（`bash -n` と PowerShell AST 解析）を受け、Release に公開されるバージョンが正常に実行できることを保証します。
@@ -1126,7 +1125,8 @@ src/                 Rust 後端、API、SQLite 同步、價格與時間軸解�
 static/              前端 HTML、JavaScript、CSS 與圖片資產
 shell/               Bash/PowerShell Status Line collector 與 systemd 服務範本
 scripts/             Linux/macOS、Windows 安裝與 Windows smoke test
-pricing.csv          模型價格表，本地估算費用依此檔案載入
+prices/              官方價格檔，每天由 GitHub Actions 核對並發布
+pricing.csv          舊版模型價格表，只為相容舊版的更新程式而保留
 ```
 
 * * *

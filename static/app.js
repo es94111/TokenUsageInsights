@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=45';
+import i18n from './i18n.js?v=46';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -17,7 +17,8 @@ import {
   normalizeDeviceParam,
   resolveSelectedDevice,
   withDevice,
-} from './device-filter.js?v=2';
+} from './device-filter.js?v=3';
+import { filterPriceRows, formatUnitPrice, officialPriceRows, unpricedState } from './price-utils.js?v=1';
 import {
   buildSessionParentIndex,
   compareSessionRows,
@@ -378,7 +379,7 @@ const sessionChat = {
   preferences: Object.fromEntries(Object.keys(sessionChatOptions).map(key => [key, true])),
 };
 let availableDates = [];
-let pricingRules = [];
+let priceTable = null;
 
 // Session table sorting state
 let currentSessions = [];
@@ -1028,7 +1029,6 @@ function initApp() {
         updateAssistantScopeUI();
         
         updateLanguageUI();
-        fetchPricingRules();
 
         const colHeader = document.getElementById('col-assistant-header');
         if (colHeader) {
@@ -1591,7 +1591,6 @@ function initApp() {
   initSetupGuide();
 
   // 載入費用標準規則
-  fetchPricingRules();
   // 初始化費用標準 Modal 與事件
   initPricingModal();
 
@@ -1934,7 +1933,7 @@ function renderDeviceUsage(usage) {
       <span class="device-usage-name" title="${escapeHtml(row.name)}">${escapeHtml(row.name)}</span>
       <span class="device-usage-tokens">${escapeHtml(formatToken(row.tokens))}</span>
       <span class="device-usage-bar" aria-hidden="true"><span style="width: ${row.percent.toFixed(1)}%;"></span></span>
-      <span class="device-usage-detail">${escapeHtml(formatCost(row.cost))} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
+      <span class="device-usage-detail">${costMarkup(row.cost, row.unpriced)} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
       ${row.staleSince ? `<span class="device-usage-detail is-stale">${escapeHtml(t('device_last_published').replace('{time}', formatSyncTime(row.staleSince)))}</span>` : ''}
     </li>
   `).join('');
@@ -2366,7 +2365,6 @@ function activateAssistantWithoutReload(assistant) {
   setCookie('selected_agent', currentAssistant);
   updateUrlParams();
   updateLanguageUI();
-  fetchPricingRules();
 }
 
 async function executePendingUsageImport() {
@@ -2909,7 +2907,7 @@ function getAgentColor(assistant) {
 }
 
 function createAgentShareRow(assistant) {
-  return { assistant, sessions: 0, input: 0, output: 0, cache: 0, tokens: 0, cost: 0 };
+  return { assistant, sessions: 0, input: 0, output: 0, cache: 0, tokens: 0, cost: 0, unpriced: 0 };
 }
 
 function sortAgentShareRows(rows) {
@@ -2933,6 +2931,7 @@ function buildAgentShareRowsFromSessions(sessions) {
     row.cache += Number(session.total_cache_read_tokens) || 0;
     row.tokens += Number(session.total_tokens) || 0;
     row.cost += Number(session.cost_usd) || 0;
+    row.unpriced += Number(session.unpriced_tokens) || 0;
   });
   return sortAgentShareRows([...rows.values()]);
 }
@@ -2948,6 +2947,7 @@ function buildAgentShareRowsFromBreakdown(agentBreakdown) {
     cache: Number(usage?.total_cache_read_tokens) || 0,
     tokens: Number(usage?.total_tokens) || 0,
     cost: Number(usage?.total_cost_usd) || 0,
+    unpriced: Number(usage?.unpriced_tokens) || 0,
   })));
 }
 
@@ -3030,7 +3030,7 @@ function renderAgentShareSection(viewKey, rows) {
   const tfoot = document.getElementById(`${viewKey}-agent-share-foot`);
   const countEl = document.getElementById(`${viewKey}-agent-share-count`);
   const totals = rows.reduce((sum, row) => {
-    ['sessions', 'input', 'output', 'cache', 'tokens', 'cost'].forEach(key => {
+    ['sessions', 'input', 'output', 'cache', 'tokens', 'cost', 'unpriced'].forEach(key => {
       sum[key] += row[key];
     });
     return sum;
@@ -3064,7 +3064,7 @@ function renderAgentShareSection(viewKey, rows) {
         <td class="numeric">${formatToken(row.cache)}</td>
         <td class="numeric agent-share-strong">${formatToken(row.tokens)}</td>
         <td>${renderAgentShareMeter(row.tokens, totals.tokens, color)}</td>
-        <td class="numeric agent-share-cost">${formatCost(row.cost)}</td>
+        <td class="numeric agent-share-cost">${costMarkup(row.cost, row.unpriced)}</td>
         <td>${renderAgentShareMeter(row.cost, totals.cost, color)}</td>
       </tr>`;
   }).join('');
@@ -3078,7 +3078,7 @@ function renderAgentShareSection(viewKey, rows) {
       <td class="numeric">${formatToken(totals.cache)}</td>
       <td class="numeric agent-share-strong">${formatToken(totals.tokens)}</td>
       <td></td>
-      <td class="numeric agent-share-cost">${formatCost(totals.cost)}</td>
+      <td class="numeric agent-share-cost">${costMarkup(totals.cost, totals.unpriced)}</td>
       <td></td>
     </tr>`;
 }
@@ -3328,6 +3328,8 @@ function renderDashboard(data) {
     renderMetricValue('stat-output-tokens', s => s.total_output_tokens, formatToken, sessions, activeAgents);
     renderMetricValue('stat-total-cost', s => s.cost_usd || 0, formatCost, sessions, activeAgents);
   }
+
+  renderCostNote('stat-cost-note', summary);
 
   const statInputReasoning = document.getElementById('stat-input-reasoning');
   const statInputLabel = document.getElementById('stat-input-label');
@@ -4600,6 +4602,7 @@ function summarizeDailySessions(sessions) {
     total_duration_ms: sum('duration_ms'),
     total_requests: sum('total_requests'),
     total_cost_usd: sum('cost_usd'),
+    unpriced_tokens: sum('unpriced_tokens'),
   };
 }
 
@@ -5144,7 +5147,7 @@ function renderSessionTable(sessions) {
       <td style="color: #aeb9c8;">${formatToken(s.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(s.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(s.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--accent-cyan);">${formatCost(s.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--accent-cyan);">${costMarkup(s.cost_usd, s.unpriced_tokens)}</td>
       <td>${formatDuration(s.duration_ms)}</td>
       <td style="color: var(--text-secondary);">${timeFormatted}</td>
       <td class="session-cwd-column">
@@ -5423,7 +5426,7 @@ function updateSessionChatSummary(session, metadata) {
     cache: formatToken(metadata?.total_cache_read_tokens || session.total_cache_read_tokens || 0),
     tokens: formatToken(metadata?.total_tokens || session.total_tokens || 0),
     compaction: metadata ? formatNumber(metadata.compaction_count ?? 0) : '-',
-    cost: formatCost(session.cost_usd),
+    cost: unpricedState(session.cost_usd, session.unpriced_tokens) === 'all' ? t('unpriced') : formatCost(session.cost_usd),
   };
 
   for (const [key, value] of Object.entries(values)) {
@@ -6120,6 +6123,7 @@ function renderYearlyDashboard(data) {
   const isMulti = activeAgents.length > 1;
   const yearlyInputTokens = summary.total_input_tokens || 0;
 
+  renderCostNote('yearly-stat-cost-note', summary);
   if (!isMulti) {
     const totalTokensEl = document.getElementById('yearly-stat-total-tokens');
     const inputTokensEl = document.getElementById('yearly-stat-input-tokens');
@@ -6427,7 +6431,7 @@ function renderYearlyProjectsTable(projects) {
         ${formatToken(p.total_tokens)}
         ${p.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(p.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${formatCost(p.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -6611,7 +6615,7 @@ function appendModelSummaryRows(tbody, models, period) {
         ${formatToken(model.total_tokens)}
         ${model.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(model.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${formatCost(model.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(model.cost_usd, model.unpriced_tokens)}</td>
     `;
 
     const detailsRow = document.createElement('tr');
@@ -6685,6 +6689,7 @@ function appendModelSummaryRows(tbody, models, period) {
           total_reasoning_tokens:
             session.session_total_reasoning_tokens ?? session.total_reasoning_tokens,
           cost_usd: session.session_cost_usd ?? session.cost_usd,
+          unpriced_tokens: session.session_unpriced_tokens ?? session.unpriced_tokens,
         }, sessionButton);
       }
     });
@@ -6755,7 +6760,7 @@ function renderYearlyMonthlySummaryTable(monthlyBreakdown) {
       <td style="color: #aeb9c8;">${formatToken(entry.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(entry.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(entry.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${formatCost(entry.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -7126,6 +7131,8 @@ function renderMonthlyDashboard(data) {
     renderMonthlyMetricValue('monthly-stat-total-cost', a => a.total_cost_usd, formatCost, agent_breakdown, activeAgents);
   }
 
+  renderCostNote('monthly-stat-cost-note', summary);
+
   const statInputPct = document.getElementById('monthly-stat-input-pct');
   const statCacheInputPct = document.getElementById('monthly-stat-cache-input-pct');
   const statOutputPct = document.getElementById('monthly-stat-output-pct');
@@ -7372,7 +7379,7 @@ function renderMonthlyProjectsTable(projects) {
         ${formatToken(p.total_tokens)}
         ${p.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(p.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${formatCost(p.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -7434,7 +7441,7 @@ function renderMonthlyDailySummaryTable(dailyBreakdown) {
       <td style="color: #aeb9c8;">${formatToken(entry.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(entry.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(entry.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${formatCost(entry.cost_usd || 0)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -8055,18 +8062,15 @@ function switchToDailyDate(date) {
 // =========================================================================
 // Pricing Rules & Modal Logic
 // =========================================================================
-async function fetchPricingRules() {
+async function fetchPriceTable() {
   try {
-    const res = await fetch(`/api/${currentAssistant}/pricing`);
-    if (res.ok) {
-      pricingRules = await res.json();
-      console.log('Loaded pricing rules:', pricingRules);
-    } else {
-      console.error('Failed to fetch pricing rules');
-    }
+    const res = await fetch('/api/all/pricing');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    priceTable = await res.json();
   } catch (err) {
-    console.error('Error fetching pricing rules:', err);
+    console.error('Error fetching the price table:', err);
   }
+  renderPriceTable();
 }
 
 function initPricingModal() {
@@ -8077,6 +8081,7 @@ function initPricingModal() {
   if (pricingBtn && modalOverlay) {
     pricingBtn.addEventListener('click', openPricingModal);
   }
+  document.getElementById('pricing-search')?.addEventListener('input', renderPriceTable);
 
   if (closeBtn && modalOverlay) {
     closeBtn.addEventListener('click', closePricingModal);
@@ -8099,7 +8104,7 @@ function openPricingModal() {
   const modal = document.getElementById('pricing-modal');
   if (modal) {
     modal.classList.add('active');
-    renderPricingModalTable();
+    fetchPriceTable();
   }
 }
 
@@ -8110,30 +8115,87 @@ function closePricingModal() {
   }
 }
 
-function renderPricingModalTable() {
+function renderPriceTable() {
   const tbody = document.getElementById('pricing-table-body');
-  if (!tbody) return;
-  tbody.innerHTML = '';
-
-  if (!pricingRules || pricingRules.length === 0) {
-    tbody.innerHTML = `<tr><td colspan="7" class="placeholder-text">${escapeHtml(t('pricing_loading'))}</td></tr>`;
+  const status = document.getElementById('pricing-status');
+  if (!tbody || !status) return;
+  if (!priceTable) {
+    tbody.innerHTML = `<tr><td colspan="5" class="placeholder-text">${escapeHtml(t('pricing_loading'))}</td></tr>`;
     return;
   }
 
-  pricingRules.forEach(r => {
-    const tr = document.createElement('tr');
-    tr.style.cursor = 'default';
-    tr.innerHTML = `
-      <td style="font-weight: 600;"><span class="badge highlight">${escapeHtml(r.model_name)}</span></td>
-      <td>${escapeHtml(r.deployment_type)}</td>
-      <td>${escapeHtml(r.unit)}</td>
-      <td style="color: var(--accent-cyan); font-weight: 600;">$${r.input_price.toFixed(2)}</td>
-      <td style="color: #34d399; font-weight: 600;">$${r.cache_input_price.toFixed(2)}</td>
-      <td style="color: #aeb9c8; font-weight: 600;">$${r.output_price.toFixed(2)}</td>
-      <td style="color: var(--text-secondary);">${escapeHtml(r.batch_api_price)}</td>
-    `;
-    tbody.appendChild(tr);
+  const { own, update, book } = priceTable;
+  const day = time => (time ? formatDateTime(new Date(time)).slice(0, 16) : '');
+  const lines = [t('pricing_checked').replace('{time}', day(book.generated_at))];
+  if (update.error) lines.push(t('pricing_update_failed').replace('{reason}', update.error));
+  lines.push(...own.warnings);
+  status.innerHTML = lines
+    .map((line, index) => `<div class="${index ? 'is-warning' : ''}">${escapeHtml(line)}</div>`)
+    .join('');
+
+  const prices = rate => ['input', 'cache_read', 'output']
+    .map(field => `<td class="numeric">${escapeHtml(formatUnitPrice(rate?.[field]))}</td>`)
+    .join('');
+  const ownRows = own.models.map(({ name, price }) => ({
+    key: name,
+    html: `
+      <tr>
+        <td><span class="badge highlight">${escapeHtml(name)}</span></td>
+        ${price.fixed
+          ? prices({ ...price.fixed, cache_read: price.fixed.cache_input })
+          : `<td colspan="3">${escapeHtml(t('pricing_same_as').replace('{model}', price.same_as))}</td>`}
+        <td>${escapeHtml(t('pricing_own'))}</td>
+      </tr>`,
+  }));
+  const describe = rate => [
+    rate.mode === 'fast' ? 'Fast' : '',
+    rate.min_prompt_tokens ? t('pricing_long_prompt').replace('{tokens}', formatNumber(rate.min_prompt_tokens)) : '',
+    rate.weekday_hours_utc ? t('pricing_peak').replace('{hours}', rate.weekday_hours_utc.map(([a, b]) => `${a}–${b}`).join(', ')) : '',
+  ].filter(Boolean).join(' · ') || t('pricing_standard');
+  const officialRows = officialPriceRows(book).map(row => {
+    const note = row.next
+      ? t('pricing_next').replace('{time}', day(row.next.from))
+      : row.changes ? t('pricing_changes').replace('{count}', row.changes) : t('pricing_details');
+    const history = row.periods.map(period => `
+      <div class="price-period${period.active ? ' is-active' : ''}">
+        <strong>${escapeHtml(period.from ? t('pricing_since').replace('{time}', day(period.from)) : t('pricing_from_launch'))}</strong>
+        ${period.rates.map(rate => `<div>${escapeHtml(describe(rate))}: ${escapeHtml([rate.input, rate.cache_read, rate.output].map(formatUnitPrice).join(' / '))}</div>`).join('')}
+        ${period.source ? `<div class="price-source">${escapeHtml(period.source)}</div>` : ''}
+      </div>`).join('');
+    return {
+      key: row.key,
+      html: `
+        <tr>
+          <td><strong>${escapeHtml(row.model)}</strong><div class="price-source">${escapeHtml(row.platform)}</div></td>
+          ${prices(row.current)}
+          <td><details><summary>${escapeHtml(note)}</summary>${history}</details></td>
+        </tr>`,
+    };
   });
+
+  const query = document.getElementById('pricing-search')?.value || '';
+  tbody.innerHTML = filterPriceRows([...ownRows, ...officialRows], query).map(row => row.html).join('')
+    || `<tr><td colspan="5" class="placeholder-text">${escapeHtml(t('pricing_no_match'))}</td></tr>`;
+}
+
+// 沒有官方價格的用量顯示為未計價，不可以看起來像免費。
+function costMarkup(cost, unpricedTokens) {
+  const state = unpricedState(cost, unpricedTokens);
+  if (state === 'none') return escapeHtml(formatCost(cost || 0));
+  const hint = escapeHtml(t('unpriced_hint').replace('{tokens}', formatToken(unpricedTokens)));
+  return state === 'all'
+    ? `<span class="unpriced" title="${hint}">${escapeHtml(t('unpriced'))}</span>`
+    : `${escapeHtml(formatCost(cost))}<span class="unpriced" title="${hint}"> +${escapeHtml(t('unpriced'))}</span>`;
+}
+
+function renderCostNote(elementId, summary) {
+  const element = document.getElementById(elementId);
+  if (!element) return;
+  const notes = [];
+  if (summary.unpriced_tokens > 0) notes.push(t('unpriced_note').replace('{tokens}', formatToken(summary.unpriced_tokens)));
+  if (summary.estimated_cost_usd > 0) notes.push(t('estimated_note').replace('{cost}', formatCost(summary.estimated_cost_usd)));
+  element.textContent = notes.join(' · ');
+  element.title = notes.length ? t('cost_note_hint') : '';
 }
 
 function formatCost(cost) {

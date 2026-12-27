@@ -433,19 +433,9 @@ mod tests {
             Some("muse-spark-1.3-contributor")
         );
 
-        let rules = crate::pricing::load_prepared_pricing_rules();
-        let tokens = entries[0].tokens.as_ref().unwrap();
-        let cost = rules
-            .calculate_usage_cost(
-                entries[0].model.as_deref(),
-                tokens.input,
-                tokens.output,
-                tokens.cache_read.unwrap_or(0),
-                0,
-                0,
-            )
-            .expect("cost calculation should succeed for muse-spark-1.3-contributor");
-        assert!((cost - 0.000316).abs() < 1e-12);
+        let pricing = crate::pricing::Pricing::with_prices(crate::prices::PriceBook::bundled());
+        let session = crate::reporting::summarize_session_usage(&pricing, "muse", &entries);
+        assert!((session.usage.cost_usd - 0.000316).abs() < 1e-12);
     }
 
     #[test]

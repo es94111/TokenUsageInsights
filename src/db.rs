@@ -11754,18 +11754,22 @@ mod tests {
         assert_eq!(imported_model, "Gemini 4 Hydrogen");
         assert_eq!(imported_model_id.as_deref(), Some("Gemini 4 Hydrogen"));
 
-        let pricing = crate::pricing::load_prepared_pricing_rules();
-        let orch_cost = pricing
-            .calculate_usage_cost(Some(&orch_model), 1_000_000, 1_000_000, 1_000_000, 0, 0)
-            .unwrap();
-        let worker_cost = pricing
-            .calculate_usage_cost(Some(&worker_model), 1_000_000, 1_000_000, 1_000_000, 0, 0)
-            .unwrap();
-        assert!((orch_cost - 24.20).abs() < 1e-6, "orch_cost={orch_cost}");
-        assert!(
-            (worker_cost - 9.075).abs() < 1e-6,
-            "worker_cost={worker_cost}"
-        );
+        let pricing = crate::pricing::Pricing::with_prices(crate::prices::PriceBook::bundled());
+        for (model, expected) in [(&orch_model, 24.20), (&worker_model, 9.075)] {
+            let cost = pricing.cost(&crate::prices::Usage {
+                agent: "antigravity",
+                model,
+                at: "2026-12-27T00:00:00Z".parse().unwrap(),
+                tokens: crate::prices::Tokens {
+                    input: 1_000_000,
+                    output: 1_000_000,
+                    cache_read: 1_000_000,
+                    ..Default::default()
+                },
+                merged: false,
+            });
+            assert!((cost.unwrap().usd - expected).abs() < 1e-6, "{model}");
+        }
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -141,6 +141,17 @@ pub fn current() -> Arc<PriceIndex> {
 }
 
 impl PriceBook {
+    #[cfg(test)]
+    pub(crate) fn empty() -> Self {
+        Self {
+            schema: SCHEMA,
+            revision: 0,
+            generated_at: DateTime::UNIX_EPOCH,
+            models: BTreeMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
     pub fn bundled() -> Self {
         Self::parse(BUNDLED.as_bytes()).expect("隨程式發行的價格檔必須正確")
     }

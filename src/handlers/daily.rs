@@ -767,7 +767,6 @@ pub async fn get_session_details(
 mod tests {
     use super::*;
     use crate::db::{UsageDayExportRecord, UsageDayRecordWithAssistant};
-    use crate::pricing::PricingRule;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
     use std::{collections::HashMap, fs};
@@ -1025,7 +1024,7 @@ mod tests {
         .unwrap();
 
         let entries = crate::db::get_usage_entries_by_date(&conn, "2026-07-20", "copilot").unwrap();
-        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
+        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(""));
 
         assert_eq!(
             sessions.len(),
@@ -1086,7 +1085,7 @@ mod tests {
 
         let entries =
             crate::db::get_usage_entries_by_date(&conn, "2026-07-20", "antigravity").unwrap();
-        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
+        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(""));
 
         assert_eq!(
             sessions.len(),
@@ -1136,7 +1135,7 @@ mod tests {
         ];
 
         let (summary, sessions, raw_entries, _) =
-            aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
+            aggregate_usage_details(&entries, &Pricing::only(""));
 
         assert_eq!(summary.total_sessions, 2);
         assert_eq!(sessions.len(), 2);
@@ -1243,23 +1242,9 @@ mod tests {
                 "copilot",
             ),
         ];
-        let rules = [
-            PricingRule {
-                model_name: "gpt-5".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.1,
-                output_price: 2.0,
-            },
-            PricingRule {
-                model_name: "gpt-5-mini".to_string(),
-                input_price: 0.5,
-                cache_input_price: 0.05,
-                output_price: 1.0,
-            },
-        ];
+        let rules = Pricing::only("gpt-5: {input: 1, cache_input: 0.1, output: 2}, gpt-5-mini: {input: 0.5, cache_input: 0.05, output: 1}");
 
-        let (summary, sessions, _, models) =
-            aggregate_usage_details(&entries_with_type, &Pricing::only(rules.into()));
+        let (summary, sessions, _, models) = aggregate_usage_details(&entries_with_type, &rules);
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
         assert_eq!(models.len(), 2);
@@ -1343,35 +1328,16 @@ mod tests {
                 "antigravity",
             ),
         ];
-        let rules = [
-            PricingRule {
-                model_name: "gemini-2.5-pro".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.1,
-                output_price: 2.0,
-            },
-            PricingRule {
-                model_name: "gemini-2.5-flash".to_string(),
-                input_price: 0.5,
-                cache_input_price: 0.05,
-                output_price: 1.0,
-            },
-        ];
+        let rules = Pricing::only("gemini-2.5-pro: {input: 1, cache_input: 0.1, output: 2}, gemini-2.5-flash: {input: 0.5, cache_input: 0.05, output: 1}");
 
-        let (summary, sessions, _, _) =
-            aggregate_usage_details(&entries_with_type, &Pricing::only(rules.into()));
+        let (summary, sessions, _, _) = aggregate_usage_details(&entries_with_type, &rules);
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
     }
 
     #[test]
     fn day_summary_uses_last_real_cumulative_legacy_entry() {
-        let rules = [PricingRule {
-            model_name: "test-model".to_string(),
-            input_price: 1.0,
-            cache_input_price: 0.1,
-            output_price: 2.0,
-        }];
+        let rules = Pricing::only("test-model: {input: 1, cache_input: 0.1, output: 2}");
         let entries = vec![
             legacy_usage_entry(
                 1,
@@ -1416,8 +1382,7 @@ mod tests {
                 },
             ),
         ];
-        let session_usage =
-            summarize_session_usage(&Pricing::only(rules.into()), "claude", &entries);
+        let session_usage = summarize_session_usage(&rules, "claude", &entries);
         let mut summary = DaySummary::default();
 
         summary.add_usage(&session_usage.usage);

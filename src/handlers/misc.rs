@@ -48,7 +48,7 @@ pub struct UsageDayImportRequest {
     pub records: Vec<UsageDayExportRecord>,
 }
 
-/// API 7: 獲取模型價格清單 ( pricing.csv 資訊)
+/// API 7: 官方價格、自訂價格與更新狀態
 pub async fn get_pricing(Path(assistant): Path<String>) -> impl IntoResponse {
     let assistant = normalize_assistant_name(&assistant);
     if !is_supported_assistant_scope(&assistant) {
@@ -59,8 +59,8 @@ pub async fn get_pricing(Path(assistant): Path<String>) -> impl IntoResponse {
             .into_response();
     }
 
-    match tokio::task::spawn_blocking(crate::pricing::load_pricing_table_entries).await {
-        Ok(entries) => Json(entries).into_response(),
+    match tokio::task::spawn_blocking(crate::pricing::price_table).await {
+        Ok(table) => Json(table).into_response(),
         Err(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": "執行緒執行失敗" })),

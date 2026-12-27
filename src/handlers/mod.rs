@@ -161,6 +161,7 @@ pub struct MonthlyDailyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }
 
@@ -187,6 +188,7 @@ pub struct ModelSessionDetail {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub session_model: String,
     pub session_total_tokens: u64,
     pub session_total_input_tokens: u64,
@@ -195,6 +197,7 @@ pub struct ModelSessionDetail {
     pub session_total_cache_write_tokens: u64,
     pub session_total_reasoning_tokens: u64,
     pub session_cost_usd: f64,
+    pub session_unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
@@ -230,6 +233,7 @@ pub struct YearlyMonthlyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }
 

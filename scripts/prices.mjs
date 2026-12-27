@@ -66,14 +66,21 @@ const parsePlainTable = (heading) => (md) => parseTableProvider(
   heading,
 );
 
+// `Threshold (input tokens)` 不是價格欄，註腳編號也不是名稱的一部分。
+export const parseCopilotPage = (md) => parsePlainTable('## Pricing tables')(
+  md.replaceAll('(input tokens)', '').replace(/\[\^[^\]]+\]/g, ''),
+);
+
+const ANTHROPIC_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const OFFICIAL = {
-  anthropic: ['https://platform.claude.com/docs/en/about-claude/pricing.md', (md) => parseTableProvider(md, '## Model pricing')],
+  anthropic: [ANTHROPIC_PAGE, (md) => parseTableProvider(md, '## Model pricing')],
   openai: ['https://developers.openai.com/api/docs/pricing.md', (md) => parseTableProvider(md, '### Standard pricing data')],
   google: ['https://aistudio.google.com/docs/pricing.md', parseGooglePage],
   minimax: ['https://platform.minimax.io/docs/guides/pricing-paygo.md', parsePlainTable('### Official Models')],
   'ollama-cloud': ['https://ollama.com/pricing', parseOllamaPage],
   zai: ['https://docs.z.ai/guides/overview/pricing.md', parsePlainTable('## Models')],
   xai: ['https://docs.x.ai/developers/models.md', (md) => parseTableProvider(md, '### Text API Pricing')],
+  'github-copilot': ['https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.md', parseCopilotPage],
 };
 
 const OPERATORS = {
@@ -316,6 +323,25 @@ export function confirmer(official, litellm) {
   };
 }
 
+// models.dev 有時漏列 Fast Mode。官方頁面只列輸入與輸出，快取價格依相同倍率計算。
+export function addFastMode(feed, anthropicPage) {
+  for (const { name, input, output } of parseTableProvider(anthropicPage, '### Fast mode pricing').values()) {
+    const rates = feed[`anthropic/${plainName(name)}`]?.current;
+    if (!rates || rates.some((rate) => rate.mode === 'fast')) continue;
+    const base = baseRate(rates);
+    const factor = input.now / base.input;
+    if (Math.abs(base.output * factor - output.now) > 1e-9) continue;
+    const scale = (price) => Math.round(price * factor * 1e6) / 1e6;
+    rates.push({
+      mode: 'fast', input: input.now, output: output.now,
+      ...(base.cache_read !== undefined && { cache_read: scale(base.cache_read) }),
+      ...(base.cache_write && {
+        cache_write: Object.fromEntries(Object.entries(base.cache_write).map(([kept, price]) => [kept, scale(price)])),
+      }),
+    });
+  }
+}
+
 async function download(url) {
   const response = await fetch(url, { signal: AbortSignal.timeout(60_000) });
   if (!response.ok) throw new Error(`HTTP ${response.status}: ${url}`);
@@ -337,7 +363,9 @@ export async function loadSources(now, errors = []) {
   }
   const official = {};
   for (const [platform, [url, parse]] of Object.entries(OFFICIAL)) {
-    official[platform] = parse(await download(url));
+    const page = await download(url);
+    official[platform] = parse(page);
+    if (url === ANTHROPIC_PAGE) addFastMode(feed, page);
     // 頁面改版後解析不到價格時必須失敗，不能默默改用其他來源。
     if (official[platform].size < 3) throw new Error(`解析不到 ${platform} 的官方價格: ${url}`);
   }

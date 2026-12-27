@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { confirmer, expand, pacificMidnight, parseGooglePage, parseOllamaPage, serialize, update } from '../scripts/prices.mjs';
+import { addFastMode, confirmer, expand, pacificMidnight, parseCopilotPage, parseGooglePage, parseOllamaPage, serialize, update } from '../scripts/prices.mjs';
 
 const NOW = Date.parse('2026-12-20T12:00:00Z');
 const YESTERDAY = '2026-12-19T12:00:00Z';
@@ -127,6 +127,48 @@ test('the official page wins over other sources', () => {
   assert.equal(confirm('anthropic/claude-opus-5-6', flat(5, 25)), null);
   assert.equal(confirm('anthropic/claude-old', flat(3, 15)), 'LiteLLM');
   assert.equal(confirm('anthropic/claude-new', flat(3, 15)), null);
+});
+
+test('fast mode comes from the official page when the feed leaves it out', () => {
+  const page = `### Fast mode pricing
+
+| Model | Input | Output |
+| ----- | ----- | ----- |
+| Claude Opus 5.6 | $8 USD / MTok | $40 USD / MTok |
+| Claude Opus 5.5 | $9 USD / MTok | $45 USD / MTok |
+`;
+  const base = { input: 4, output: 20, cache_read: 0.2, cache_write: { '5m': 5, '1h': 8 } };
+  const listed = [base, { mode: 'fast', input: 8, output: 40 }];
+  const feed = { 'anthropic/claude-opus-5-6': offer([base]), 'anthropic/claude-opus-5-5': offer(structuredClone(listed)) };
+  addFastMode(feed, page);
+  assert.deepEqual(feed['anthropic/claude-opus-5-6'].current, [
+    base, { mode: 'fast', input: 8, output: 40, cache_read: 0.4, cache_write: { '5m': 10, '1h': 16 } },
+  ]);
+  assert.deepEqual(feed['anthropic/claude-opus-5-5'].current, listed);
+});
+
+test('the Copilot page confirms prices despite thresholds, spacer rows and footnotes', () => {
+  const official = { 'github-copilot': parseCopilotPage(`## Pricing tables
+
+### OpenAI
+
+| Model       | Tier         | Threshold (input tokens) | Input | Cached input | Cache write | Output |
+| ----------- | ------------ | ------------------------ | ----: | -----------: | ----------: | -----: |
+|             |              |                          |       |              |             |        |
+| GPT-6.2 Sol | Default      | ≤ 272K                   | $2.00 |        $0.10 |       $2.50 | $10.00 |
+|             |              |                          |       |              |             |        |
+| GPT-6.2 Sol | Long context | > 272K                   | $4.00 |        $0.20 |       $5.00 | $15.00 |
+
+### Microsoft
+
+| Model                         | Input | Cached input | Output |
+| ----------------------------- | ----: | -----------: | -----: |
+| MAI Code 2[^mai-code-2-promo] | $0.50 |       $0.025 |  $2.50 |
+`) };
+  const confirm = confirmer(official, {});
+  assert.equal(confirm('github-copilot/gpt-6.2-sol', flat(2, 10, 0.1)), '官方頁面');
+  assert.equal(confirm('github-copilot/gpt-6.2-sol', flat(4, 15, 0.2)), null);
+  assert.equal(confirm('github-copilot/mai-code-2', flat(0.5, 2.5, 0.025)), '官方頁面');
 });
 
 test('announcement dates mean midnight in Pacific time', () => {

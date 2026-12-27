@@ -115,6 +115,7 @@ pub struct MonthlyProjectSummary {
     pub sessions_count: usize,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -138,6 +139,7 @@ pub struct AgentBreakdown {
     pub total_cache_read_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub total_cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub total_sessions: usize,
 }
 
@@ -554,7 +556,12 @@ fn record_usage(
     let mut usage = UsageAggregation::default();
     add_tokens(&mut usage, tokens);
 
-    let reported = entry.cost.as_ref().and_then(|cost| cost.reported_cost_usd);
+    // 工具不知道價格時會寫 0（例如 Pi 的自訂供應商），不代表免費。
+    let reported = entry
+        .cost
+        .as_ref()
+        .and_then(|cost| cost.reported_cost_usd)
+        .filter(|usd| *usd > 0.0);
     let at = DateTime::parse_from_rfc3339(entry.timestamp.trim());
     let cost = match reported {
         Some(usd) => Ok(Cost {
@@ -775,6 +782,7 @@ struct ProjectUsageAggregation {
     sessions_count: usize,
     total_tokens: u64,
     cost_usd: f64,
+    unpriced_tokens: u64,
 }
 
 /// 一次算完整份報表，每一列只計價一次，所以各區段加總必定等於總計。
@@ -839,6 +847,7 @@ pub(crate) fn build_period_report(
         project.sessions_count += 1;
         project.total_tokens += session.usage.total_tokens;
         project.cost_usd += session.usage.cost_usd;
+        project.unpriced_tokens += session.usage.unpriced_tokens;
 
         let agent = agent_breakdown.entry(assistant.clone()).or_default();
         agent.total_tokens += session.usage.total_tokens;
@@ -847,6 +856,7 @@ pub(crate) fn build_period_report(
         agent.total_cache_read_tokens += session.usage.cache_read_tokens;
         agent.total_reasoning_tokens += session.usage.reasoning_tokens;
         agent.total_cost_usd += session.usage.cost_usd;
+        agent.unpriced_tokens += session.usage.unpriced_tokens;
         agent.total_sessions += 1;
         sessions.push(session);
     }
@@ -867,6 +877,7 @@ pub(crate) fn build_period_report(
             sessions_count: stats.sessions_count,
             total_tokens: stats.total_tokens,
             cost_usd: stats.cost_usd,
+            unpriced_tokens: stats.unpriced_tokens,
         })
         .collect::<Vec<_>>();
     projects.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
@@ -921,10 +932,7 @@ pub(crate) fn handler_test_runtime() -> tokio::runtime::Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        db::{CostStats, TokenStats},
-        pricing::PricingRule,
-    };
+    use crate::db::{CostStats, TokenStats};
 
     fn token_stats(input: u64, output: u64, cache_read: u64) -> TokenStats {
         TokenStats {
@@ -1873,7 +1881,7 @@ mod tests {
             },
         ];
 
-        let report = build_period_report(&entries, str::to_string, &Pricing::only(Vec::new()));
+        let report = build_period_report(&entries, str::to_string, &Pricing::only(""));
 
         assert_eq!(report.summary.total_sessions, 2);
         assert_eq!(report.breakdown[0].sessions_count, 2);
@@ -1910,12 +1918,7 @@ mod tests {
         let report = build_period_report(
             &entries,
             str::to_string,
-            &Pricing::only(vec![PricingRule {
-                model_name: "gpt-5".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.0,
-                output_price: 0.0,
-            }]),
+            &Pricing::only("gpt-5: {input: 1, cache_input: 0, output: 0}"),
         );
 
         assert_eq!(report.summary.total_sessions, 3);
@@ -1989,12 +1992,7 @@ mod tests {
         let report = build_period_report(
             &entries,
             |date| date[..7].to_string(),
-            &Pricing::only(vec![PricingRule {
-                model_name: "gpt-5".to_string(),
-                input_price: 0.0,
-                cache_input_price: 0.0,
-                output_price: 0.0,
-            }]),
+            &Pricing::only("gpt-5: {input: 0, cache_input: 0, output: 0}"),
         );
 
         assert_eq!(report.summary.total_tokens, 200);
@@ -2013,20 +2011,7 @@ mod tests {
 
     #[test]
     fn session_cost_uses_each_delta_model_and_ignores_synthetic_tail() {
-        let rules = [
-            PricingRule {
-                model_name: "claude-opus-4-8".to_string(),
-                input_price: 10.0,
-                cache_input_price: 0.5,
-                output_price: 50.0,
-            },
-            PricingRule {
-                model_name: "claude-fable-5".to_string(),
-                input_price: 2.0,
-                cache_input_price: 0.2,
-                output_price: 4.0,
-            },
-        ];
+        let rules = Pricing::only("claude-opus-4-8: {input: 10, cache_input: 0.5, output: 50}, claude-fable-5: {input: 2, cache_input: 0.2, output: 4}");
         let entries = vec![
             summary_entry(
                 1,
@@ -2043,7 +2028,7 @@ mod tests {
             summary_entry(3, "<synthetic>", token_stats(0, 0, 0), true),
         ];
 
-        let result = summarize_session_usage(&Pricing::only(rules.into()), "claude", &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert!((result.usage.cost_usd - 1.74).abs() < 1e-9);
         assert_eq!(result.usage.total_tokens, 465_000);
@@ -2059,12 +2044,7 @@ mod tests {
 
     #[test]
     fn cumulative_session_uses_last_entry_with_real_usage() {
-        let rules = [PricingRule {
-            model_name: "claude-opus-4-8".to_string(),
-            input_price: 10.0,
-            cache_input_price: 0.5,
-            output_price: 50.0,
-        }];
+        let rules = Pricing::only("claude-opus-4-8: {input: 10, cache_input: 0.5, output: 50}");
         let entries = vec![
             summary_entry(
                 1,
@@ -2075,7 +2055,7 @@ mod tests {
             summary_entry(2, "<synthetic>", token_stats(0, 0, 0), false),
         ];
 
-        let result = summarize_session_usage(&Pricing::only(rules.into()), "claude", &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert!((result.usage.cost_usd - 1.6).abs() < 1e-9);
         assert_eq!(result.display_model, "claude-opus-4-8");
@@ -2084,12 +2064,7 @@ mod tests {
 
     #[test]
     fn session_cost_uses_cache_write_ttl_breakdown() {
-        let rules = [PricingRule {
-            model_name: "claude-fable-5".to_string(),
-            input_price: 10.0,
-            cache_input_price: 1.0,
-            output_price: 50.0,
-        }];
+        let rules = Pricing::only("claude-fable-5: {input: 10, cache_input: 1, output: 50}");
         let entries = vec![summary_entry(
             1,
             "claude-fable-5",
@@ -2106,7 +2081,7 @@ mod tests {
             true,
         )];
 
-        let result = summarize_session_usage(&Pricing::only(rules.into()), "claude", &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert_eq!(result.usage.cache_write_tokens, 2_500_000);
         assert_eq!(result.usage.cache_write_5m_tokens, 1_500_000);
@@ -2116,12 +2091,7 @@ mod tests {
 
     #[test]
     fn session_cost_prefers_provider_reported_cost() {
-        let rules = [PricingRule {
-            model_name: "grok-4.5".to_string(),
-            input_price: 100.0,
-            cache_input_price: 100.0,
-            output_price: 100.0,
-        }];
+        let rules = Pricing::only("grok-4.5: {input: 100, cache_input: 100, output: 100}");
         let mut entry = summary_entry(
             1,
             "Grok 4.5",
@@ -2135,20 +2105,37 @@ mod tests {
             reported_cost_usd: Some(0.0123),
         });
 
-        let result = summarize_session_usage(&Pricing::only(rules.into()), "claude", &[entry]);
+        let result = summarize_session_usage(&rules, "claude", &[entry]);
 
         assert!((result.usage.cost_usd - 0.0123).abs() < 1e-9);
         assert!((result.models[0].usage.cost_usd - 0.0123).abs() < 1e-9);
     }
 
     #[test]
+    fn a_reported_cost_of_zero_means_the_tool_does_not_know_the_price() {
+        let mut entry = summary_entry(1, "local-x", token_stats(1_000_000, 0, 0), true);
+        entry.cost = Some(CostStats {
+            total_api_duration_ms: None,
+            total_duration_ms: None,
+            total_premium_requests: None,
+            reported_cost_usd: Some(0.0),
+        });
+        let usage = |pricing: &Pricing| {
+            summarize_session_usage(pricing, "pi", std::slice::from_ref(&entry)).usage
+        };
+
+        let priced = usage(&Pricing::only("local-x: {input: 4, output: 20}"));
+        assert_eq!((priced.cost_usd, priced.unpriced_tokens), (4.0, 0));
+        let unknown = usage(&Pricing::only(""));
+        assert_eq!(
+            (unknown.cost_usd, unknown.unpriced_tokens),
+            (0.0, 1_000_000)
+        );
+    }
+
+    #[test]
     fn cache_writes_are_charged_and_never_counted_twice() {
-        let rules = [PricingRule {
-            model_name: "gpt-test".to_string(),
-            input_price: 10.0,
-            cache_input_price: 1.0,
-            output_price: 50.0,
-        }];
+        let rules = Pricing::only("gpt-test: {input: 10, cache_input: 1, output: 50}");
         let written = |total| {
             let tokens = TokenStats {
                 input: 1_000_000,
@@ -2161,7 +2148,7 @@ mod tests {
                 total,
             };
             let entries = [summary_entry(1, "gpt-test", tokens, true)];
-            summarize_session_usage(&Pricing::only(rules.clone().into()), "codex", &entries).usage
+            summarize_session_usage(&rules, "codex", &entries).usage
         };
 
         // Codex 的輸入已包含寫入，總數是 100 萬；分開記錄的工具則是 140 萬。
@@ -2251,7 +2238,7 @@ mod tests {
 
     #[test]
     fn missing_internal_model_pricing_is_silent_and_preserves_tokens() {
-        let rules = Pricing::only(vec![]);
+        let rules = Pricing::only("");
 
         for model in [
             "copilot-search-a",
@@ -2285,12 +2272,7 @@ mod tests {
 
     #[test]
     fn copilot_search_b_uses_available_pricing_and_reported_costs() {
-        let rules = Pricing::only(vec![PricingRule {
-            model_name: "copilot-search-b".to_string(),
-            input_price: 2.0,
-            cache_input_price: 0.5,
-            output_price: 6.0,
-        }]);
+        let rules = Pricing::only("copilot-search-b: {input: 2, cache_input: 0.5, output: 6}");
         let mut entry = summary_entry(
             1,
             "copilot-search-b",
@@ -2308,14 +2290,14 @@ mod tests {
             total_premium_requests: None,
             reported_cost_usd: Some(0.25),
         });
-        let reported = summarize_session_usage(&Pricing::only(vec![]), "claude", &[entry]);
+        let reported = summarize_session_usage(&Pricing::only(""), "claude", &[entry]);
         assert_eq!(reported.usage.cost_usd, 0.25);
         assert_eq!(reported.models[0].usage.cost_usd, 0.25);
     }
 
     #[test]
     fn missing_pricing_rule_logs_only_once_per_model() {
-        let rules = Pricing::only(vec![]);
+        let rules = Pricing::only("");
 
         for model in ["copilot/auto", "copilot-search-b-preview"] {
             let entries = vec![

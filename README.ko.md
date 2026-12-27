@@ -96,7 +96,7 @@ Windows는 기본적으로 다음 네이티브 경로를 사용합니다.
 - 일별·월별·연별 Token 통계
 - “모든 Agent” 통합 보기: 컴퓨터의 모든 Coding Agent Token 사용량과 예상 비용을 합산하고, Agent별 비중과 Agent별로 누적한 일별·월별 추이를 표시
 - 입력, 출력, 캐시 읽기, 캐시 쓰기, 추론 Token 분류
-- `pricing.csv`에 따른 로컬 비용 추정
+- 사용한 시점의 공식 요금으로 비용 계산(요금은 매일 자동 업데이트)
 - Session 수, 요청 수 및 API 소요 시간 통계
 - 모델 사용량 순위
 - 로컬 `state.vscdb`의 `agentKv` 기록으로 Cursor를 구체적인 모델에 귀속하며, 고유하게 일치하지 않으면 `Unknown Model`로 유지
@@ -342,7 +342,7 @@ Cursor는 대화와 Agent transcript를 프로젝트 디렉터리 아래에 저�
 3. 왼쪽에서 Cursor를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-Cursor의 로컬 데이터에는 정확한 Token 수나 공식 청구 내역이 없으므로 Token은 텍스트 내용에서 추정합니다. 비용은 `pricing.csv`에 일치하는 모델이 있을 때만 추정되며 공식 청구액과 같지 않습니다. 기본 위치가 아닌 경우 `CURSOR_DIR` 및 `CURSOR_STATE_DB`를 사용할 수 있습니다.
+Cursor의 로컬 데이터에는 정확한 Token 수나 공식 청구 내역이 없으므로 Token은 텍스트 내용에서 추정합니다. 비용은 공식 요금이 있을 때만 계산되며 공식 청구액과 같지 않습니다. 기본 위치가 아닌 경우 `CURSOR_DIR` 및 `CURSOR_STATE_DB`를 사용할 수 있습니다.
 
 * * *
 
@@ -365,7 +365,7 @@ Grok Build가 내부적으로 저장하는 Session stream을 사용합니다. �
 3. 왼쪽에서 Grok Build를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-Grok Build Session은 context token snapshot만 제공할 수도 있고 provider usage와 비용을 포함할 수도 있습니다. 대시보드는 provider usage/cost를 우선하며 context snapshot만 있는 경우 `pricing.csv`의 xAI API 가격으로 비용을 추정하고 Session 목록에 `Context`로 표시합니다. 이는 SuperGrok 또는 다른 구독 요금제의 주간 할당량을 의미하지 않습니다.
+Grok Build Session은 context token snapshot만 제공할 수도 있고 provider usage와 비용을 포함할 수도 있습니다. 대시보드는 provider usage/cost를 우선하며 context snapshot만 있는 경우 당시의 xAI API 공식 요금으로 비용을 추정하고 Session 목록에 `Context`로 표시합니다. 이는 SuperGrok 또는 다른 구독 요금제의 주간 할당량을 의미하지 않습니다.
 
 * * *
 
@@ -428,7 +428,7 @@ Muse Code는 날짜와 Session ID로 구분된 `session.jsonl` 파일에 Session
 3. 왼쪽에서 Muse Code를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-Muse Code 비용은 Session이 보고한 모델과 `pricing.csv`를 기준으로 추정합니다. 데이터가 기본 위치에 없다면 `MUSE_DIR`을 `sessions`가 포함된 Muse Code 데이터 디렉터리로 설정합니다.
+Muse Code 비용은 Session이 보고한 모델과 당시의 공식 요금으로 계산합니다. 데이터가 기본 위치에 없다면 `MUSE_DIR`을 `sessions`가 포함된 Muse Code 데이터 디렉터리로 설정합니다.
 
 * * *
 
@@ -449,7 +449,7 @@ MiniMax Code는 각 Session을 연, 월, 일 계층 디렉터리에 저장하고
 3. 왼쪽에서 MiniMax Code를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-MiniMax Code 로컬 로그에는 비용 필드가 없으므로, 이 대시보드는 Session이 보고하는 Token 수를 `pricing.csv`의 모델 단가와 대조해 비용을 추정합니다. 작업 디렉터리와 Session 이름은 MiniMax Code runtime의 `runtime-state.sqlite`에서 읽기 전용으로 가져오며, 이 프로젝트는 해당 데이터베이스에 쓰거나 수정하지 않습니다. 데이터가 기본 위치에 없다면 `MCODE_DIR`을 `sessions`가 포함된 MiniMax Code 데이터 디렉터리로 설정합니다.
+MiniMax Code 로컬 로그에는 비용 필드가 없으므로, 이 대시보드는 Session이 보고하는 Token 수와 당시의 공식 요금으로 비용을 추정합니다. 작업 디렉터리와 Session 이름은 MiniMax Code runtime의 `runtime-state.sqlite`에서 읽기 전용으로 가져오며, 이 프로젝트는 해당 데이터베이스에 쓰거나 수정하지 않습니다. 데이터가 기본 위치에 없다면 `MCODE_DIR`을 `sessions`가 포함된 MiniMax Code 데이터 디렉터리로 설정합니다.
 
 * * *
 
@@ -663,32 +663,31 @@ Cursor 추가 루트에 해당 컴퓨터의 `state.vscdb`(원래 `User/globalSto
 
 <a id="custom-model-pricing"></a>
 
-#### 사용자 지정 모델 요금: pricing.csv에 없는 모델
+#### 사용자 지정 모델 요금
 
-같은 `config.yaml`에 `pricing.models`를 추가하면 `pricing.csv`에 없는 모델(로컬 모델, 사내 별칭 `duotify-dev` 등)에 단가를 지정하거나 기존 모델과 같은 요금으로 처리할 수 있습니다. `計算成本失敗: ... 找不到可用的模型價格規則` 경고도 사라집니다.
+비용은 "사용한 시점"의 공식 요금으로 계산하므로 이후의 할인이나 인상이 이전 비용을 바꾸지 않습니다. 이 프로젝트의 GitHub Actions가 매일 공식 페이지와 비교해 요금 파일을 게시하고, 대시보드는 하루에 한 번 내려받습니다. 연결할 수 없으면 기존 요금을 계속 사용합니다. 항상 전체 파일을 내려받으므로 어떤 모델을 사용하는지 드러나지 않습니다.
+
+공식 요금을 찾지 못한 모델은 "요금 없음"으로 표시합니다. 이름이 비슷한 모델의 요금을 적용하거나 무료로 처리하지 않습니다. 같은 `config.yaml`의 `pricing.models`에서 단가를 지정하거나 기존 모델과 같은 요금으로 처리할 수 있습니다.
 
 ```yaml
 pricing:
   models:
-    # 1) 1M Token당 USD 단가 직접 지정
     qwen3-coder-local:
       input: 0.20
-      cache_input: 0.02   # 선택 사항, 기본값 0
+      cache_input: 0.02
       output: 0.80
-    # 2) 기존 모델과 동일한 요금: 긴 컨텍스트 구간 요금과
-    #    캐시 쓰기 요금까지 포함한 전체 규칙을 그대로 사용
-    duotify-dev: 'GPT-5.5'
+    # 기존 모델과 동일한 요금: 사용한 시점의 공식 요금을 적용
+    duotify-dev: gpt-5.5
 ```
 
-- **단위**: `input`, `cache_input`, `output`은 모두 1M Token당 USD입니다. `input`과 `output`은 필수이며 `0`은 무료를 뜻하고 경고도 해소됩니다.
-- **이름 비교는 대소문자와 기호를 무시**: `duotify-dev`, `Duotify Dev`, `duotify-dev:1017`, `duotify-dev · low`가 같은 설정에 해당합니다. `duotify`와 `duotify-dev`를 모두 정의하면 더 긴 키가 우선합니다.
-- **별칭이 pricing.csv보다 우선**: 별칭은 요금 계산 전에 모델 이름을 바꾸므로 대상 모델의 구간 요금과 Claude 캐시 쓰기 요금도 그대로 적용됩니다. 별칭은 부분 문자열로 비교하며(긴 키 우선) `:1017`, `-high`, ` · low` 같은 장식이 붙은 이름도 일치합니다. 너무 짧거나 일반적인 별칭은 다른 모델에 잘못 적용될 수 있으니 피하세요.
-- **같은 이름 덮어쓰기**: 사용자 지정 이름이 `pricing.csv` 모델과 같으면 해당 모델의 모든 구간 규칙이 사용자 지정 요금으로 대체됩니다.
-- **설정 오류는 경고만**: 형식 오류나 누락된 항목은 `⚠️` 로그를 남기고 건너뛰며, 나머지 유효한 설정은 그대로 적용됩니다. 서버와 대시보드는 계속 동작합니다.
+- **단위**: `input`, `cache_input`, `output`은 모두 1M Token당 USD입니다. `input`과 `output`은 필수이며 `0`은 무료를 뜻합니다.
+- **이름 비교는 대소문자와 기호를 무시**: `duotify-dev`, `Duotify Dev`, `duotify-dev:1017`, `duotify-dev-high`, `duotify-dev · low`가 같은 설정에 해당합니다. 이름은 전체가 일치해야 하며, `gpt-5` 설정은 `gpt-5.5`나 `gpt-5-mini`에 영향을 주지 않습니다.
+- **사용자 지정 요금이 공식 요금보다 우선**: 고정 단가는 해당 모델의 모든 기간에 적용됩니다.
+- **별칭에는 전체 모델 이름을 지정**: 예를 들어 `gpt-5.5` 또는 청구 플랫폼을 붙인 `github-copilot/mai-code-2`. 요금표 화면에서 검색할 수 있습니다.
+- **설정 오류는 경고만**: 형식 오류나 누락된 항목은 `⚠️` 로그를 남기고 건너뛰며, 나머지 유효한 설정은 그대로 적용됩니다.
 - **파일 이름은 `config.yaml` 고정**: `config.yml`은 읽지 않습니다.
-- **재시작 불필요**: 요금 계산과 요금표는 요청마다 설정을 다시 읽으므로 저장 후 페이지를 새로 고치면 됩니다. 비용은 읽을 때 계산되므로 과거 데이터에도 새 요금이 자동 적용됩니다.
-- **표시 위치**: 요금표에서 사용자 지정 요금은 `config.yaml 自訂`, 별칭은 `config.yaml 別名`으로 표시되며, 시작 로그에는 읽어들인 항목 수와 설정 파일 경로가 출력됩니다.
-- **우선순위**: 제공자가 보고한 실제 비용(`reported_cost_usd`)은 여기서 설정한 추정 요금보다 우선합니다.
+- **재시작 불필요**: 저장 후 페이지를 새로 고치면 됩니다. 과거 데이터에도 새 사용자 지정 요금이 적용됩니다.
+- **우선순위**: 도구가 보고한 실제 비용(`reported_cost_usd`)이 우선합니다. `0`은 도구가 요금을 모른다는 뜻이므로 위의 방식으로 계산합니다.
 
 
 > **대시보드에는 로그인 기능이 없으므로 이 컴퓨터의 연결만 허용합니다. 같은 네트워크의 다른 장치에서는 열 수 없습니다. 이전 설치에서 설정된 `HOST=0.0.0.0`은 자동으로 `127.0.0.1`로 변경됩니다.**
@@ -908,7 +907,7 @@ Invoke-WebRequest -Uri https://raw.githubusercontent.com/doggy8088/TokenUsageIns
 
 - 단일 플랫폼 실행 파일
 - `static/`의 프런트엔드 자산
-- 모델 가격표 `pricing.csv`
+- 이전 모델 가격표 `pricing.csv`(이전 버전의 업데이트 기능에 필요하며 현재 요금 계산에는 사용하지 않음)
 - `shell/` 디렉터리의 Status Line 및 서비스 스크립트
 - `scripts/` 디렉터리(`install.sh`, `install.ps1`, `get.sh`, `get.ps1`, `run-service.ps1` 포함)
 - README, LICENSE 및 VERSION
@@ -952,7 +951,7 @@ Windows 설치 위치 및 포트 사용자 지정:
 `Release` workflow는 매 빌드마다 Linux, macOS 및 Windows에서 해당 설치 스크립트(`install.sh` / `install.ps1`)를 실제로 실행하고, 설치 후 실행 파일을 시작하여 다음을 확인합니다.
 
 - 서비스가 지정된 포트에서 `/api/<assistant>/pricing`에 응답함
-- 응답 내용이 패키지에 포함된 `pricing.csv`를 실제로 읽음
+- 응답 내용에 공식 요금이 포함됨
 - 새로운 `INSIGHTS_DIR`이 생성되고 SQLite 데이터베이스가 만들어짐
 
 `get.sh` 및 `get.ps1`도 매 빌드 전에 구문 검사(`bash -n` 및 PowerShell AST 분석)를 수행하여 Release에 게시되는 버전이 정상적으로 실행되는지 확인합니다.
@@ -1126,7 +1125,8 @@ src/                 Rust 後端、API、SQLite 同步、價格與時間軸解�
 static/              前端 HTML、JavaScript、CSS 與圖片資產
 shell/               Bash/PowerShell Status Line collector 與 systemd 服務範本
 scripts/             Linux/macOS、Windows 安裝與 Windows smoke test
-pricing.csv          模型價格表，本地估算費用依此檔案載入
+prices/              官方價格檔，每天由 GitHub Actions 核對並發布
+pricing.csv          舊版模型價格表，只為相容舊版的更新程式而保留
 ```
 
 * * *

@@ -219,6 +219,7 @@ fn collect_model_session_details(
             duration_ms,
             total_requests,
             cost_usd: model_usage.usage.cost_usd,
+            unpriced_tokens: model_usage.usage.unpriced_tokens,
             session_model: session_usage.display_model.clone(),
             session_total_tokens: session_usage.usage.total_tokens,
             session_total_input_tokens: session_usage.usage.input_tokens,
@@ -227,6 +228,7 @@ fn collect_model_session_details(
             session_total_cache_write_tokens: session_usage.usage.cache_write_tokens,
             session_total_reasoning_tokens: session_usage.usage.reasoning_tokens,
             session_cost_usd: session_usage.usage.cost_usd,
+            session_unpriced_tokens: session_usage.usage.unpriced_tokens,
             // 以分組身分（含 parent_session_id）為準，讓前端能以完整身分
             // 單獨選取子 Agent，不會與同名獨立 session 混淆。
             parent_session_id: identity.parent_session_id.clone(),
@@ -510,7 +512,6 @@ pub async fn get_range_details(
 mod tests {
     use super::*;
     use crate::db::TokenStats;
-    use crate::pricing::PricingRule;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -637,26 +638,13 @@ mod tests {
                 "not-a-date",
             ),
         ];
-        let rules = [
-            PricingRule {
-                model_name: "composer-2.5".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.0,
-                output_price: 2.0,
-            },
-            PricingRule {
-                model_name: "cursor-grok-4.5".to_string(),
-                input_price: 2.0,
-                cache_input_price: 0.0,
-                output_price: 3.0,
-            },
-        ];
+        let rules = Pricing::only("composer-2.5: {input: 1, cache_input: 0, output: 2}, cursor-grok-4.5: {input: 2, cache_input: 0, output: 3}");
 
         let details = collect_model_session_details(
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Agent),
-            &Pricing::only(rules.into()),
+            &rules,
         );
 
         assert_eq!(details.len(), 2);
@@ -708,7 +696,7 @@ mod tests {
         ];
         let sessions =
             crate::reporting::group_sessions(entries.iter().map(|entry| (entry, "cursor")));
-        let pricing = Pricing::only(Vec::new());
+        let pricing = Pricing::only("");
         let sessions: Vec<_> = sessions
             .iter()
             .map(|(_, entries)| summarize_session_usage(&pricing, "cursor", entries))
@@ -765,7 +753,7 @@ mod tests {
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Ide),
-            &Pricing::only(Vec::new()),
+            &Pricing::only(""),
         );
 
         assert_eq!(details.len(), 1);
@@ -803,8 +791,7 @@ mod tests {
             ),
         ];
 
-        let details =
-            collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(Vec::new()));
+        let details = collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(""));
 
         assert_eq!(details.len(), 2);
         assert!(details
@@ -842,8 +829,7 @@ mod tests {
             dated_entry(second, "copilot", "2026-07-10"),
         ];
 
-        let details =
-            collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(Vec::new()));
+        let details = collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(""));
 
         assert_eq!(details.len(), 2);
         assert_eq!(
