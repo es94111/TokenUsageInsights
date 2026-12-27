@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 /// 不影響價格的推理強度。較長的必須在前，否則 `extra-high` 會只移除 `high`。
-const EFFORTS: &[&str] = &[
+pub(crate) const EFFORTS: &[&str] = &[
     "extra-high",
     "extra-low",
     "xhigh",

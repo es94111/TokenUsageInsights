@@ -1,9 +1,14 @@
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use crate::prices::{
+    matcher::{PriceIndex, EFFORTS},
+    Tokens, Unpriced, Usage,
+};
 
 #[derive(Debug, Clone)]
 pub struct PricingRule {
@@ -119,6 +124,162 @@ fn rule_from_entry(entry: &PricingEntry) -> PricingRule {
         cache_input_price: entry.cache_input_price,
         output_price: entry.output_price,
     }
+}
+
+/// 一份報表使用的計價方式，從頭到尾都用同一份價格。
+///
+/// 順序是 `config.yaml` 的自訂價格、官方價格檔。兩者都沒有時回報未計價，不套用名稱
+/// 相近的模型。供應商回報的實際費用由呼叫端優先採用。
+pub struct Pricing {
+    own: PreparedPricingRules,
+    /// 一份報表有數十萬列，但名稱只有數十種。
+    own_found: Mutex<HashMap<String, OwnPrice>>,
+    official: Arc<PriceIndex>,
+}
+
+#[derive(Clone)]
+enum OwnPrice {
+    /// 使用這個名稱的自訂價格。
+    Rule(String),
+    /// 別名指向官方價格檔的模型，仍要依用量時間查價。
+    SameAs(String),
+    NotSet,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Cost {
+    pub usd: f64,
+    /// 官方價格不足以確定實際費用，例如記錄沒有寫明付費平台。
+    pub estimated: bool,
+}
+
+impl Pricing {
+    pub fn load() -> Self {
+        let overrides = crate::pricing_config::load_overrides(&load_pricing_rules());
+        report_pricing_config_warnings(&overrides);
+        Self::new(
+            PreparedPricingRules::from_rules_with_aliases(overrides.rules, overrides.aliases),
+            crate::prices::current(),
+        )
+    }
+
+    fn new(own: PreparedPricingRules, official: Arc<PriceIndex>) -> Self {
+        Self {
+            own,
+            own_found: Mutex::default(),
+            official,
+        }
+    }
+
+    /// 測試用：只使用指定的價格。
+    #[cfg(test)]
+    pub(crate) fn only(rules: Vec<PricingRule>) -> Self {
+        let empty = crate::prices::PriceBook {
+            schema: 1,
+            revision: 0,
+            generated_at: chrono::DateTime::UNIX_EPOCH,
+            models: Default::default(),
+            aliases: Default::default(),
+        };
+        Self::new(
+            PreparedPricingRules::from_rules(rules),
+            Arc::new(PriceIndex::new(empty)),
+        )
+    }
+
+    /// 測試用：只使用指定的官方價格。
+    #[cfg(test)]
+    pub(crate) fn with_prices(book: crate::prices::PriceBook) -> Self {
+        Self::new(
+            PreparedPricingRules::from_rules(Vec::new()),
+            Arc::new(PriceIndex::new(book)),
+        )
+    }
+
+    pub fn cost(&self, usage: &Usage) -> Result<Cost, Unpriced> {
+        let own = self.own_price(usage.model);
+        let model = match &own {
+            OwnPrice::Rule(name) => return Ok(self.own_cost(name, &usage.tokens)),
+            OwnPrice::SameAs(target) => target,
+            OwnPrice::NotSet => usage.model,
+        };
+        let charge = self.official.price(&Usage { model, ..*usage })?;
+        Ok(Cost {
+            usd: charge.usd(),
+            estimated: !charge.doubts.is_empty(),
+        })
+    }
+
+    fn own_cost(&self, name: &str, tokens: &Tokens) -> Cost {
+        let (short, long) = (tokens.cache_write_short, tokens.cache_write_long);
+        // 自訂價格沒有寫入單價：Claude 沿用官方倍率，其他模型以一般輸入計價。
+        let input = if name.to_ascii_lowercase().contains("claude") {
+            tokens.input
+        } else {
+            tokens.input + short + long
+        };
+        let usd =
+            self.own
+                .calculate_cost(name, input, tokens.output, tokens.cache_read, short, long);
+        Cost {
+            usd: usd.unwrap_or_default(),
+            estimated: false,
+        }
+    }
+
+    fn own_price(&self, model: &str) -> OwnPrice {
+        if self.own.rules.is_empty() && self.own.aliases.is_empty() {
+            return OwnPrice::NotSet;
+        }
+        let mut found = self
+            .own_found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(price) = found.get(model) {
+            return price.clone();
+        }
+        let price = self.find_own_price(model);
+        found.insert(model.to_string(), price.clone());
+        price
+    }
+
+    fn find_own_price(&self, model: &str) -> OwnPrice {
+        let rule = |name: &str| {
+            let index = self.own.parsed.iter().position(|rule| rule.base == name)?;
+            Some(OwnPrice::Rule(self.own.rules[index].model_name.clone()))
+        };
+        names_without_decoration(model)
+            .iter()
+            .filter(|name| !name.is_empty())
+            .find_map(|name| {
+                let alias = self.own.aliases.iter().find(|(alias, _)| alias == name);
+                match alias {
+                    Some((_, target)) => rule(&parse_threshold_rule(target).0)
+                        .or_else(|| Some(OwnPrice::SameAs(target.clone()))),
+                    None => rule(name),
+                }
+            })
+            .unwrap_or(OwnPrice::NotSet)
+    }
+}
+
+/// 自訂名稱可以吸收 `:1017`、` · low`、`-high` 這類裝飾，但不可以只比對名稱的一部分：
+/// 自訂 `gpt-5` 不會影響 `gpt-5.5` 或 `gpt-5-mini`。
+fn names_without_decoration(model: &str) -> Vec<String> {
+    let plain = model.split([':', '[', '(', '·']).next().unwrap_or(model);
+    let mut rest = plain.rsplit('/').next().unwrap_or(plain).trim();
+    let mut names = vec![model, plain, rest];
+    while let Some(head) = EFFORTS
+        .iter()
+        .find_map(|word| rest.strip_suffix(word)?.strip_suffix('-'))
+    {
+        names.push(head);
+        rest = head;
+    }
+    names
+        .into_iter()
+        .map(|name| parse_threshold_rule(name).0)
+        .collect()
 }
 
 /// 載入價格規則並完成一次性的標籤解析，供大量聚合的 API 重複使用。
@@ -653,6 +814,52 @@ fn calculate_usage_cost(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn own_prices_win_without_affecting_similar_names() {
+        let rule = |name: &str, input: f64| PricingRule {
+            model_name: name.to_string(),
+            input_price: input,
+            cache_input_price: 0.0,
+            output_price: 0.0,
+        };
+        let pricing = Pricing::new(
+            PreparedPricingRules::from_rules_with_aliases(
+                vec![rule("gpt-5", 100.0), rule("claude-opus-5-6", 200.0)],
+                vec![("team-model".to_string(), "claude-opus-5-5".to_string())],
+            ),
+            Arc::new(PriceIndex::new(crate::prices::PriceBook::bundled())),
+        );
+        let cost = |model: &str| {
+            let usage = Usage {
+                agent: "claude",
+                model,
+                at: "2026-12-27T00:00:00Z".parse().unwrap(),
+                tokens: Tokens {
+                    input: 100_000,
+                    ..Tokens::default()
+                },
+                merged: false,
+            };
+            pricing.cost(&usage).map(|cost| cost.usd * 10.0)
+        };
+        for (model, expected) in [
+            ("gpt-5", Ok(100.0)),
+            ("gpt-5-high", Ok(100.0)),
+            ("GPT-5 · low", Ok(100.0)),
+            ("claude-opus-5-6[1m]", Ok(200.0)),
+            // 自訂 `gpt-5` 不可以影響這些模型。
+            ("gpt-5.5", Ok(5.0)),
+            ("gpt-5-mini", Err(Unpriced::UnknownModel)),
+            // 別名使用目標模型的官方價格。
+            ("team-model", Ok(4.0)),
+            ("team-model:1017", Ok(4.0)),
+            ("team-model-2", Err(Unpriced::UnknownModel)),
+            ("claude-opus-5-5", Ok(4.0)),
+        ] {
+            assert_eq!(cost(model), expected, "{model}");
+        }
+    }
 
     #[test]
     fn zero_token_usage_without_model_costs_zero() {

@@ -153,6 +153,9 @@ pub struct UsageEntry {
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// 這一列合併了多次請求，無法得知單次的提示長度。只在查詢報表時設定，不匯出。
+    #[serde(skip)]
+    pub merged_requests: bool,
 }
 
 /// A usage entry together with the assistant and calendar date selected by a
@@ -8507,8 +8510,15 @@ fn query_usage_rows(
                 .as_deref(),
         );
 
+        let source_kind: Option<String> = row.get(33).ok();
+        // Copilot App 早期的列是整個回合的加總，只有 `:call:` 列才是單次請求。
+        let merged_requests = source_kind.as_deref() == Some("copilot-app")
+            && !import_source_id
+                .as_deref()
+                .is_some_and(|id| id.contains(":call:"));
         let mut record = UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests,
                 timestamp: row.get(0).map_err(|e| e.to_string())?,
                 session_id: row.get(1).map_err(|e| e.to_string())?,
                 session_name: row.get(2).ok(),
@@ -8522,7 +8532,7 @@ fn query_usage_rows(
                 delta_tokens,
                 context: None,
                 cost,
-                source_kind: row.get(33).ok(),
+                source_kind,
                 source_dir_key: row.get(34).ok(),
                 parent_session_id: row.get(27).ok(),
                 agent_nickname: row.get(28).ok(),
@@ -10712,6 +10722,7 @@ mod tests {
     fn sample_import_record() -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-10T12:34:56Z".to_string(),
                 session_id: "import-session".to_string(),
                 session_name: Some("匯入測試".to_string()),
@@ -19844,6 +19855,7 @@ mod tests {
         // covering exactly the local call's usage.
         let record = UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-23T12:00:00Z".to_string(),
                 session_id: "app".to_string(),
                 session_name: None,
@@ -20034,6 +20046,7 @@ mod tests {
     fn app_aggregate_backup_record(key: &str) -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-23T12:00:00Z".to_string(),
                 session_id: "app".to_string(),
                 session_name: None,
@@ -21333,6 +21346,7 @@ mod tests {
     ) -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: timestamp.to_string(),
                 session_id: "app".to_string(),
                 session_name: None,

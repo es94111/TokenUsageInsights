@@ -748,6 +748,7 @@ fn finalize_turn(
                 .map(|model| display_model_name(model, reasoning_effort.as_deref()))
                 .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
             UsageEntry {
+                merged_requests: false,
                 timestamp: timestamp.clone(),
                 session_id: metadata.session_id.clone(),
                 session_name: metadata.session_name.clone(),

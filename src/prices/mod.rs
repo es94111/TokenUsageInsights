@@ -6,8 +6,10 @@
 pub mod matcher;
 
 use chrono::{DateTime, Datelike, Timelike, Utc};
+use matcher::PriceIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::{Arc, LazyLock, PoisonError, RwLock};
 
 /// 美元／每百萬 token，以百萬分之一美元的整數保存；同一批用量在每台電腦都得到相同金額。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -126,6 +128,17 @@ pub struct PriceBook {
 const BUNDLED: &str = include_str!("../../prices/v1.json");
 const SCHEMA: u32 = 1;
 
+static CURRENT: LazyLock<RwLock<Arc<PriceIndex>>> =
+    LazyLock::new(|| RwLock::new(Arc::new(PriceIndex::new(PriceBook::bundled()))));
+
+/// 目前使用的價格。同一份報表必須從頭到尾使用同一個回傳值。
+pub fn current() -> Arc<PriceIndex> {
+    CURRENT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+}
+
 impl PriceBook {
     pub fn bundled() -> Self {
         Self::parse(BUNDLED.as_bytes()).expect("隨程式發行的價格檔必須正確")
@@ -162,6 +175,15 @@ impl PriceBook {
 }
 
 impl ModelPrices {
+    /// 某個時間點適用的價格列。
+    pub fn rates_at(&self, at: DateTime<Utc>) -> &[Rate] {
+        let period = self
+            .periods
+            .iter()
+            .rfind(|period| period.from.is_none_or(|from| from <= at));
+        period.map_or(&[], |period| &period.rates)
+    }
+
     fn check(&self) -> Result<(), &'static str> {
         let in_order = self
             .periods

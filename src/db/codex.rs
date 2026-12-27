@@ -440,6 +440,7 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             });
 
         results.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: session_id.clone(),
             session_name: session_name

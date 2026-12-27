@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::db;
-use crate::pricing::PreparedPricingRules;
+use crate::pricing::Pricing;
 use crate::reporting::{
     group_sessions, latest_usage_entry, session_durations_by_identity, summarize_models_by_mode,
 };
@@ -28,7 +28,7 @@ use std::{fs::File, io::BufReader};
 
 pub(crate) fn aggregate_usage_details(
     entries_with_type: &[crate::db::UsageDayRecordWithAssistant],
-    pricing_rules: &PreparedPricingRules,
+    pricing_rules: &Pricing,
 ) -> (
     DaySummary,
     Vec<SessionSummary>,
@@ -66,7 +66,8 @@ pub(crate) fn aggregate_usage_details(
         let Some(last_entry) = latest_usage_entry(s_entries) else {
             continue;
         };
-        let session_usage = summarize_session_usage(pricing_rules, s_entries);
+        let session_usage =
+            summarize_session_usage(pricing_rules, &identity.assistant_type, s_entries);
 
         let session_duration = session_durations.get(identity).copied().unwrap_or_else(|| {
             // 對照保守：分組鍵查無預彙總時維持舊的「最新一筆累積耗時」語意。
@@ -110,6 +111,7 @@ pub(crate) fn aggregate_usage_details(
             duration_ms: session_duration,
             total_requests: session_requests,
             cost_usd: session_usage.usage.cost_usd,
+            unpriced_tokens: session_usage.usage.unpriced_tokens,
             // 以分組身分（含 parent_session_id）為準，確保摘要列的父層
             // 識別與 session 分組鍵一致，獨立 session 不會與同名合成
             // 子 Agent 列混淆。
@@ -791,6 +793,7 @@ mod tests {
 
     fn legacy_usage_entry(turn_no: u32, model: &str, tokens: TokenStats) -> UsageEntry {
         UsageEntry {
+            merged_requests: false,
             timestamp: format!("2026-07-10T10:{turn_no:02}:00Z"),
             session_id: "legacy-session".to_string(),
             session_name: None,
@@ -833,6 +836,7 @@ mod tests {
         delta_tokens: TokenStats,
     ) -> UsageEntry {
         UsageEntry {
+            merged_requests: false,
             timestamp: format!("2026-08-07T10:{turn_no:02}:00Z"),
             session_id: session_id.to_string(),
             session_name: Some(format!("Session {session_id}")),
@@ -1020,8 +1024,7 @@ mod tests {
         .unwrap();
 
         let entries = crate::db::get_usage_entries_by_date(&conn, "2026-07-20", "copilot").unwrap();
-        let (_, sessions, _, _) =
-            aggregate_usage_details(&entries, &PreparedPricingRules::from_rules(Vec::new()));
+        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
 
         assert_eq!(
             sessions.len(),
@@ -1082,8 +1085,7 @@ mod tests {
 
         let entries =
             crate::db::get_usage_entries_by_date(&conn, "2026-07-20", "antigravity").unwrap();
-        let (_, sessions, _, _) =
-            aggregate_usage_details(&entries, &PreparedPricingRules::from_rules(Vec::new()));
+        let (_, sessions, _, _) = aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
 
         assert_eq!(
             sessions.len(),
@@ -1133,7 +1135,7 @@ mod tests {
         ];
 
         let (summary, sessions, raw_entries, _) =
-            aggregate_usage_details(&entries, &PreparedPricingRules::from_rules(Vec::new()));
+            aggregate_usage_details(&entries, &Pricing::only(Vec::new()));
 
         assert_eq!(summary.total_sessions, 2);
         assert_eq!(sessions.len(), 2);
@@ -1255,10 +1257,8 @@ mod tests {
             },
         ];
 
-        let (summary, sessions, _, models) = aggregate_usage_details(
-            &entries_with_type,
-            &PreparedPricingRules::from_rules(rules.into()),
-        );
+        let (summary, sessions, _, models) =
+            aggregate_usage_details(&entries_with_type, &Pricing::only(rules.into()));
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
         assert_eq!(models.len(), 2);
@@ -1275,6 +1275,7 @@ mod tests {
         let entries_with_type = vec![
             usage_day_record(
                 UsageEntry {
+                    merged_requests: false,
                     timestamp: "2026-08-05T09:00:00Z".to_string(),
                     session_id: "legacy-session-1".to_string(),
                     session_name: Some("Legacy Session 1".to_string()),
@@ -1308,6 +1309,7 @@ mod tests {
             ),
             usage_day_record(
                 UsageEntry {
+                    merged_requests: false,
                     timestamp: "2026-08-05T10:00:00Z".to_string(),
                     session_id: "legacy-session-2".to_string(),
                     session_name: Some("Legacy Session 2".to_string()),
@@ -1355,10 +1357,8 @@ mod tests {
             },
         ];
 
-        let (summary, sessions, _, _) = aggregate_usage_details(
-            &entries_with_type,
-            &PreparedPricingRules::from_rules(rules.into()),
-        );
+        let (summary, sessions, _, _) =
+            aggregate_usage_details(&entries_with_type, &Pricing::only(rules.into()));
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
     }
@@ -1416,7 +1416,7 @@ mod tests {
             ),
         ];
         let session_usage =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &entries);
+            summarize_session_usage(&Pricing::only(rules.into()), "claude", &entries);
         let mut summary = DaySummary::default();
 
         summary.add_usage(&session_usage.usage);

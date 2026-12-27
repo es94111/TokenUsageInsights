@@ -301,6 +301,7 @@ pub(crate) fn parse_session_usage(
             });
 
         entries.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: session_id.clone(),
             session_name: session_name.map(str::to_string),

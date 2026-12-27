@@ -306,6 +306,7 @@ pub(crate) fn parse_session(path: &Path) -> Result<Vec<UsageEntry>, String> {
             total,
         };
         entries.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: session_id.to_owned(),
             session_name: None,

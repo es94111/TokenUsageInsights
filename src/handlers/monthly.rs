@@ -8,7 +8,7 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::db;
-use crate::pricing::{load_prepared_pricing_rules, PreparedPricingRules};
+use crate::pricing::Pricing;
 use crate::reporting::{
     cursor_session_mode, group_sessions, latest_usage_entry, session_durations_by_identity,
 };
@@ -122,7 +122,7 @@ fn collect_model_session_details(
     entries_with_type: &[db::DatedUsageEntry],
     requested_model: &str,
     requested_mode: Option<ModelSessionMode>,
-    pricing_rules: &PreparedPricingRules,
+    pricing_rules: &Pricing,
 ) -> Vec<ModelSessionDetail> {
     // 判別逐次呼叫列所需的 import_source_id 不在 UsageEntry 上，先依分組
     // 身分預彙總顯示耗時（`:call:` 列逐次加總、其餘維持累積值語意）。
@@ -166,7 +166,8 @@ fn collect_model_session_details(
         if requested_mode.is_some_and(|requested| !requested.matches(mode)) {
             continue;
         }
-        let session_usage = summarize_session_usage(pricing_rules, &entries);
+        let session_usage =
+            summarize_session_usage(pricing_rules, &identity.assistant_type, &entries);
         let Some(model_usage) = session_usage
             .models
             .iter()
@@ -342,7 +343,7 @@ pub async fn get_model_sessions(
             &entries,
             &model_for_query,
             mode_for_query,
-            &load_prepared_pricing_rules(),
+            &Pricing::load(),
         ))
     })
     .await
@@ -534,6 +535,7 @@ mod tests {
             total: input + output,
         };
         UsageEntry {
+            merged_requests: false,
             timestamp: timestamp.to_string(),
             session_id: session_id.to_string(),
             session_name: Some(format!("Session {session_id}")),
@@ -655,7 +657,7 @@ mod tests {
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Agent),
-            &PreparedPricingRules::from_rules(rules.into()),
+            &Pricing::only(rules.into()),
         );
 
         assert_eq!(details.len(), 2);
@@ -707,10 +709,8 @@ mod tests {
         ];
         let sessions =
             crate::reporting::group_sessions(entries.iter().map(|entry| (entry, "cursor")));
-        let summaries = crate::reporting::summarize_models_by_mode(
-            &sessions,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let summaries =
+            crate::reporting::summarize_models_by_mode(&sessions, &Pricing::only(Vec::new()));
 
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().any(|summary| {
@@ -762,7 +762,7 @@ mod tests {
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Ide),
-            &PreparedPricingRules::from_rules(Vec::new()),
+            &Pricing::only(Vec::new()),
         );
 
         assert_eq!(details.len(), 1);
@@ -800,12 +800,8 @@ mod tests {
             ),
         ];
 
-        let details = collect_model_session_details(
-            &entries,
-            "gpt-5",
-            None,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let details =
+            collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(Vec::new()));
 
         assert_eq!(details.len(), 2);
         assert!(details
@@ -843,12 +839,8 @@ mod tests {
             dated_entry(second, "copilot", "2026-07-10"),
         ];
 
-        let details = collect_model_session_details(
-            &entries,
-            "gpt-5",
-            None,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let details =
+            collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(Vec::new()));
 
         assert_eq!(details.len(), 2);
         assert_eq!(

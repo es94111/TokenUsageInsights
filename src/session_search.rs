@@ -1075,6 +1075,7 @@ mod tests {
         db::UsageDayRecordWithAssistant {
             record: db::UsageDayExportRecord {
                 entry: UsageEntry {
+                    merged_requests: false,
                     timestamp: "2026-07-16T00:00:00Z".to_string(),
                     session_id: "shared-search-session".to_string(),
                     session_name: None,

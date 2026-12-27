@@ -347,6 +347,7 @@ pub fn to_usage_entries(session: &ChatSession, path: &Path) -> Vec<UsageEntry> {
             });
 
             UsageEntry {
+                merged_requests: false,
                 timestamp,
                 session_id: session_id.clone(),
                 session_name: session_name.clone(),

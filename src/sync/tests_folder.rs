@@ -5,7 +5,7 @@ use super::folder::{publish, pull, PullStatus};
 use super::store::{self, RemoteDevice, ReplaceError};
 use super::{remote_device_id, DeviceScope};
 use crate::db::{self, DatedUsageEntry, UsageDayRecordWithAssistant};
-use crate::pricing::load_prepared_pricing_rules;
+use crate::pricing::Pricing;
 use crate::reporting::{group_sessions, summarize_session_usage};
 use flate2::read::GzDecoder;
 use rusqlite::{params, Connection};
@@ -111,15 +111,15 @@ impl Computer {
 
     /// 用報表的彙總程式計算。直接加總資料列會漏掉「只剩累計值」這類錯誤。
     fn total(&self, scope: &DeviceScope) -> u64 {
-        let rules = load_prepared_pricing_rules();
+        let rules = Pricing::load();
         let rows = self.range(scope);
         group_sessions(
             rows.iter()
                 .map(|row| (&row.entry, row.assistant_type.as_str())),
         )
-        .values()
-        .map(|group| {
-            summarize_session_usage(&rules, &group.entries)
+        .iter()
+        .map(|(identity, group)| {
+            summarize_session_usage(&rules, &identity.assistant_type, &group.entries)
                 .usage
                 .total_tokens
         })

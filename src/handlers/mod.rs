@@ -125,6 +125,8 @@ pub struct SessionSummary {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    /// 找不到官方價格的用量，沒有計入 `cost_usd`。
+    pub unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,

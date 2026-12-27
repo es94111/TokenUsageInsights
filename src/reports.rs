@@ -8,7 +8,7 @@ use crate::handlers::{
     aggregate_usage_details, dated_entries, MonthlyDailyBreakdown, MonthlyDetailsResponse,
     UsageDetailsResponse, YearlyDetailsResponse, YearlyMonthlyBreakdown,
 };
-use crate::pricing::load_prepared_pricing_rules;
+use crate::pricing::Pricing;
 use crate::reporting::build_period_report;
 use crate::sync::{report::usage_by_device, DeviceScope};
 use rusqlite::Connection;
@@ -23,7 +23,7 @@ pub fn daily(
     if rows.is_empty() {
         return Ok(None);
     }
-    let pricing_rules = load_prepared_pricing_rules();
+    let pricing_rules = Pricing::load();
     let (summary, sessions, raw_entries, models) = aggregate_usage_details(&rows, &pricing_rules);
     let devices = usage_by_device(
         rows.iter()
@@ -70,7 +70,7 @@ fn by_day(period: String, entries: &[DatedUsageEntry]) -> Option<MonthlyDetailsR
     if entries.is_empty() {
         return None;
     }
-    let pricing_rules = load_prepared_pricing_rules();
+    let pricing_rules = Pricing::load();
     let report = build_period_report(entries, str::to_string, &pricing_rules);
     Some(MonthlyDetailsResponse {
         year_month: period,
@@ -107,7 +107,7 @@ pub fn yearly(
     if entries.is_empty() {
         return Ok(None);
     }
-    let pricing_rules = load_prepared_pricing_rules();
+    let pricing_rules = Pricing::load();
     let report = build_period_report(
         &entries,
         |date| date.get(..7).unwrap_or("Unknown").to_string(),
