@@ -840,7 +840,7 @@ pub fn get_db_conn() -> Result<Connection, String> {
     let dir = get_insights_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("無法建立資料庫目錄 {:?}: {}", dir, error))?;
     allow_only_the_owner(&dir);
-    let db_path = dir.join("token_usage_insights.db");
+    let db_path = database_path();
 
     // Automatically move old centralized database if it exists in the legacy folder
     if !db_path.exists() {
@@ -868,6 +868,11 @@ pub fn get_db_conn() -> Result<Connection, String> {
          PRAGMA temp_store = MEMORY;",
     );
     Ok(conn)
+}
+
+/// 看板與原生面板共用的資料庫。
+pub fn database_path() -> PathBuf {
+    get_insights_dir().join("token_usage_insights.db")
 }
 
 /// Initialize SQLite DB tables and indexes

@@ -44,6 +44,15 @@ pub fn daily(
     }))
 }
 
+/// 有資料的月份，由新到舊。
+pub fn months(
+    conn: &Connection,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<String>, String> {
+    db::get_available_months(conn, assistant, scope)
+}
+
 pub fn monthly(
     conn: &Connection,
     year_month: &str,

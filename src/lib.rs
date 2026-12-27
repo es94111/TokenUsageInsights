@@ -22,6 +22,7 @@ pub mod pi;
 pub mod prices;
 pub mod pricing;
 pub mod pricing_config;
+pub mod reader;
 pub mod reporting;
 pub mod reports;
 pub mod session_details;

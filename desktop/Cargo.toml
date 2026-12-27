@@ -1,0 +1,30 @@
+[package]
+name = "token-panel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.101"
+publish = false
+
+# 自己的工作區與 Cargo.lock，看板的建置不會帶入畫面工具的套件。
+[workspace]
+
+[dependencies]
+futures = "0.3"
+gpui-kit = "=1.1.0"
+sys-locale = "0.3"
+token-usage-insights = { path = ".." }
+
+[build-dependencies]
+serde = "1"
+serde_json = "1.0.157"
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = { version = "1.0.157", features = ["float_roundtrip"] }
+
+[[test]]
+name = "shots"
+# 需要主執行緒與 Metal，手動執行：cargo test --test shots
+test = false
+harness = false

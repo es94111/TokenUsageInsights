@@ -1,0 +1,36 @@
+# 原生面板
+
+Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gpui-kit) 製作。目前只有月報，還不能取代看板，也沒有隨版本發布。
+
+- 直接呼叫後端函式庫，不開任何連接埠。
+- 只用唯讀連線讀資料庫，不收集也不修改資料，可以和看板同時執行。
+
+## 執行
+
+第一次會自動下載 `rust-toolchain.toml` 指定的 Rust 版本。
+
+```bash
+cd desktop
+cargo run --release
+```
+
+用另一個資料夾的資料庫測試：`INSIGHTS_DIR=<資料夾> cargo run --release`
+
+## 測試
+
+```bash
+cargo test
+# 不開視窗，把畫面存成圖片
+DB=<資料庫> SHOTS=<輸出資料夾> cargo test --release --test shots
+```
+
+## 規則
+
+- 記錄檔裡的文字都不可信。顯示前要去掉控制字元並限制長度。
+- 所有文字放在 `locales/*.json`。五種語言缺一個，或 `{佔位符}` 不同，就無法建置。
+- 數字的寫法以 `calc/format.rs` 為準，和看板相同。
+- `gpui-kit` 的版本鎖死。升級時要重跑全部測試並重新檢查畫面。
+
+## 已知問題
+
+- `zbus` 5.19.0 有 [RUSTSEC-2026-0724](https://rustsec.org/advisories/RUSTSEC-2026-0724)。只有 Linux 會用到，要等 gpui 更新，推出 Linux 版之前必須解決。
