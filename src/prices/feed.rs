@@ -75,12 +75,16 @@ pub fn load_saved() {
 }
 
 /// 回傳這份檔案是不是至少和使用中的一樣新；較舊的不可以蓋掉磁碟上的檔案。
+///
+/// 價格沒有變動時版本號不變，但每天的核對時間會更新。畫面上的核對時間與哪些預告已經成為歷史
+/// 都看它，所以同一版較新的核對結果也要採用。
 fn use_if_newer(book: PriceBook) -> Result<bool, String> {
     let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
     accept(current.book(), &book)?;
-    let using = current.book().revision;
-    let is_current = book.revision >= using;
-    if book.revision > using {
+    let age = |book: &PriceBook| (book.revision, book.generated_at);
+    let using = age(current.book());
+    let is_current = age(&book) >= using;
+    if age(&book) > using {
         *current = Arc::new(PriceIndex::new(book));
     }
     Ok(is_current)
@@ -352,8 +356,24 @@ mod tests {
             content: serde_json::to_vec(&older).unwrap(),
             etag: Some("\"c\"".to_string()),
         };
-        assert!(save(&dir, second, Ok(older)).error.is_none());
+        let third = save(&dir, second, Ok(older));
+        assert!(third.error.is_none());
         assert_eq!(fs::read(dir.join("v1.json")).unwrap(), content);
+
+        // 價格沒有變動時版本相同，仍要採用較新的核對時間；之後不可以再換回較舊的。
+        let mut checked = PriceBook::bundled();
+        checked.generated_at += chrono::Duration::hours(1);
+        let newer = serde_json::to_vec(&checked).unwrap();
+        for next in [&newer, &content] {
+            let next = Download::New {
+                content: next.clone(),
+                etag: None,
+            };
+            assert!(save(&dir, third.clone(), Ok(next)).error.is_none());
+            assert_eq!(fs::read(dir.join("v1.json")).unwrap(), newer);
+            let using = crate::prices::current().book().generated_at;
+            assert_eq!(using, checked.generated_at);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 }

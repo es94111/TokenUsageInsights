@@ -386,7 +386,7 @@ Usage:
 3. Select Pi Coding Agent on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-Pi Coding Agent cost is always read directly from each session's own per-turn `usage.cost` and related usage data. Unlike Grok Build, there is no context-snapshot estimation fallback because Pi natively reports authoritative token and cost usage per turn.
+Pi Coding Agent records the token count of every call, and the `usage.cost` recorded in the session is used as the cost. A reported cost of `0` means it does not know the price, so the official price at the time of the call is used instead. Records that `/fork` and `/clone` copy into a new session are not counted twice.
 
 * * *
 
@@ -407,7 +407,7 @@ Usage:
 3. Select OMP on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-OMP cost is always read directly from each session's own per-turn `usage.cost` and related usage data. Unlike Grok Build, there is no context-snapshot estimation fallback because OMP natively reports authoritative token and cost usage per turn.
+OMP records the token count of every call, and the `usage.cost` recorded in the session is used as the cost. A reported cost of `0` means it does not know the price, so the official price at the time of the call is used instead. Records that `/fork` and `/clone` copy into a new session are not counted twice.
 
 * * *
 
