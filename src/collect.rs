@@ -7,7 +7,7 @@ use std::{
     io::{Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// 同一時間只有一個程式在收集。兩個程式讀同一個記錄檔時，可能把同一筆用量算兩次。
@@ -109,19 +109,20 @@ fn dashboard(folder: &Path) -> Option<SocketAddr> {
     let address = written.and_then(|text| text.trim().parse::<SocketAddr>().ok());
     // v1.14.1 以前的看板不會寫下位址。
     let address = address.unwrap_or(SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 3003));
-    let mine = address.ip().is_loopback() && serves(address, folder);
+    let mine = address.ip().is_loopback() && serves(address, folder, pid);
     mine.then_some(address)
 }
 
 /// 這個位址是不是正在使用 `folder` 的看板。沒有很快回答就當成不是。
-fn serves(address: SocketAddr, folder: &Path) -> bool {
+fn serves(address: SocketAddr, folder: &Path, pid: u32) -> bool {
     let Ok(version) = get(address, "/api/version", Duration::from_secs(3)) else {
         return false;
     };
     match version["data_dir"].as_str() {
         Some(theirs) => is_same_folder(Path::new(theirs), folder),
-        // v1.14.1 以前的看板沒有說明資料夾。資料夾裡的 PID 還活著，當成同一個。
-        None => version["version"].is_string(),
+        // v1.14.1 以前的看板沒有說明資料夾，要確定資料夾裡的 PID 真的是看板。PID 被別的程式
+        // 用掉時，回答的可能是另一個資料夾的看板。
+        None => version["version"].is_string() && crate::updater::is_dashboard_program(pid),
     }
 }
 
@@ -149,17 +150,26 @@ fn get(address: SocketAddr, path: &str, limit: Duration) -> Result<serde_json::V
     let describe = |error: std::io::Error| format!("看板沒有回應: {error}");
     let mut stream = TcpStream::connect_timeout(&address, limit.min(Duration::from_secs(5)))
         .map_err(describe)?;
-    stream.set_read_timeout(Some(limit)).map_err(describe)?;
+    let until = Instant::now() + limit;
     stream.set_write_timeout(Some(limit)).map_err(describe)?;
     let request = format!("GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
     stream.write_all(request.as_bytes()).map_err(describe)?;
     let mut answer = Vec::new();
     // 回應只有一小段 JSON。
-    const LARGEST: u64 = 64 * 1024;
-    stream
-        .take(LARGEST)
-        .read_to_end(&mut answer)
-        .map_err(describe)?;
+    const LARGEST: usize = 64 * 1024;
+    let mut part = [0; 4096];
+    while answer.len() < LARGEST {
+        // 對方一次只回一點點時，每次讀取都不會逾時，所以要看全部用了多久。
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(describe(std::io::ErrorKind::TimedOut.into()));
+        }
+        stream.set_read_timeout(Some(left)).map_err(describe)?;
+        match stream.read(&mut part).map_err(describe)? {
+            0 => break,
+            length => answer.extend_from_slice(&part[..length]),
+        }
+    }
     let answer = String::from_utf8_lossy(&answer);
     let status = answer.split_whitespace().nth(1).unwrap_or_default();
     let body = answer.split_once("\r\n\r\n").map_or("", |(_, body)| body);
@@ -255,14 +265,15 @@ mod tests {
             let address = free.local_addr().unwrap().to_string();
             drop(free);
             assert_eq!(at(&address), None);
-            // 別的資料夾的看板、不是看板的程式，以及不說明資料夾的舊版看板。
+            // 別的資料夾的看板、不是看板的程式，以及這個資料夾的看板。
             let other = new_folder("collect-other");
             let not_found = "HTTP/1.1 404 Not Found\r\n\r\n".to_string();
             for (answer, is_mine) in [
                 (version(Some(&other)), false),
                 (not_found, false),
                 ("HTTP/1.1 200 OK\r\n\r\nhello".to_string(), false),
-                (version(None), true),
+                // 舊版看板沒有說明資料夾，而這個 PID 不是看板。
+                (version(None), false),
                 (version(Some(&root)), true),
             ] {
                 let (address, asked) = dashboard_that_says(vec![answer.clone()]);
@@ -282,6 +293,20 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(get(address, "/api/version", Duration::from_millis(200)).is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
+
+        // 一次只回一個字，也不能一直等下去。
+        let slow = std::thread::spawn(move || {
+            // 第一個是上面那次連線。
+            let _first = listener.accept().unwrap();
+            let (mut stream, _) = listener.accept().unwrap();
+            while stream.write_all(b"H").is_ok() {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        assert!(get(address, "/api/version", Duration::from_millis(400)).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+        slow.join().unwrap();
 
         let failed =
             "HTTP/1.1 500 Internal Server Error\r\n\r\n{\"message\": \"同步失敗: 磁碟滿了\"}";

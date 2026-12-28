@@ -21,8 +21,9 @@ trap 'rm -rf "$work"' EXIT
 new="$work/Token 戰情室.app"
 mkdir -p "$new/Contents/MacOS" "$new/Contents/Resources" "$out"
 cp "$root/desktop/target/release/token-panel" "$new/Contents/MacOS/token-panel"
-# 設定教學的指令要用到收集腳本，它會從程式往上層找 `shell`。
+# 設定教學的指令要用到收集腳本。
 cp -R "$root/shell" "$new/Contents/Resources/shell"
+cp -R "$root/desktop/assets/licenses" "$new/Contents/Resources/licenses"
 
 icons="$work/icon.iconset"
 mkdir "$icons"
