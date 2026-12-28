@@ -46,12 +46,12 @@ jobs:
       - name: Start from the published file
         if: github.event_name != 'pull_request'
         env:
-          URL: https://raw.githubusercontent.com/${{ github.repository }}/prices/v1.json
+          URL: https://raw.githubusercontent.com/${{ github.repository }}/prices
         run: |
           set -euo pipefail
           # 只有確定分支還不存在（404）時，才從 main 內附的檔案開始；其他錯誤必須停止，
           # 否則會用較舊的檔案蓋掉已發布的歷史價格。
-          status="$(curl -sS --max-time 30 -o published.json -w '%{http_code}' "$URL")"
+          status="$(curl -sS --max-time 30 -o published.json -w '%{http_code}' "$URL/v1.json")"
           case "$status" in
             200) node -e '
               const read = (path) => JSON.parse(require("fs").readFileSync(path, "utf8"));
@@ -60,6 +60,13 @@ jobs:
               }' ;;
             404) echo "第一次發布，使用 main 內附的價格檔。" ;;
             *) echo "::error::無法讀取已發布的價格檔（HTTP $status）"; exit 1 ;;
+          esac
+          # 上次還沒確認的改價，用來記住新價格是哪一天出現的。
+          status="$(curl -sS --max-time 30 -o prices/pending.json -w '%{http_code}' "$URL/pending.json")"
+          case "$status" in
+            200) ;;
+            404) rm -f prices/pending.json ;;
+            *) echo "::error::無法讀取待確認的改價（HTTP $status）"; exit 1 ;;
           esac
       - name: Compare with official prices
         id: prices
@@ -75,6 +82,7 @@ jobs:
           name: prices
           path: |
             prices/v1.json
+            prices/pending.json
             prices-report.md
           if-no-files-found: error
           retention-days: 30
@@ -105,8 +113,8 @@ jobs:
           else
             git checkout -q --orphan prices
           fi
-          cp ../artifact/prices/v1.json v1.json
-          git add v1.json
+          cp ../artifact/prices/v1.json ../artifact/prices/pending.json .
+          git add v1.json pending.json
           if git diff --cached --quiet; then exit 0; fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
