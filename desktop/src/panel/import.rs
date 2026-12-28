@@ -26,6 +26,10 @@ use gpui_kit::{
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 use token_usage_insights::{
     collect, db,
@@ -54,7 +58,7 @@ const RESULT: Style = Style {
 
 /// 讀好、還沒匯入的檔案。
 pub(super) struct Import {
-    file: Option<UsageDayImportRequest>,
+    file: Option<Arc<UsageDayImportRequest>>,
     name: String,
     /// 檔案標示的來源；舊檔案沒有。
     source: Option<String>,
@@ -63,6 +67,8 @@ pub(super) struct Import {
     pub target: Option<String>,
     /// 正在寫入。
     working: bool,
+    /// 第幾次開啟，寫入完成時才知道視窗是不是同一個。
+    serial: usize,
 }
 
 /// 某個 Agent 最近的匯入。
@@ -101,7 +107,10 @@ impl Problem {
 
 /// 檢查檔案內容。規則和網頁相同，寫入前後端會再檢查一次。
 fn read(content: &[u8], name: String) -> Result<Import, Problem> {
-    let whole: serde_json::Value = serde_json::from_slice(content).map_err(|_| Problem::NotJson)?;
+    // 有些編輯器存檔時會在最前面加上 BOM。
+    let content = content.strip_prefix(b"\xef\xbb\xbf").unwrap_or(content);
+    let mut whole: serde_json::Value =
+        serde_json::from_slice(content).map_err(|_| Problem::NotJson)?;
     let count = whole["records"].as_array().map_or(0, Vec::len);
     if count == 0 {
         return Err(Problem::NoRecords);
@@ -117,23 +126,28 @@ fn read(content: &[u8], name: String) -> Result<Import, Problem> {
         }
         _ => return Err(Problem::BadSource),
     };
-    let dates = whole["date"]
-        .as_str()
-        .unwrap_or_default()
-        .trim()
-        .to_string();
+    // 日期只用來說明內容；年份可能寫成數字。
+    let dates = match &whole["date"] {
+        serde_json::Value::String(date) => date.trim().to_string(),
+        serde_json::Value::Number(date) => date.to_string(),
+        _ => String::new(),
+    };
+    whole["date"] = dates.clone().into();
     let file = serde_json::from_value::<UsageDayImportRequest>(whole);
     let file = file.map_err(|error| Problem::Other(error.to_string()))?;
     Ok(Import {
-        file: Some(file),
+        file: Some(Arc::new(file)),
         name,
         source,
         dates,
         count,
         target: None,
         working: false,
+        serial: SERIAL.fetch_add(1, Ordering::Relaxed),
     })
 }
+
+static SERIAL: AtomicUsize = AtomicUsize::new(0);
 
 fn read_file(path: &Path) -> Result<Import, Problem> {
     let describe = |error: std::io::Error| Problem::Other(error.to_string());
@@ -392,24 +406,28 @@ impl Panel {
         let Some(import) = self.import_mut().filter(|import| import.is_ready()) else {
             return;
         };
-        let (Some(file), Some(target)) = (import.file.take(), import.target.clone()) else {
+        let (Some(file), Some(target)) = (import.file.clone(), import.target.clone()) else {
             return;
         };
         import.working = true;
-        let payload = UsageDayImportRequest {
-            confirmed_assistant: Some(target.clone()),
-            source_file_name: Some(import.name.clone()),
-            date: Some(if import.dates.is_empty() {
-                t(k::IMPORT_ALL_DATES, cx).to_string()
-            } else {
-                import.dates.clone()
-            }),
-            ..file
+        let serial = import.serial;
+        let (name, dates) = (import.name.clone(), import.dates.clone());
+        let dates = if dates.is_empty() {
+            t(k::IMPORT_ALL_DATES, cx).to_string()
+        } else {
+            dates
         };
         self.writing = true;
         cx.notify();
         let agent = target.clone();
         let job = work(move || {
+            // 失敗時還要再試，所以檔案的內容留在視窗裡。
+            let payload = UsageDayImportRequest {
+                confirmed_assistant: Some(agent.clone()),
+                source_file_name: Some(name),
+                date: Some(dates),
+                ..UsageDayImportRequest::clone(&file)
+            };
             let mut conn = db::open_existing(&database)?;
             handlers::import_usage(&mut conn, &agent, "all", payload)
                 .map_err(|error| error.message().to_string())
@@ -418,8 +436,12 @@ impl Panel {
             let result = job.await;
             this.update_in(cx, |this, window, cx| {
                 this.writing = false;
-                if this.import().is_some() {
+                // 寫入時可能已經關掉視窗，又開了另一個檔案。
+                let mine = this.import().is_some_and(|import| import.serial == serial);
+                if mine && result.is_ok() {
                     this.close_sheet(window, cx);
+                } else if mine && let Some(import) = this.import_mut() {
+                    import.working = false;
                 }
                 let language = i18n::lang(cx);
                 match result {
@@ -955,6 +977,14 @@ mod tests {
             problem(r#"{"assistant": "codex", "records": [{}]}"#),
             Problem::Other(_)
         ));
+    }
+
+    #[test]
+    fn a_byte_order_mark_and_a_numeric_year_are_fine() {
+        let record = r#"{"timestamp": "2026-12-05T00:00:00Z", "session_id": "s", "turn_no": 1}"#;
+        let text = format!("\u{feff}{{\"date\": 2026, \"records\": [{record}]}}");
+        let import = read(text.as_bytes(), "x.json".into()).ok().unwrap();
+        assert_eq!((import.dates.as_str(), import.count), ("2026", 1));
     }
 
     #[test]

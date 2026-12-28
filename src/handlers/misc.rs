@@ -22,6 +22,8 @@ pub struct AppVersionResponse {
     pub syncing: bool,
     pub initial_sync_completed: bool,
     pub data_revision: u64,
+    /// 桌面程式用它確認這是不是同一個資料夾的看板。
+    pub data_dir: String,
 }
 
 pub async fn get_app_version() -> Json<AppVersionResponse> {
@@ -32,10 +34,11 @@ pub async fn get_app_version() -> Json<AppVersionResponse> {
         syncing: sync_status.syncing,
         initial_sync_completed: sync_status.initial_sync_completed,
         data_revision: sync_status.data_revision,
+        data_dir: db::get_insights_dir().to_string_lossy().into_owned(),
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UsageDayImportRequest {
     #[serde(default)]
     pub assistant: Option<String>,

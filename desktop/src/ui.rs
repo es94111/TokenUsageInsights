@@ -786,12 +786,12 @@ pub fn focus_marks(focus: &FocusHandle, radius: f32, window: &Window, cx: &App) 
     marks
 }
 
-/// 名稱來自記錄檔。換行會讓文字排版出錯，過長則拖慢畫面。
+/// 名稱來自記錄檔。換行會讓文字排版出錯，過長則拖慢畫面；看不見的字元要寫出來，否則
+/// 改變方向的字元會讓後面的文字反過來，蓋住旁邊的按鈕。
 pub fn one_line(text: &str) -> String {
-    text.chars()
-        .take(200)
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    let plain = |c: char| if c.is_control() { ' ' } else { c };
+    let text: String = text.chars().take(200).map(plain).collect();
+    crate::text::markdown::visible(&text)
 }
 
 /// `start` 之後第 `ix` 列的高度。版面只能對齊到半個像素，逐列各自取整數會讓
@@ -804,6 +804,12 @@ pub fn slot(start: f32, height: f32, ix: usize) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_characters_in_names_are_written_out() {
+        assert_eq!(one_line("a\nb\u{202e}txt.exe"), "a b⟨U+202E⟩txt.exe");
+        assert_eq!(one_line(&"字".repeat(300)).chars().count(), 200);
+    }
 
     #[test]
     fn rows_of_a_long_table_add_up() {

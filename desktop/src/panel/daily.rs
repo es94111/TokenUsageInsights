@@ -81,6 +81,8 @@ pub(super) struct Day {
     pub folders: Vec<(String, String)>,
     /// 網址指定的工作目錄，讀到當天的資料後才能比對。
     asked: Option<String>,
+    /// 目前的目錄來自網址。換日期時保留，自己選的則會清除，和網頁相同。
+    linked: Option<String>,
     pub shown: Shown,
     /// 趨勢圖上的每一點是第幾個會話。
     plotted: Vec<usize>,
@@ -215,6 +217,7 @@ impl Day {
             folder: None,
             folders: Vec::new(),
             asked: None,
+            linked: None,
             shown: Shown::default(),
             plotted: Vec::new(),
             search,
@@ -260,15 +263,26 @@ impl Day {
         self.clear = true;
     }
 
-    /// 選取的目錄；網址剛指定、還沒讀到資料時是指定的那一個。
-    pub fn wanted_folder(&self) -> Option<String> {
-        let asked = self.asked.clone().or(self.folder.clone());
-        asked.filter(|folder| !folder.is_empty())
+    /// 選取的目錄；網址剛指定、還沒讀到資料時是指定的那一個。`moving` 代表正要換到另一天，
+    /// 這時自己選的目錄即將清除。
+    pub fn wanted_folder(&self, moving: bool) -> Option<String> {
+        let kept = if moving { &self.linked } else { &self.folder };
+        let asked = self.asked.as_ref().or(kept.as_ref());
+        asked.filter(|folder| !folder.is_empty()).cloned()
     }
 
     /// 下一次讀到資料時只看這個目錄。
     pub fn ask_folder(&mut self, folder: String) {
+        self.linked = None;
         self.asked = Some(folder);
+    }
+
+    /// 換到另一天：網址帶入的目錄仍然有效，自己選的清除。
+    pub fn leave_day(&mut self) {
+        self.folder = None;
+        if self.asked.is_none() {
+            self.asked = self.linked.clone();
+        }
     }
 
     fn in_folder(&self, session: &SessionSummary) -> bool {
@@ -340,7 +354,7 @@ impl Panel {
     ) {
         self.live.finished(true);
         if !same {
-            self.day.folder = None;
+            self.day.leave_day();
             self.day.forget_search();
         }
         self.filter_day(hovered, cx);
@@ -354,6 +368,7 @@ impl Panel {
 
     pub(super) fn choose_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         self.day.folder = folder;
+        self.day.linked = None;
         self.filter_day(None, cx);
         cx.notify();
     }
@@ -375,6 +390,10 @@ impl Panel {
         day.folders = sessions::folders(&report.sessions, &report.home_dir);
         if let Some(asked) = &day.asked {
             day.folder = sessions::find_folder(&day.folders, asked, &report.home_dir);
+            // 找到過才記住，否則很久以前的網址會突然套用到別的報表。
+            if day.folder.is_some() {
+                day.linked = Some(asked.clone());
+            }
         }
         let known = |folder: &String| day.folders.iter().any(|(id, _)| id == folder);
         day.folder = day.folder.take().filter(known);

@@ -368,6 +368,9 @@ impl Panel {
     pub fn link(&self) -> Link {
         let query = &self.wanted;
         let is_day = query.period.is_day();
+        let moving = (self.page.as_ref()).is_none_or(|page| {
+            page.query.period != query.period || page.query.agent != query.agent
+        });
         Link {
             agent: Some(query.agent.clone()),
             tab: Some(match query.period {
@@ -382,7 +385,7 @@ impl Panel {
                 _ => None,
             },
             device: Some(query.device.clone()),
-            folder: self.day.wanted_folder().filter(|_| is_day),
+            folder: self.day.wanted_folder(moving).filter(|_| is_day),
             trend: is_day.then_some(self.settings.trend),
         }
     }

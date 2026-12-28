@@ -14,7 +14,7 @@ use gpui_kit::{
     MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, Style, Window, fill,
     outline, point, px, quad, size,
 };
-use std::{cell::RefCell, ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, ops::Range, rc::Rc};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 /// 選取的起點與終點：第幾段文字，以及文字裡的位置。
@@ -30,7 +30,11 @@ pub struct Selection {
     moved: Option<Point<Pixels>>,
     away: f32,
     /// 選到的每一段文字，捲出畫面後仍要能複製。
-    texts: std::collections::BTreeMap<usize, Rc<Page>>,
+    texts: BTreeMap<usize, Rc<Page>>,
+    /// 按下滑鼠時碰到了文字；沒有碰到就取消選取。
+    touched: bool,
+    /// 這一格畫面捲動過，每一段都要重新和滑鼠比較距離。
+    scrolled: bool,
 }
 
 pub type Shared = Rc<RefCell<Selection>>;
@@ -56,18 +60,56 @@ impl Selection {
     }
 
     pub fn text(&self) -> Option<String> {
+        self.text_with(|_| Vec::new())
+    }
+
+    /// 選到的文字。中間沒有畫過的段落還沒有排版，由 `missing` 提供編號與內容。
+    pub fn text_with(
+        &self,
+        missing: impl FnOnce(Range<usize>) -> Vec<(usize, String)>,
+    ) -> Option<String> {
         let (from, to) = self.range()?;
-        let parts = self.texts.range(from.0..=to.0).map(|(ix, page)| {
+        let mut parts: BTreeMap<_, _> = missing(from.0..to.0 + 1).into_iter().collect();
+        for (ix, part) in &mut parts {
+            // 起點與終點只選到一部分。
+            *part = part[self.within(*ix, part.len())].to_string();
+        }
+        for (ix, page) in self.texts.range(from.0..=to.0) {
             let range = self.within(*ix, page.text.len());
-            page.text[range].trim_end_matches('\n')
-        });
+            parts.insert(*ix, page.text[range].to_string());
+        }
+        let parts = parts.values().map(|part| part.trim_end_matches('\n'));
         let text = parts.collect::<Vec<_>>().join("\n");
         (!text.is_empty()).then_some(text)
     }
 
-    /// 全選：內容由呼叫端提供，因為看不到的部分還沒有排版。
-    pub fn is_empty(&self) -> bool {
-        self.range().is_none()
+    /// 從第 `from` 段開頭選到 `to`。
+    pub fn select(&mut self, from: usize, to: Place) {
+        self.clear();
+        self.start = Some((from, 0));
+        self.end = to;
+    }
+
+    /// 正在拖曳時，目前的滑鼠位置。
+    pub fn dragging(&self) -> Option<Point<Pixels>> {
+        self.moved.filter(|_| self.dragging)
+    }
+
+    /// 每一格畫面開始前呼叫。`scrolled` 代表內容移動過。
+    pub fn frame(&mut self, scrolled: bool) {
+        self.scrolled = scrolled && self.dragging;
+        if self.scrolled {
+            self.away = f32::MAX;
+        }
+    }
+
+    /// 按下滑鼠時最先呼叫，最後用 [`Self::is_touched`] 看有沒有按到文字。
+    pub fn press(&mut self) {
+        self.touched = false;
+    }
+
+    pub fn is_touched(&self) -> bool {
+        self.touched
     }
 }
 
@@ -153,6 +195,18 @@ impl View {
         Some(ContentMask { bounds })
     }
 
+    /// 這一段離滑鼠最近時，把選取的終點移過來。滑鼠在兩段文字之間的空白時也有一段最近。
+    fn reach(&self, selection: &mut Selection, at: Point<Pixels>, origin: Point<Pixels>) -> bool {
+        let y = f32::from(at.y - origin.y);
+        let away = (-y).max(y - self.page.height).max(0.0);
+        if away >= selection.away {
+            return false;
+        }
+        selection.away = away;
+        let next = (self.ix, self.at(at, origin));
+        std::mem::replace(&mut selection.end, next) != next
+    }
+
     /// 滑鼠底下是哪個字；不在文字上時取最近的。
     fn at(&self, at: Point<Pixels>, origin: Point<Pixels>) -> usize {
         let (x, y) = (f32::from(at.x - origin.x), f32::from(at.y - origin.y));
@@ -196,8 +250,7 @@ fn index(row: &flow::Row, x: f32) -> usize {
     let mut found = row.range.start;
     for piece in &row.pieces {
         if x >= piece.x {
-            let inside = px(x - piece.x);
-            found = piece.range.start + piece.line.closest_index_for_x(inside);
+            found = piece.range.start + piece.index(x - piece.x);
         }
     }
     found.min(row.range.end)
@@ -272,6 +325,12 @@ impl Element for View {
         }
         let selected = {
             let mut selection = self.selection.borrow_mut();
+            // 按著滑鼠捲動時，滑鼠沒有移動，底下的文字卻換了。
+            if let Some(at) = selection.dragging().filter(|_| selection.scrolled)
+                && self.reach(&mut selection, at, origin)
+            {
+                window.refresh();
+            }
             let selected = selection.within(self.ix, self.page.text.len());
             if !selected.is_empty() {
                 selection.texts.insert(self.ix, self.page.clone());
@@ -471,6 +530,7 @@ impl View {
                 selection.end = (this.ix, range.end);
             }
             selection.dragging = event.click_count == 1;
+            selection.touched = true;
             window.refresh();
         });
 
@@ -483,21 +543,12 @@ impl View {
             if !selection.dragging || event.pressed_button != Some(MouseButton::Left) {
                 return;
             }
-            // 滑鼠在兩段文字之間的空白時，取離它最近的那一段。
-            let y = f32::from(event.position.y - origin.y);
-            let away = (-y).max(y - this.page.height).max(0.0);
-            let moved = selection.moved != Some(event.position);
-            if moved {
+            if selection.moved != Some(event.position) {
                 selection.moved = Some(event.position);
                 selection.away = f32::MAX;
             }
-            if away < selection.away {
-                selection.away = away;
-                let next = (this.ix, this.at(event.position, origin));
-                if selection.end != next {
-                    selection.end = next;
-                    window.refresh();
-                }
+            if this.reach(&mut selection, event.position, origin) {
+                window.refresh();
             }
         });
 
@@ -572,7 +623,7 @@ fn place(row: &flow::Row, ix: usize) -> f32 {
     for piece in &row.pieces {
         if ix >= piece.range.start {
             let inside = ix.min(piece.range.end) - piece.range.start;
-            x = piece.x + f32::from(piece.line.x_for_index(inside));
+            x = piece.x + piece.place(inside);
         }
     }
     x

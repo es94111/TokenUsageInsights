@@ -128,6 +128,29 @@ fn mono(text: &str) -> Inline {
     Inline::plain(visible(text), look)
 }
 
+impl Entry {
+    /// 這一則有沒有 `words`，已經用 [`normalize`] 整理過。標記符號（例如 `**`）不算內容。
+    pub fn contains(&self, words: &str) -> bool {
+        let has = |text: &str| find(&normalize(text), words).is_some();
+        match &self.content {
+            Content::Message(message) => {
+                let reasoning = message.reasoning.as_ref();
+                find(&message.search, words).is_some()
+                    || has(&message.source)
+                    || reasoning.is_some_and(|reasoning| has(&reasoning.text))
+            }
+            Content::Detail(_, body) | Content::Line(body) => has(&body.text),
+            Content::Tool {
+                name,
+                arguments,
+                output,
+                ..
+            } => [name, arguments, output].into_iter().any(|text| has(text)),
+            Content::Known(_) | Content::Usage => false,
+        }
+    }
+}
+
 pub fn entries(details: &SessionDetails) -> Vec<Entry> {
     let events = details.timeline.iter().enumerate();
     events.filter_map(|(ix, event)| entry(ix, event)).collect()

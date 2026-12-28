@@ -1429,3 +1429,160 @@ async fn guessed_and_missing_costs_are_marked_everywhere(cx: &mut TestAppContext
     let text = test.label("chat-cost").unwrap();
     assert!(text.starts_with('$') && text.ends_with(" est."), "{text}");
 }
+
+/// 建立一段 30 則的 Claude 對話，回傳會話的編號。
+fn talk(database: &Database) -> &'static str {
+    const ID: &str = "aaaaaaaa-0000-4000-8000-00000000000a";
+    static FOLDER: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        let folder =
+            std::env::temp_dir().join(format!("token-panel-claude-{}", std::process::id()));
+        let project = folder.join("projects/-work-app");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut lines = String::new();
+        for ix in 0..15 {
+            let at = format!("2026-12-02T02:{ix:02}:00.000Z");
+            let line = |kind: &str, message: serde_json::Value| {
+                let line = serde_json::json!({
+                    "type": kind, "sessionId": ID, "timestamp": at, "cwd": "/work/app",
+                    "version": "2.1.88", "uuid": format!("{kind}{ix}"), "message": message,
+                });
+                format!("{line}\n")
+            };
+            lines += &line(
+                "user",
+                serde_json::json!({"role": "user", "content": format!("question-{ix}")}),
+            );
+            let text = format!("answer-{ix} **bold**");
+            lines += &line(
+                "assistant",
+                serde_json::json!({
+                    "id": format!("msg_{ix}"), "role": "assistant", "model": "claude-opus-5-6",
+                    "content": [{"type": "text", "text": text}],
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                }),
+            );
+        }
+        std::fs::write(project.join(format!("{ID}.jsonl")), lines).unwrap();
+        // SAFETY: 這個檔案裡只有對話的測試會讀取它，而且都先經過這裡。
+        unsafe { std::env::set_var("CLAUDE_DIR", &folder) };
+        folder
+    });
+    let conn = Connection::open(&database.0).unwrap();
+    let path = FOLDER.join(format!("projects/-work-app/{ID}.jsonl"));
+    conn.execute(
+        "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, session_name,
+            transcript_path, turn_no, source_kind, model, cwd, delta_input, delta_output,
+            delta_total)
+         VALUES ('claude', '2026-12-02T02:55:00Z', '2026-12-02', ?1, 'talk', ?2, 1, 'legacy',
+            'claude-opus-5-6', '/work/app', 100, 20, 120)",
+        (ID, path.to_string_lossy()),
+    )
+    .unwrap();
+    ID
+}
+
+/// 清單只畫看得到的訊息，選取很長一段時仍要複製到全部。
+#[gpui_kit::test]
+async fn a_long_selection_copies_every_message(cx: &mut TestAppContext) {
+    let database = Database::new("talk");
+    talk(&database);
+    let mut test = Test::sized(&database, (1440.0, 700.0), |_| {}, cx).await;
+    // 會話表在畫面下方，先捲下去。
+    test.press("end");
+    test.click(("session-row", 0usize));
+    test.chat_ready();
+    let copied = |test: &mut Test| {
+        test.press("secondary-c");
+        let item = test.cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    };
+    let press = |test: &mut Test, id: usize, shift: bool| {
+        test.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find(("chat-message", id)).bounds();
+            let position = bounds.origin + point(px(40.0), bounds.size.height - px(24.0));
+            for down in [true, false] {
+                let modifiers = gpui_kit::Modifiers {
+                    shift,
+                    ..Default::default()
+                };
+                let event = if down {
+                    PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        ..Default::default()
+                    })
+                } else {
+                    PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        ..Default::default()
+                    })
+                };
+                window.dispatch_event(event, cx);
+                window.render_frame(cx);
+            }
+        });
+    };
+    // 點第一則，跳到最後，按住 Shift 再點最後一個問題。
+    press(&mut test, 0, false);
+    test.press("end");
+    press(&mut test, 28, true);
+    let text = copied(&mut test);
+    for ix in 1..14 {
+        assert!(text.contains(&format!("question-{ix}\n")), "{text}");
+        assert!(text.contains(&format!("answer-{ix} bold")), "{text}");
+    }
+    // 全選，順序和畫面相同。
+    test.press("secondary-a");
+    let text = copied(&mut test);
+    let all: Vec<String> = (0..15)
+        .map(|ix| format!("question-{ix}\nanswer-{ix} bold"))
+        .collect();
+    assert_eq!(text, all.join("\n"));
+    // 搜尋時只選到符合的訊息。
+    test.click("chat-search");
+    test.update(|window, cx| window.input("question-7", cx));
+    test.update(|window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+    });
+    test.press("tab");
+    test.press("tab");
+    test.press("secondary-a");
+    assert_eq!(copied(&mut test), "question-7");
+}
+
+/// 搜尋結果的位置不對時（記錄檔後來改變），開啟內容真的符合的那一則。
+#[gpui_kit::test]
+async fn a_search_result_finds_its_message_after_the_log_changed(cx: &mut TestAppContext) {
+    let database = Database::new("moved");
+    let id = talk(&database);
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute(
+        "INSERT INTO search_documents (session_key, assistant_type, session_id, source_kind,
+            date, timestamp, turn_no, item_index, content_kind, content)
+         VALUES (?1, 'claude', ?1, 'legacy', '2026-12-02', '2026-12-02T02:05:00Z', 5, 3,
+            'user_prompt', 'question-5')",
+        [id],
+    )
+    .unwrap();
+    drop(conn);
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    test.press("secondary-k");
+    test.click("finder-input");
+    test.update(|window, cx| window.input("question-5", cx));
+    test.search_ready();
+    test.press("enter");
+    test.chat_ready();
+    // 標示的那一則會捲到畫面上方。
+    let found = test.label(("chat-message", 10usize)).unwrap();
+    assert!(found.contains("question-5"), "{found}");
+    assert!(
+        test.label(("chat-message", 0usize)).is_none(),
+        "沒有捲到那一則"
+    );
+}

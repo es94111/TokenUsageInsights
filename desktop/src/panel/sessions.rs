@@ -94,6 +94,8 @@ struct Chip {
     width: f32,
     height: f32,
     element: Div,
+    /// 滑鼠停留時的完整名稱。
+    hint: Option<SharedString>,
 }
 
 /// 依寬度換行，和瀏覽器的 `flex-wrap` 相同。回傳每一行的徽章與高度。
@@ -122,12 +124,19 @@ fn tallest(line: &[Chip]) -> f32 {
     line.iter().map(|chip| chip.height).fold(0.0, f32::max)
 }
 
-fn stack(lines: Vec<Vec<Chip>>, gap: f32) -> Div {
+/// `id` 是哪一個會話的哪一欄。
+fn stack(id: (&'static str, usize), lines: Vec<Vec<Chip>>, gap: f32) -> impl IntoElement + use<> {
+    let mut count = 0;
     ui::column()
+        .id(id)
         .gap(px(gap))
-        .children(lines.into_iter().map(|line| {
+        .children(lines.into_iter().map(move |line| {
             let height = tallest(&line);
-            let chips = line.into_iter().map(|chip| chip.element);
+            count += line.len();
+            let start = count - line.len();
+            let chips = line.into_iter().enumerate();
+            let chips = chips.map(|(ix, chip)| table::hinted(start + ix, chip.element, chip.hint));
+            let chips = chips.collect::<Vec<_>>();
             ui::row().h(px(height)).gap(px(gap)).children(chips)
         }))
 }
@@ -170,6 +179,7 @@ fn small(
         width: width.min(room),
         height: 19.0,
         element: div().h(px(19.0)).child(element),
+        hint: None,
     }
 }
 
@@ -180,6 +190,7 @@ fn beside(source: &Source, window: &Window, cx: &App) -> Chip {
         width: width.min(160.0),
         height: 23.75,
         element: element.max_w(px(160.0)),
+        hint: source.hint(cx),
     }
 }
 
@@ -485,6 +496,7 @@ impl Panel {
             element: tinted(color(0x9b51e0, 0.1), color(0x9b51e0, 0.2))
                 .max_w(px(room))
                 .child(mono(model, 11.0, ui::MEDIUM, colors.badge_text).cut()),
+            hint: None,
         }];
         if session.assistant_type == "cursor"
             && let Some(source) = source_badge(&session.source_kind, &session.assistant_type, cx)
@@ -493,6 +505,7 @@ impl Panel {
                 width: source.width(),
                 height: 23.75,
                 element: source.element(cx),
+                hint: source.hint(cx),
             });
         }
         if let Some(effort) = session
@@ -511,6 +524,7 @@ impl Panel {
                     ui::SEMIBOLD,
                     colors.reasoning,
                 )),
+                hint: None,
             });
         }
         chips
@@ -781,7 +795,7 @@ impl Panel {
                     By::Model => {
                         let room = place.rooms.model;
                         let (lines, _) = wrap(self.model_chips(session, room, cx), room, 6.0);
-                        cell.child(stack(lines, 6.0))
+                        cell.child(stack(("model-chips", ix), lines, 6.0))
                     }
                     By::Turns => cell.child(badge(session.max_turn_no.to_string(), false, cx)),
                     By::Input | By::Output | By::Time => cell.child(text(colors.secondary)),
@@ -917,7 +931,7 @@ impl Panel {
             )
             .cut(),
         );
-        let chips = (!lines.is_empty()).then(|| stack(lines, gap));
+        let chips = (!lines.is_empty()).then(|| stack(("name-chips", ix), lines, gap));
         let connector = (nested && row.depth > 0).then(|| {
             div()
                 .absolute()

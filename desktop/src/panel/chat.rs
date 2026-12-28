@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
+    ops::Range,
     rc::Rc,
     time::Duration,
 };
@@ -282,6 +283,10 @@ pub(super) struct Chat {
     details: bool,
     pages: RefCell<Pages>,
     selection: Shared,
+    /// 上一格畫面捲到哪裡。
+    dragged_at: Cell<Option<ListOffset>>,
+    /// 內文可用的寬度。
+    column: Cell<f32>,
     /// 剛複製的訊息，以及成不成功。
     copied: Option<(usize, Task<()>)>,
     /// 剛跳到某一則。前一則有多高要畫過才知道，下一次畫面再往上移，露出前文。
@@ -349,6 +354,8 @@ impl Panel {
             details: false,
             pages: RefCell::default(),
             selection: Rc::new(RefCell::new(Selection::default())),
+            dragged_at: Cell::default(),
+            column: Cell::default(),
             copied: None,
             lift: Cell::default(),
             marked: None,
@@ -444,8 +451,24 @@ impl Panel {
         else {
             return;
         };
-        let Some(ix) = entries.iter().position(|entry| entry.event == *event) else {
-            return;
+        // 記錄檔可能在建立索引之後改變，位置就不對了：那一則沒有這段文字時，找最近的一則。
+        let words_found = |entry: &Entry| entry.contains(&chat::normalize(words));
+        let near = |entry: &&(usize, &Entry)| entry.1.event.abs_diff(*event);
+        let exact = entries.iter().position(|entry| entry.event == *event);
+        let ix = match exact.filter(|ix| words_found(&entries[*ix])) {
+            Some(ix) => ix,
+            None => {
+                let mut found = entries
+                    .iter()
+                    .enumerate()
+                    .filter(|entry| words_found(entry.1));
+                let found = found
+                    .by_ref()
+                    .min_by_key(|entry| near(&entry))
+                    .map(|found| found.0);
+                let Some(ix) = found.or(exact) else { return };
+                ix
+            }
         };
         let entry = &entries[ix];
         let kind = entry.kind;
@@ -577,8 +600,24 @@ impl Panel {
         cx.notify();
     }
 
-    fn copy_selected(&mut self, cx: &mut Context<Self>) {
-        let text = (self.chat.as_ref()).and_then(|chat| chat.selection.borrow().text());
+    /// 選取目前顯示的全部訊息。
+    fn select_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = self.shown_texts(0..usize::MAX, window, cx);
+        let Some(chat) = &self.chat else { return };
+        if let (Some(first), Some((last, text))) = (shown.first(), shown.last()) {
+            chat.selection
+                .borrow_mut()
+                .select(first.0, (*last, text.len()));
+            cx.notify();
+        }
+    }
+
+    fn copy_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.chat.as_ref().and_then(|chat| {
+            // 清單只畫看得到的訊息，中間沒有畫過的從內容補上。
+            let missing = |range| self.shown_texts(range, window, cx);
+            chat.selection.borrow().text_with(missing)
+        });
         if let Some(text) = text {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.notify(Note::Done, t(k::COPY_SUCCESS, cx), cx);
@@ -700,7 +739,8 @@ impl Panel {
             .on_action(
                 cx.listener(|this, _: &WalkBack, window, cx| this.walk_chat(true, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selected(cx)))
+            .on_action(cx.listener(|this, _: &Copy, window, cx| this.copy_selected(window, cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| this.select_all(window, cx)))
             .on_action(cx.listener(|this, _: &ScrollUp, _, cx| this.scroll_chat(|_| -40.0, cx)))
             .on_action(cx.listener(|this, _: &ScrollDown, _, cx| this.scroll_chat(|_| 40.0, cx)))
             .on_action(
@@ -1018,7 +1058,10 @@ impl Panel {
                 window.refresh();
             });
         }
+        chat.column.set(column);
+        chat.follow_drag(window, cx);
         let panel = cx.entity();
+        let (first, last) = (chat.selection.clone(), chat.selection.clone());
         let rows = list(chat.list.clone(), move |ix, window, cx| {
             panel.update(cx, |panel, cx| {
                 let row = panel.chat_row(ix, column, window, cx);
@@ -1033,7 +1076,20 @@ impl Panel {
                 .w_full()
                 .track_focus(&chat.inside)
                 .child(ui::enter(ui::Area::List(chat.list.clone())))
-                .child(rows.size_full())
+                .child(
+                    div()
+                        .size_full()
+                        .capture_any_mouse_down(move |_, _, _| first.borrow_mut().press())
+                        .on_mouse_down(MouseButton::Left, move |event, window, _| {
+                            // 點在文字以外的地方就取消選取；按住 Shift 是延伸。
+                            let mut selection = last.borrow_mut();
+                            if !selection.is_touched() && !event.modifiers.shift {
+                                selection.clear();
+                                window.refresh();
+                            }
+                        })
+                        .child(rows.size_full()),
+                )
                 .child(ui::leave())
                 .child(scrollbar("chat-bar", &chat.list, true, cx)),
         )
@@ -1265,11 +1321,7 @@ impl Panel {
         let marked = self.is_marked(ix);
         match &entry.content {
             Content::Message(message) => {
-                let most = if message.user {
-                    USER.min(room * if room <= 430.0 { 0.94 } else { 0.86 })
-                } else {
-                    REPLY.min(room)
-                };
+                let most = widest(message, room);
                 let body = self.chat_message(ix, entry, message, most - 34.0, window, cx);
                 let (ground, edge) = if message.user {
                     (colors.surface_selected, colors.border_strong)
@@ -1376,12 +1428,7 @@ impl Panel {
                             .map(|(part, text, title, unit)| {
                                 let size = chat::bytes(text.len());
                                 let title = format!("{} · {} {size}", t(title, cx), t(unit, cx));
-                                let shown = if text.is_empty() {
-                                    t(k::NO_RETURNED_DATA, cx)
-                                } else {
-                                    text.as_str()
-                                };
-                                let line = mono_line(shown);
+                                let line = mono_line(output_text(text, cx));
                                 let output = this.boxed(ix, part, &line, inner - 24.0, window, cx);
                                 ui::column()
                                     .w_full()
@@ -1395,10 +1442,9 @@ impl Panel {
             }
             Content::Line(_) | Content::Known(_) => {
                 let text = match &entry.content {
+                    Content::Known(known) => known_text(*known, cx).to_string(),
                     Content::Line(line) => line.text.clone(),
-                    Content::Known(Known::Started) => t(k::SESSION_STARTED, cx).to_string(),
-                    Content::Known(Known::Ended) => t(k::SESSION_ENDED, cx).to_string(),
-                    _ => t(k::SESSION_COMPACTION, cx).to_string(),
+                    _ => String::new(),
                 };
                 let line = Inline::plain(text, Default::default());
                 let style = Style {
@@ -1546,6 +1592,124 @@ impl Panel {
         opened.copied().unwrap_or_default()
     }
 
+    /// 一則訊息目前顯示的文字，以及是不是長到需要收合。複製沒有畫過的訊息時也用它。
+    fn message_page(
+        &self,
+        ix: usize,
+        entry: &Entry,
+        message: &chat::Message,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(Part, Rc<Page>, bool)> {
+        let query = &self.chat.as_ref()?.query;
+        if message.source.trim().is_empty() {
+            return None;
+        }
+        let opened = self.opened(ix);
+        let searching = !query.is_empty();
+        let open = if searching { opened.found } else { opened.body };
+        let plain = Style {
+            keep: true,
+            ..page::BODY
+        };
+        let whole = match &message.body {
+            Body::Plain(line) => self.page(ix, Part::Body, line, plain, room, window, cx),
+            Body::Markdown(document) => self.keep(
+                ix,
+                Part::Body,
+                room,
+                |window, cx| {
+                    let mut page = Page::markdown(document, room, window, cx);
+                    page.widen(self.around_width(entry, message, room, window, cx));
+                    page
+                },
+                window,
+                cx,
+            ),
+        };
+        let most = page::BODY.height * LINES;
+        let long = whole.height > most + 1.0;
+        if !long || open {
+            return Some((Part::Body, whole, long));
+        }
+        let found = searching
+            .then(|| chat::find(&message.search, query))
+            .flatten();
+        if let Some(found) = found {
+            let line = chat::excerpt(&message.search, found);
+            let page = Page::plain(&line, plain, room, window, cx).cut(most);
+            return Some((Part::Excerpt, Rc::new(page), long));
+        }
+        let line = &message.preview;
+        let make = |window: &Window, cx: &App| Page::plain(line, plain, room, window, cx).cut(most);
+        let page = self.keep(ix, Part::Preview, room, make, window, cx);
+        Some((Part::Preview, page, long))
+    }
+
+    /// 目前顯示的每一段文字與它的編號，和畫面上可以選取的相同。編號不在 `range` 裡的略過。
+    fn shown_texts(
+        &self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<(usize, String)> {
+        let Some(chat) = &self.chat else {
+            return Vec::new();
+        };
+        let State::Ready(entries) = &chat.state else {
+            return Vec::new();
+        };
+        let mut texts = Vec::new();
+        for row in &chat.rows {
+            let Row::Entry(ix) = *row else { continue };
+            if ix * 3 + 2 < range.start || ix * 3 >= range.end {
+                continue;
+            }
+            let entry = &entries[ix];
+            let detail = self.opened(ix).detail;
+            let mut parts = Vec::new();
+            match &entry.content {
+                Content::Message(message) => {
+                    let room = widest(message, chat.column.get()) - 34.0;
+                    let page = self.message_page(ix, entry, message, room, window, cx);
+                    parts.extend(page.map(|(part, page, _)| (part, page.text.clone())));
+                    if let Some(reasoning) = self.reasoning(message).filter(|_| detail) {
+                        parts.push((Part::Reasoning, reasoning.text.clone()));
+                    }
+                }
+                Content::Detail(_, body) if detail => {
+                    parts.push((Part::Reasoning, body.text.clone()));
+                }
+                Content::Tool {
+                    arguments, output, ..
+                } if detail => {
+                    for (part, text) in [(Part::Arguments, arguments), (Part::Output, output)] {
+                        parts.push((part, mono_line(output_text(text, cx)).text));
+                    }
+                }
+                Content::Line(line) => parts.push((Part::Line, line.text.clone())),
+                Content::Known(known) => parts.push((Part::Line, known_text(*known, cx).into())),
+                _ => {}
+            }
+            for (part, mut text) in parts {
+                let at = ix * 3 + part.order();
+                text.truncate(text.trim_end_matches('\n').len());
+                if range.contains(&at) && !text.is_empty() {
+                    texts.push((at, text));
+                }
+            }
+        }
+        texts
+    }
+
+    /// 訊息附的推理文字；沒有要顯示時是 `None`。
+    fn reasoning<'a>(&self, message: &'a chat::Message) -> Option<&'a Inline> {
+        let chat = self.chat.as_ref()?;
+        let shown = !chat.shown.only_chat && chat.shown.reasoning && chat.query.is_empty();
+        message.reasoning.as_ref().filter(|_| shown)
+    }
+
     fn chat_message(
         &self,
         ix: usize,
@@ -1563,66 +1727,16 @@ impl Panel {
         let opened = self.opened(ix);
         let searching = !chat.query.is_empty();
         let open = if searching { opened.found } else { opened.body };
-        if !message.source.trim().is_empty() {
-            let whole = match &message.body {
-                Body::Plain(line) => {
-                    let style = Style {
-                        keep: true,
-                        ..page::BODY
-                    };
-                    self.page(ix, Part::Body, line, style, room, window, cx)
+        if let Some((part, page, long)) = self.message_page(ix, entry, message, room, window, cx) {
+            let view = self.view(ix, part, page, colors.text, cx);
+            parts.push(match &message.body {
+                Body::Markdown(document) if part == Part::Body => {
+                    let open: OpenLink = Rc::new(|url, _, cx| cx.open_url(url));
+                    let links = Rc::new(document.links.clone());
+                    view.links(links, open).into_any_element()
                 }
-                Body::Markdown(document) => self.keep(
-                    ix,
-                    Part::Body,
-                    room,
-                    |window, cx| {
-                        let mut page = Page::markdown(document, room, window, cx);
-                        page.widen(self.around_width(entry, message, room, window, cx));
-                        page
-                    },
-                    window,
-                    cx,
-                ),
-            };
-            let long = whole.height > page::BODY.height * LINES + 1.0;
-            let found = (searching && long && !open)
-                .then(|| chat::find(&message.search, &chat.query))
-                .flatten();
-            let links = match &message.body {
-                Body::Markdown(document) => Rc::new(document.links.clone()),
-                Body::Plain(_) => Rc::default(),
-            };
-            if !long || open {
-                let view = self.view(ix, Part::Body, whole, colors.text, cx);
-                let open: OpenLink = Rc::new(|url, _, cx| cx.open_url(url));
-                parts.push(view.links(links, open).into_any_element());
-            } else {
-                let style = Style {
-                    keep: true,
-                    ..page::BODY
-                };
-                let most = page::BODY.height * LINES;
-                let (part, page) = match found {
-                    Some(found) => {
-                        let line = chat::excerpt(&message.search, found);
-                        let page = Page::plain(&line, style, room, window, cx);
-                        (Part::Excerpt, Rc::new(page.cut(most)))
-                    }
-                    None => {
-                        let line = &message.preview;
-                        let make = |window: &Window, cx: &App| {
-                            Page::plain(line, style, room, window, cx).cut(most)
-                        };
-                        let page = self.keep(ix, Part::Preview, room, make, window, cx);
-                        (Part::Preview, page)
-                    }
-                };
-                parts.push(
-                    self.view(ix, part, page, colors.text, cx)
-                        .into_any_element(),
-                );
-            }
+                _ => view.into_any_element(),
+            });
             if long {
                 parts.push(self.chat_more(ix, open, window, cx));
             }
@@ -1653,12 +1767,7 @@ impl Panel {
             self.chat_counts(ix, entry, cx)
                 .map(|counts| counts.mt(px(8.0)).into_any_element()),
         );
-        let shown = chat.shown;
-        if let Some(reasoning) = &message.reasoning
-            && !shown.only_chat
-            && shown.reasoning
-            && !searching
-        {
+        if let Some(reasoning) = self.reasoning(message) {
             let name = t(k::DRAWER_REASONING_TEXT, cx);
             let head = summary(("chat-reasoning", ix), name, opened.detail, window, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -2000,6 +2109,39 @@ impl Panel {
 }
 
 impl Chat {
+    /// 按著滑鼠拖到清單的上下緣時，繼續往那個方向捲動。
+    fn follow_drag(&self, window: &mut Window, cx: &mut Context<Panel>) {
+        /// 離邊緣多近開始捲動，以及一格畫面最多捲多少。
+        const NEAR: f32 = 24.0;
+        const MOST: f32 = 24.0;
+        let top = self.list.logical_scroll_top();
+        let scrolled = self.dragged_at.replace(Some(top)) != Some(top);
+        let mut selection = self.selection.borrow_mut();
+        selection.frame(scrolled);
+        let Some(at) = selection.dragging() else {
+            return;
+        };
+        let view = self.list.viewport_bounds();
+        let above = f32::from(view.top() - at.y) + NEAR;
+        let below = f32::from(at.y - view.bottom()) + NEAR;
+        let by = if above > 0.0 {
+            -above.min(NEAR + MOST) / 2.0
+        } else if below > 0.0 && !self.list.is_scrolled_to_end().unwrap_or(true) {
+            below.min(NEAR + MOST) / 2.0
+        } else {
+            return;
+        };
+        if by < 0.0 && top.item_ix == 0 && top.offset_in_item <= px(0.0) {
+            return;
+        }
+        let list = self.list.clone();
+        let panel = cx.weak_entity();
+        window.on_next_frame(move |_, cx| {
+            list.scroll_by(px(by));
+            panel.update(cx, |_, cx| cx.notify()).ok();
+        });
+    }
+
     /// 剛按過的按鈕捲出畫面時，焦點交還給這裡。
     pub fn focus(&self) -> FocusHandle {
         self.title.clone()
@@ -2084,6 +2226,15 @@ fn title(target: &Target) -> SharedString {
     ui::one_line(&name).into()
 }
 
+fn known_text(known: Known, cx: &App) -> &'static str {
+    let name = match known {
+        Known::Started => k::SESSION_STARTED,
+        Known::Ended => k::SESSION_ENDED,
+        Known::Compacted => k::SESSION_COMPACTION,
+    };
+    t(name, cx)
+}
+
 fn detail_name(name: Name) -> Key {
     match name {
         Name::Reasoning => k::DRAWER_REASONING_TEXT,
@@ -2162,6 +2313,23 @@ fn mono_line(text: &str) -> Inline {
         ..Default::default()
     };
     Inline::plain(crate::text::markdown::visible(text), look)
+}
+
+fn output_text<'a>(text: &'a str, cx: &App) -> &'a str {
+    if text.is_empty() {
+        t(k::NO_RETURNED_DATA, cx)
+    } else {
+        text
+    }
+}
+
+/// 訊息框最寬多少。
+fn widest(message: &chat::Message, room: f32) -> f32 {
+    if message.user {
+        USER.min(room * if room <= 430.0 { 0.94 } else { 0.86 })
+    } else {
+        REPLY.min(room)
+    }
 }
 
 fn small_badge(

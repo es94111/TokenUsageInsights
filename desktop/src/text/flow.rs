@@ -92,6 +92,90 @@ pub struct Piece {
     pub range: Range<usize>,
 }
 
+impl Piece {
+    /// 有由右到左的文字時，字的左緣不會依序變大。
+    fn is_mixed(&self) -> bool {
+        let glyphs = self.line.runs.iter().flat_map(|run| run.glyphs.iter());
+        !glyphs.map(|glyph| glyph.index).is_sorted()
+    }
+
+    /// 第 `ix` 個位元組的字從哪裡開始。由右到左的字從右緣開始。
+    pub fn place(&self, ix: usize) -> f32 {
+        if !self.is_mixed() {
+            return self.line.x_for_index(ix).into();
+        }
+        let spans = spans(&self.line);
+        let ended = ix >= self.line.text.len();
+        match spans.iter().rfind(|span| span.start <= ix) {
+            Some(span) if span.back == ended => span.left,
+            Some(span) => span.right,
+            None => 0.0,
+        }
+    }
+
+    /// 離 `x` 最近的字與字之間。
+    pub fn index(&self, x: f32) -> usize {
+        if !self.is_mixed() {
+            return self.line.closest_index_for_x(px(x));
+        }
+        let spans = spans(&self.line);
+        // 超出左右兩邊時，取最靠近的字。
+        let away = |span: &Span| (span.left - x).max(x - span.right).max(0.0);
+        let near = (0..spans.len()).min_by(|a, b| away(&spans[*a]).total_cmp(&away(&spans[*b])));
+        let Some(ix) = near else { return 0 };
+        let span = &spans[ix];
+        let on_left = x - span.left < span.right - x;
+        if on_left != span.back {
+            return span.start;
+        }
+        (spans.get(ix + 1)).map_or(self.line.text.len(), |next| next.start)
+    }
+}
+
+/// 一個字在一行裡的左右緣。
+struct Span {
+    start: usize,
+    left: f32,
+    right: f32,
+    /// 由右到左。
+    back: bool,
+}
+
+/// 每個字的位置，依文字的先後排列。
+fn spans(line: &ShapedLine) -> Vec<Span> {
+    let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+    let mut glyphs: Vec<_> = glyphs
+        .map(|glyph| (f32::from(glyph.position.x), glyph.index))
+        .collect();
+    glyphs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut spans: Vec<Span> = Vec::new();
+    for (ix, &(left, start)) in glyphs.iter().enumerate() {
+        let next = glyphs.get(ix + 1);
+        let right = next.map_or(f32::from(line.width), |next| next.0);
+        let before = ix.checked_sub(1).map(|ix| glyphs[ix].1);
+        let back = match next {
+            Some(next) if next.1 != start => next.1 < start,
+            _ => before.is_some_and(|before| before > start),
+        };
+        spans.push(Span {
+            start,
+            left,
+            right,
+            back,
+        });
+    }
+    // 一個字可能由好幾個字形組成。
+    spans.sort_by(|a, b| a.start.cmp(&b.start).then(a.left.total_cmp(&b.left)));
+    spans.dedup_by(|next, kept| {
+        let same = next.start == kept.start;
+        if same {
+            kept.right = kept.right.max(next.right);
+        }
+        same
+    });
+    spans
+}
+
 /// 一行。`range` 不含結尾的換行。
 pub struct Row {
     pub top: f32,
@@ -188,7 +272,16 @@ impl Ruler {
                     .flat_map(|run| run.glyphs.iter())
                     .map(|glyph| (glyph.index, f32::from(glyph.position.x)))
                     .collect::<Vec<_>>();
-                lefts.sort_by_key(|left| left.0);
+                // 由右到左的文字不能用左緣算寬度，改成把每個字自己的寬度加起來。
+                if !lefts.is_sorted_by_key(|left| left.0) {
+                    let mut at = 0.0;
+                    let widths = spans(&line).into_iter().map(|span| {
+                        let left = (span.start, at);
+                        at += span.right - span.left;
+                        left
+                    });
+                    lefts = widths.collect();
+                }
                 let mut lefts = lefts.into_iter().peekable();
                 let mut before = inline.text[..from].chars().next_back();
                 let mut start = 0;
@@ -441,12 +534,7 @@ fn row(
             let line = shape(text, look, size, window, cx);
             let wide = f32::from(line.width);
             let solid = text.trim_end_matches(' ');
-            width = x + if solid.len() == text.len() {
-                wide
-            } else {
-                f32::from(line.x_for_index(solid.len()))
-            };
-            pieces.push(Piece {
+            let piece = Piece {
                 line,
                 look,
                 size,
@@ -455,7 +543,13 @@ fn row(
                 pad: pad(look, style),
                 baseline,
                 range: from..from + text.len(),
-            });
+            };
+            width = x + if solid.len() == text.len() || piece.is_mixed() {
+                wide
+            } else {
+                piece.line.x_for_index(solid.len()).into()
+            };
+            pieces.push(piece);
             x += wide;
         }
         if pad(look, style) > 0.0 && part.end == span.end {

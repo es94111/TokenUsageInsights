@@ -310,7 +310,10 @@ impl Panel {
                         .min_w_0()
                         .child(mono(name, 11.0, ui::MEDIUM, colors.badge_text).cut()),
                 )
-                .children(mode.map(|mode| mode.element(cx)))
+                .children(mode.map(|mode| {
+                    let hint = mode.hint(cx);
+                    table::hinted(("mode", ix), mode.element(cx), hint)
+                }))
                 .children(toggle.ring(6.0, cx));
             let last = ix + 1 == models.len() && !is_open;
             // 沒有快取副行的列比較矮。
@@ -604,7 +607,10 @@ impl Panel {
                             .children(agent)
                             .children(
                                 source_badge(&session.source_kind, &session.assistant_type, cx)
-                                    .map(|source| source.element(cx)),
+                                    .map(|source| {
+                                        let hint = source.hint(cx);
+                                        table::hinted(("source", ix), source.element(cx), hint)
+                                    }),
                             )
                             .children(device.map(|name| badge(name, false, cx))),
                     )
@@ -650,7 +656,12 @@ pub(super) fn agent_badge(id: &str, cx: &App) -> Div {
 /// 會話從哪個程式來。
 pub(super) enum Source {
     Plain(SharedString),
-    Cursor { name: &'static str, agent: bool },
+    /// 後面是滑鼠停留時的完整名稱。
+    Known(SharedString, &'static str),
+    Cursor {
+        name: &'static str,
+        agent: bool,
+    },
 }
 
 type Mode = Source;
@@ -666,9 +677,25 @@ fn mode_badge(mode: &str, cx: &App) -> Option<Source> {
 }
 
 impl Source {
+    /// 完整的名稱，例如「GitHub Copilot in VS Code」。
+    pub fn hint(&self, cx: &App) -> Option<SharedString> {
+        match self {
+            Self::Plain(_) => None,
+            Self::Known(_, hint) => Some((*hint).into()),
+            Self::Cursor { agent, .. } => {
+                let name = if *agent {
+                    k::SOURCE_CURSOR_AGENT_TITLE
+                } else {
+                    k::SOURCE_CURSOR_IDE_TITLE
+                };
+                Some(t(name, cx).into())
+            }
+        }
+    }
+
     fn name(&self) -> &str {
         match self {
-            Self::Plain(name) => name,
+            Self::Plain(name) | Self::Known(name, _) => name,
             Self::Cursor { name, .. } => name,
         }
     }
@@ -691,7 +718,7 @@ impl Source {
 
     pub fn element(&self, cx: &App) -> Div {
         let agent = match self {
-            Self::Plain(name) => return badge(name.clone(), false, cx),
+            Self::Plain(name) | Self::Known(name, _) => return badge(name.clone(), false, cx),
             Self::Cursor { agent, .. } => *agent,
         };
         let (ground, edge, tint) = match (agent, palette(cx).dark) {
@@ -707,16 +734,25 @@ impl Source {
 
 /// 規則和網頁的 `getSessionSourceBadge` 相同。
 pub(super) fn source_badge(kind: &str, agent: &str, cx: &App) -> Option<Source> {
-    let name: SharedString = match (kind, agent) {
-        ("vscode-chat", _) => "VS Code".into(),
-        ("copilot-app" | "antigravity-app", _) => "App".into(),
-        (_, "antigravity" | "copilot") | ("codex-cli", _) => "CLI".into(),
-        ("codex-desktop", _) => "Desktop".into(),
+    let (name, hint) = match (kind, agent) {
+        ("vscode-chat", _) => ("VS Code", "GitHub Copilot in VS Code"),
+        ("copilot-app", _) => ("App", "GitHub Copilot App"),
+        ("antigravity-app", _) => ("App", "Antigravity App"),
+        (_, "antigravity") => ("CLI", "Antigravity CLI"),
+        (_, "copilot") => ("CLI", "GitHub Copilot CLI"),
+        ("codex-cli", _) => ("CLI", "Codex CLI"),
+        ("codex-desktop", _) => ("Desktop", "Codex Desktop"),
         ("cursor-agent", _) => return mode_badge("agent", cx),
         ("cursor-ide", _) => return mode_badge("ide", cx),
-        ("grok-build-usage", _) => t(k::GROK_SOURCE_USAGE, cx).into(),
-        ("grok-build-context", _) => t(k::GROK_SOURCE_CONTEXT, cx).into(),
+        ("grok-build-usage", _) => (
+            t(k::GROK_SOURCE_USAGE, cx),
+            t(k::GROK_SOURCE_USAGE_TITLE, cx),
+        ),
+        ("grok-build-context", _) => (
+            t(k::GROK_SOURCE_CONTEXT, cx),
+            t(k::GROK_SOURCE_CONTEXT_TITLE, cx),
+        ),
         _ => return None,
     };
-    Some(Source::Plain(name))
+    Some(Source::Known(name.into(), hint))
 }

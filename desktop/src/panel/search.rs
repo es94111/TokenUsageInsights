@@ -40,7 +40,7 @@ use token_usage_insights::{
     session_search::{self, GlobalSearchHit, GlobalSearchParams},
 };
 
-actions!(search, [Close, Previous, Next]);
+actions!(search, [Close, Previous, Next, Walk, WalkBack]);
 
 pub const CONTEXT: &str = "Finder";
 /// 最多輸入幾個字，和後端的限制相同。
@@ -587,6 +587,49 @@ impl Panel {
         cx.notify();
     }
 
+    /// 清單只畫看得到的結果，走到最後一站時 Tab 會繞回去。所以先捲到底，讓「載入更多」出現再走。
+    fn walk_finder(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let step = move |window: &mut Window, cx: &mut App| {
+            if back {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+        };
+        let finder = &self.finder;
+        let (trap, input) = (finder.focus.clone(), finder.input.read(cx));
+        let input = input.presentation().focus_handle().clone();
+        let hidden = finder.more && !finder.list.is_scrolled_to_end().unwrap_or(true);
+        let before = window.focused(cx);
+        let first = input.is_focused(window);
+        step(window, cx);
+        // 走出對話框時繞回來。
+        let mut around = false;
+        for _ in 0..200 {
+            if trap.contains_focused(window, cx) {
+                break;
+            }
+            around = true;
+            step(window, cx);
+        }
+        let around = around
+            || if back {
+                first
+            } else {
+                input.is_focused(window)
+            };
+        let Some(before) = before.filter(|_| hidden && around) else {
+            return;
+        };
+        before.focus(window, cx);
+        finder.list.scroll_to_end();
+        cx.notify();
+        window.on_next_frame(move |window, _| {
+            window.refresh();
+            window.on_next_frame(step);
+        });
+    }
+
     fn toggle_scope(&mut self, ix: usize, cx: &mut Context<Self>) {
         let mut scopes = self.finder.scopes;
         scopes[ix] = !scopes[ix];
@@ -681,6 +724,12 @@ impl Panel {
             .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_search(window, cx)))
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.walk_hits(-1, cx)))
             .on_action(cx.listener(|this, _: &Next, _, cx| this.walk_hits(1, cx)))
+            .on_action(
+                cx.listener(|this, _: &Walk, window, cx| this.walk_finder(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &WalkBack, window, cx| this.walk_finder(true, window, cx)),
+            )
             .child(head)
             .child(status)
             .child(body)

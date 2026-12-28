@@ -9658,6 +9658,8 @@ pub fn import_usage_day_entries(
         }
         let normalized_id = normalize_import_source_id(import_source_id.as_deref());
         let record_date = entry_date_from_timestamp(&entry.timestamp)
+            // 不存在的日期（例如 2026-13-45）會讓月份選單多出不存在的月份。
+            .filter(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
             .ok_or_else(|| "無效的 timestamp 格式，無法取得日期".to_string())?
             .to_string();
         let mut source_kind = entry
@@ -12622,6 +12624,25 @@ mod tests {
         let report = crate::reports::yearly(&conn, "2026", "all", &DeviceScope::Local).unwrap();
         let limit = crate::sync::MAX_COUNT as u64;
         assert_eq!(report.unwrap().summary.total_tokens, 2 * limit + 100);
+    }
+
+    #[test]
+    fn imports_with_a_date_that_does_not_exist_write_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        for bad in ["2026-13-45T00:00:00Z", "2026-02-30T00:00:00Z", "abcdefghij"] {
+            let mut record = sample_import_record();
+            record.entry.timestamp = bad.to_string();
+            let records = vec![sample_import_record(), record];
+            let metadata = UsageImportMetadata::default();
+            let result = import_usage_day_entries(&mut conn, "claude", "all", records, metadata);
+            assert!(result.is_err_and(|error| error.contains("日期")), "{bad}");
+        }
+        for table in ["usage_entries", "import_batches"] {
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let count: i64 = conn.query_row(&count, [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[test]

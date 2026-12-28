@@ -9,7 +9,7 @@ use crate::{
     ui::{self, Hot, Label, icon, label, mono, slot},
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, Hsla, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClickEvent, Div, ElementId, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -248,6 +248,14 @@ pub fn badge(text: impl Into<SharedString>, strong: bool, cx: &App) -> Div {
         (badge_ground(cx), colors.border, colors.text)
     };
     tinted(ground, edge).child(mono(text, 11.0, ui::MEDIUM, tint))
+}
+
+/// 滑鼠停留時顯示 `hint`。
+pub fn hinted(id: impl Into<ElementId>, element: Div, hint: Option<SharedString>) -> AnyElement {
+    match hint {
+        Some(hint) => (element.id(id).tooltip(ui::hint(hint))).into_any_element(),
+        None => element.into_any_element(),
+    }
 }
 
 pub fn badge_ground(cx: &App) -> Hsla {
