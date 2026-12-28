@@ -722,7 +722,13 @@ impl Panel {
         let price = super::table::Cost::new(cost, estimated, unpriced, cx).color(colors.gold);
         let price = pair()
             .child(plain(t(k::ESTIMATED_COST_LABEL, cx).into()))
-            .child(price.line("market-cost", strong(price.text(), colors.gold), 11.52, cx));
+            .child(price.line(
+                "market-cost",
+                strong(price.text(), colors.gold),
+                11.52,
+                false,
+                cx,
+            ));
         let mut parts = vec![
             plain(format!("{} K", kline::interval(data.minutes))).into_any_element(),
             line().into_any_element(),
@@ -788,11 +794,13 @@ impl Panel {
         }
         div()
             .id("market")
+            .flex()
             .h(px(28.0))
             .mb(px(8.0))
             .overflow_x_scroll()
             .restrict_scroll_to_axis()
-            .child(ui::row().h_full().gap(px(8.0)).children(parts))
+            // 不能被壓縮，否則放不下的部分會被切掉，也捲不動。
+            .child(ui::row().h_full().flex_none().gap(px(8.0)).children(parts))
     }
 
     fn intervals(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -904,7 +912,7 @@ impl Panel {
                     .bg(colors.surface_1)
                     .child(label(name, 10.0, ui::REGULAR, colors.secondary))
                     .child(if has && id == "quick-cost" {
-                        cost.line("quick-cost-value", shown(cost.text()), 10.0, cx)
+                        cost.line("quick-cost-value", shown(cost.text()), 10.0, true, cx)
                             .into_any_element()
                     } else {
                         shown(value).cut().into_any_element()

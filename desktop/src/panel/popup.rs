@@ -442,17 +442,17 @@ impl Panel {
             let below = f32::from(origin.y + place.size.height) + 4.0;
             let strip = self.strip(window);
             if dates {
-                // 五週的月份高 251，六週的高 283。下方放得下五週就放下方；放不下時放到欄位
-                // 上方，不蓋住欄位。上下都放不下才靠著視窗下緣。
-                const USUAL: f32 = 251.0;
-                const TALLEST: f32 = 283.0;
-                let above = f32::from(origin.y) - 4.0 - TALLEST;
-                let top = if below + USUAL <= room {
-                    below.min(room - USUAL)
+                // 五週的月份高 251，每多一週高 32。下方放得下就放下方；放不下時放到欄位上方，不蓋住
+                // 欄位。上下都放不下才靠著視窗下緣。
+                let weeks = self.day.calendar.read(cx).days().len();
+                let tall = 251.0 + 32.0 * (weeks as f32 - 5.0);
+                let above = f32::from(origin.y) - 4.0 - tall;
+                let top = if below + tall <= room {
+                    below
                 } else if above >= strip {
                     above
                 } else {
-                    (room - TALLEST).max(strip)
+                    (room - tall).max(strip)
                 };
                 // 全域搜尋的日期欄比較窄。
                 let width = place.size.width.max(px(251.0));
@@ -720,7 +720,7 @@ impl Panel {
                     .border_color(mix(colors.border, colors.border_strong, hot.t))
                     .bg(mix(colors.select, colors.select_hover, hot.t))
                     .child(label(shown, 12.48, ui::MEDIUM, colors.text))
-                    .child(icon("chevron-down", 12.0, colors.text))
+                    .child(icon("chevron-down", 16.0, colors.text))
                     .child(ui::remember(place))
                     .children(hot.outer_ring(10.0, cx)),
             )

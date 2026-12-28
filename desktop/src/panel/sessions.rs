@@ -343,7 +343,7 @@ impl Panel {
             .border_color(edge)
             .bg(mix(colors.select, colors.select_hover, lit))
             .child(mono(shown, 12.48, ui::MEDIUM, colors.text).natural().cut())
-            .child(icon("chevron-down", 12.0, colors.text))
+            .child(icon("select-chevron", 12.0, colors.text))
             .child(ui::remember(self.boxes[Which::Folder as usize].clone()))
             .children(hot.outer_ring(8.0, cx));
         let caption = label(

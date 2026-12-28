@@ -557,8 +557,9 @@ impl Panel {
                     )
                     .child(
                         ui::row()
-                            .gap(px(3.0))
-                            .child(cost.line(id, amount, 12.48, cx))
+                            .flex_wrap()
+                            .gap_x(px(3.0))
+                            .child(cost.line(id, amount, 12.48, true, cx))
                             .child(faint(format!("· {sessions}")).cut()),
                     )
                     .children(stale.map(|text| label(text, 11.0, ui::REGULAR, colors.red).cut()))

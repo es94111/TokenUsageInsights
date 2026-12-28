@@ -295,6 +295,8 @@ impl Reader {
     }
 
     fn end_line(&mut self) {
+        // 沒有關閉的 `<sup>` 只影響同一段。
+        self.look.script = 0;
         let line = trimmed(std::mem::take(&mut self.line));
         if !line.text.is_empty() {
             self.add(Block::Text(line));
@@ -492,7 +494,10 @@ fn write(blocks: &[Block], out: &mut String) {
                 out.push('\n');
                 for item in items {
                     write(&item.blocks, out);
-                    out.push('\n');
+                    // 項目裡的最後一段已經換行，再加一次會多出空行。
+                    if !out.ends_with('\n') {
+                        out.push('\n');
+                    }
                 }
             }
             Block::Table(rows) => {
@@ -553,6 +558,26 @@ mod tests {
         assert_eq!(texts("run <tool_call> now"), ["run <tool_call> now"]);
         assert_eq!(texts("![pic](https://evil.example/x.png)"), ["🖼 pic"]);
         assert_eq!(texts("rm \u{202e}txt"), ["rm ⟨U+202E⟩txt"]);
+    }
+
+    #[test]
+    fn a_folded_list_has_no_empty_lines() {
+        let folded = |source: &str| parse(source).text().trim().to_string();
+        assert_eq!(folded("- 一\n- 二\n- 三"), "一\n二\n三");
+        assert_eq!(folded("1. a\n   - b\n   - c\n2. d"), "a\n\nb\nc\n\nd");
+    }
+
+    #[test]
+    fn an_open_superscript_ends_with_its_paragraph() {
+        let blocks = parse("E=mc<sup>2\n\nnext").blocks;
+        let scripts = |block: &Block| match block {
+            Block::Text(line) => line.looks.iter().map(|look| look.1.script).collect(),
+            _ => Vec::new(),
+        };
+        assert_eq!(
+            [scripts(&blocks[0]), scripts(&blocks[1])],
+            [vec![0, 1], vec![0]]
+        );
     }
 
     #[test]

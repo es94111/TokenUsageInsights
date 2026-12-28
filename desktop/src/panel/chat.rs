@@ -1286,7 +1286,9 @@ impl Panel {
                 .gap(px(4.0))
                 .child(small(name))
                 .child(match cost {
-                    Some(cost) => (cost.line("chat-cost", shown, 10.0, cx)).into_any_element(),
+                    Some(cost) => {
+                        (cost.line("chat-cost", shown, 10.0, true, cx)).into_any_element()
+                    }
                     None => shown.cut().into_any_element(),
                 })
         });

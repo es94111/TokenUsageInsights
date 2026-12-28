@@ -333,8 +333,15 @@ impl Cost {
         Self { color, ..self }
     }
 
-    /// 金額與標示放在同一行，金額太長時先縮短標示。
-    pub fn line(&self, id: impl Into<ElementId>, text: Label, size: f32, cx: &App) -> AnyElement {
+    /// 金額與標示放在同一行，`folds` 時放不下的標示折到下一行。
+    pub fn line(
+        &self,
+        id: impl Into<ElementId>,
+        text: Label,
+        size: f32,
+        folds: bool,
+        cx: &App,
+    ) -> AnyElement {
         let colors = palette(cx);
         let mark = |text: String, tint| label(text, size, ui::SEMIBOLD, tint).cut();
         let guess = self.guess.map(|text| mark(text.into(), colors.muted));
@@ -344,8 +351,14 @@ impl Cost {
             .test_support()
             .role(Role::Label)
             .aria_label(self.spoken())
-            .min_w_0()
-            .gap(px(5.0))
+            .gap_x(px(5.0))
+            .map(|line| {
+                if folds {
+                    line.min_w_0().flex_wrap()
+                } else {
+                    line.flex_none()
+                }
+            })
             .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
             .child(text)
             .children(guess)

@@ -280,8 +280,15 @@ impl Element for Label {
         let room = f32::from(bounds.size.width);
         if self.cut && shaped.width > room + 0.6 {
             let keep = room - self.shape("…".into(), window, cx).width;
-            let end = shaped.line.index_for_x(px(keep.max(0.0))).unwrap_or(0);
-            let short = self.shape(format!("{}…", &self.text[..end]).into(), window, cx);
+            let mut end = shaped.line.index_for_x(px(keep.max(0.0))).unwrap_or(0);
+            let cut = |end: usize| format!("{}…", &self.text[..end]).into();
+            let mut short = self.shape(cut(end), window, cx);
+            // 由右到左的文字不能用位置推算長度，量過仍然太寬就再縮短。
+            while short.width > room + 0.6 && end > 0 {
+                let fewer = (end as f32 * (keep.max(0.0) / short.width).min(0.9)) as usize;
+                end = self.text.floor_char_boundary(fewer);
+                short = self.shape(cut(end), window, cx);
+            }
             // 截短後可能只剩英文，位置仍照原本的文字。
             *shaped = Shaped {
                 height: shaped.height,

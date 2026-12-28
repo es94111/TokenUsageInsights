@@ -180,6 +180,11 @@ pub fn han_font(cx: &App) -> String {
     fonts.first().cloned().unwrap_or_default()
 }
 
+/// 韓文字型，斜體的向量圖用。
+pub fn hangul_font() -> String {
+    Lang::Ko.han_fonts().into_iter().next().unwrap_or_default()
+}
+
 pub fn choice(cx: &App) -> Option<Lang> {
     cx.global::<Language>().choice
 }

@@ -15,6 +15,7 @@ use gpui_kit::{
 };
 use std::{
     cell::RefCell,
+    collections::HashSet,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -203,20 +204,37 @@ impl Type {
         let extra = (above * SLANT).ceil();
         let (w, h) = ((width + extra * 2.0).ceil(), (above + below).ceil());
         let (family, size, weight) = (self.family, self.size, self.weight.0);
-        let han = i18n::han_font(cx);
+        let (han, hangul) = (i18n::han_font(cx), i18n::hangul_font());
         let x = extra + SLANT * above;
         let mut parts = String::new();
-        for (from, part) in scripts(&line.text) {
+        let glyphs = || line.runs.iter().flat_map(|run| run.glyphs.iter());
+        let drawn: HashSet<usize> = glyphs()
+            .filter(|glyph| glyph.is_emoji)
+            .map(|glyph| glyph.index)
+            .collect();
+        for (from, part, kind) in scripts(&line.text, |ix| drawn.contains(&ix)) {
             let left = f32::from(line.x_for_index(from));
             let wide = f32::from(line.x_for_index(from + part.len())) - left;
-            // 只有空白時沒有東西可以畫。
-            if part.trim().is_empty() || wide <= 0.0 {
+            // 只有空白時沒有東西可以畫；表情符號是彩色的，另外畫。
+            if part.trim().is_empty() || wide <= 0.0 || kind == Script::Emoji {
                 continue;
             }
+            // 韓文的字型寬度和漢字不同，用錯會擠在一起。
+            let font = if kind == Script::Hangul {
+                &hangul
+            } else {
+                &han
+            };
             parts.push_str(&format!(
                 r#"<text x="{left}" y="{above}" textLength="{wide}" lengthAdjust="spacingAndGlyphs">{}</text>"#,
-                by_script(part, &han)
+                by_script(part, font)
             ));
+        }
+        for run in &line.runs {
+            for glyph in run.glyphs.iter().filter(|glyph| glyph.is_emoji) {
+                let at = base + glyph.position;
+                let _ = window.paint_emoji(at, run.font_id, glyph.id, px(size));
+            }
         }
         let slant = -SLANT;
         let data = format!(
@@ -306,30 +324,50 @@ impl Type {
     }
 }
 
-/// 諺文、注音、假名、漢字與全形標點。內附的字型沒有這些字。
-fn is_wide(c: char) -> bool {
-    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+/// 一個字要用哪一種字型。
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Script {
+    /// 內附的字型。
+    Latin,
+    /// 注音、假名、漢字與全形標點。
+    Han,
+    Hangul,
+    Emoji,
 }
 
-/// 在換字型的地方切開，附上每一段的位置。
-fn scripts(text: &str) -> Vec<(usize, &str)> {
+fn script(c: char) -> Script {
+    match c {
+        '\u{1100}'..='\u{11ff}' | '\u{3130}'..='\u{318f}' | '\u{ac00}'..='\u{d7ff}' => {
+            Script::Hangul
+        }
+        '\u{2e80}'..='\u{d7ff}'
+        | '\u{f900}'..='\u{faff}'
+        | '\u{fe30}'..='\u{fe4f}'
+        | '\u{ff00}'..='\u{ffef}'
+        | '\u{20000}'..='\u{3ffff}' => Script::Han,
+        _ => Script::Latin,
+    }
+}
+
+/// 在換字型的地方切開，附上每一段的位置。`emoji` 是用彩色字形畫的字。
+fn scripts(text: &str, emoji: impl Fn(usize) -> bool) -> Vec<(usize, &str, Script)> {
     let mut parts = Vec::new();
     let (mut start, mut before) = (0, None);
     for (ix, c) in text.char_indices() {
-        // 空白跟著前面的字。
-        let wide = if c == ' ' {
-            before.unwrap_or(false)
-        } else {
-            is_wide(c)
+        let kind = match before {
+            _ if emoji(ix) => Script::Emoji,
+            // 空白與組合用的字元跟著前面的字。
+            Some(before) if matches!(c, ' ' | '\u{200d}' | '\u{fe0f}') => before,
+            _ => script(c),
         };
-        if before.is_some_and(|before| before != wide) {
-            parts.push((start, &text[start..ix]));
+        if let Some(before) = before.filter(|before| *before != kind) {
+            parts.push((start, &text[start..ix], before));
             start = ix;
         }
-        before = Some(wide);
+        before = Some(kind);
     }
-    if start < text.len() {
-        parts.push((start, &text[start..]));
+    if let Some(kind) = before {
+        parts.push((start, &text[start..], kind));
     }
     parts
 }
@@ -339,7 +377,7 @@ fn by_script(text: &str, han: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
     for c in text.chars() {
-        let wide = is_wide(c);
+        let wide = script(c) != Script::Latin;
         if wide != inside {
             if wide {
                 out.push_str(&format!("<tspan font-family=\"'{han}'\">"));
@@ -422,12 +460,29 @@ mod tests {
 
     #[test]
     fn mixed_text_is_split_where_the_font_changes() {
+        use Script::*;
+        let split = |text| scripts(text, |ix| text[ix..].starts_with(['😀', '✅']));
         assert_eq!(
-            scripts("斜體 with 中文 end"),
-            [(0, "斜體 "), (7, "with "), (12, "中文 "), (19, "end")]
+            split("斜體 with 中文 end"),
+            [
+                (0, "斜體 ", Han),
+                (7, "with ", Latin),
+                (12, "中文 ", Han),
+                (19, "end", Latin)
+            ]
         );
-        assert_eq!(scripts("only"), [(0, "only")]);
-        assert_eq!(scripts(""), []);
+        assert_eq!(
+            split("가 나 與 a😀b"),
+            [
+                (0, "가 나 ", Hangul),
+                (8, "與 ", Han),
+                (12, "a", Latin),
+                (13, "😀", Emoji),
+                (17, "b", Latin)
+            ]
+        );
+        assert_eq!(split("only"), [(0, "only", Latin)]);
+        assert_eq!(split(""), []);
     }
 
     #[test]
