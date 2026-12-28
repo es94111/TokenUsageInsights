@@ -356,6 +356,8 @@ const COPILOT_CACHED_INPUT_MIGRATION_KEY: &str = "migration:copilot_cached_input
 const CLAUDE_SHARED_HISTORY_MIGRATION_KEY: &str = "migration:claude_shared_history_v1";
 /// 同一次 Copilot 呼叫曾同時記在上層對話與子代理。
 const COPILOT_SUBAGENT_TWIN_MIGRATION_KEY: &str = "migration:copilot_subagent_twins_v1";
+/// 重新讀取 Pi 與 OMP 的記錄檔，補上摘要、快取保溫的用量與 1 小時的快取寫入。
+const PI_ALL_SPENDING_MIGRATION_KEY: &str = "migration:pi_all_spending_v1";
 const CLAUDE_CACHE_WRITE_PRICING_MIGRATION_KEY: &str = "migration:claude_cache_write_pricing_v1";
 const SESSION_NAME_SELECTION_MIGRATION_KEY: &str = "migration:session_name_selection_v1";
 static IMPORT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -397,6 +399,9 @@ const COPILOT_CLI_AGENT_CURSOR_PREFIX: &str = "sync:copilot_cli_agents:";
 /// `assistant_usage_events`. These sessions are retried even when no new agent
 /// event arrives, without forcing already-valid sessions to roll back.
 const COPILOT_CLI_AGENT_PENDING_PREFIX: &str = "sync:copilot_cli_agents:pending:";
+
+/// 已經從來源重算過所有 Copilot App 加總的來源資料夾。
+const COPILOT_APP_REBUILD_KEY: &str = "migration:copilot_app_rebuild_v1";
 
 /// Durable marker for Copilot App sessions whose transcript reconciliation has
 /// not completed yet (review comment 4403291310). Mirrors
@@ -1515,6 +1520,14 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
         COPILOT_SUBAGENT_TWIN_MIGRATION_KEY,
         remove_copilot_subagent_twins,
     )?;
+    run_once(conn, PI_ALL_SPENDING_MIGRATION_KEY, |conn| {
+        // 記錄檔已經不在的對話保留原本的用量。
+        conn.execute(
+            "DELETE FROM sync_state WHERE filename LIKE 'pi:%' OR filename LIKE 'omp:%'",
+            [],
+        )?;
+        Ok(0)
+    })?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS search_indexed_files (
@@ -4597,6 +4610,42 @@ fn sync_copilot_app_usage_logs_from_with_cancel(
         }
     }
 
+    // 只更新有變動的回合時，被 Copilot 改寫到其他回合的呼叫會留在舊的列裡重複計算，
+    // 所以來源仍然完整的會話一律整個重算。
+    let repair_key = format!("{COPILOT_APP_REBUILD_KEY}:{source_key}");
+    let repaired: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_state WHERE filename = ?)",
+            [&repair_key],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let mut rebuild_ids: BTreeSet<String> =
+        touched_turns.iter().map(|turn| turn.0.clone()).collect();
+    if !repaired {
+        rebuild_ids.extend(
+            app_session_ids
+                .intersection(&existing_app_session_ids)
+                .cloned(),
+        );
+    }
+    let mut rebuilt: HashSet<String> = HashSet::new();
+    for session_id in rebuild_ids {
+        if should_cancel() {
+            return Ok(());
+        }
+        let turns = copilot_app_rebuild_turns(conn, &session_store, &source_key, &session_id)?;
+        if let Some(turns) = turns {
+            for turn in turns {
+                let turn = (session_id.clone(), turn);
+                if touched_set.insert(turn.clone()) {
+                    touched_turns.push(turn);
+                }
+            }
+            rebuilt.insert(session_id);
+        }
+    }
+
     if touched_turns.is_empty() && stale_app_session_ids.is_empty() {
         if legacy_cursor {
             let legacy_timestamp = last_cursor
@@ -4651,17 +4700,19 @@ fn sync_copilot_app_usage_logs_from_with_cancel(
     // (`separate_copilot_cli_cached_input`). `tokens_cache_read` keeps the
     // raw cache-read total. Total is net input + cache read + output;
     // cache write and reasoning are already represented in source input/output.
-    let aggregate_query = "SELECT MIN(created_at) AS ts,
+    let aggregate_query = format!(
+        "SELECT MIN(created_at) AS ts,
                 SUM(input_tokens), SUM(output_tokens),
                 SUM(cache_read_tokens), SUM(cache_write_tokens),
                 SUM(reasoning_tokens), SUM(duration_ms),
                 model, MIN(reasoning_effort), agent_id, MIN(initiator)
-         FROM assistant_usage_events
-         WHERE session_id = ? AND turn_index = ?
-         GROUP BY session_id, turn_index, agent_id, model";
+         FROM assistant_usage_events AS e
+         WHERE session_id = ? AND turn_index = ? AND {FIRST_COPY}
+         GROUP BY session_id, turn_index, agent_id, model"
+    );
 
     let mut agg_stmt = session_store
-        .prepare(aggregate_query)
+        .prepare(&aggregate_query)
         .map_err(|e| format!("準備 Copilot App 聚合查詢失敗: {}", e))?;
 
     let mut turn_rows: Vec<CopilotAppTurnRow> = Vec::new();
@@ -4803,6 +4854,14 @@ fn sync_copilot_app_usage_logs_from_with_cancel(
         }
         if should_cancel() {
             return Ok(());
+        }
+        if rebuilt.contains(*session_id) {
+            tx.execute(
+                &format!("DELETE FROM usage_entries WHERE {COPILOT_APP_AGGREGATES}"),
+                params![COPILOT_APP_SOURCE_KIND, source_key, session_id],
+            )
+            .map_err(|e| format!("清除舊的 Copilot App 加總失敗: {e}"))?;
+            continue;
         }
         let mut split: BTreeMap<(String, u32, String, Option<String>), [u64; 5]> = BTreeMap::new();
         let mut whole_turn: BTreeMap<u32, [u64; 5]> = BTreeMap::new();
@@ -5106,6 +5165,14 @@ fn sync_copilot_app_usage_logs_from_with_cancel(
         .map_err(|e| e.to_string())?;
     }
 
+    if !repaired {
+        tx.execute(
+            "INSERT OR REPLACE INTO sync_state VALUES (?, 1, 0)",
+            [&repair_key],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+
     if should_cancel() {
         return Ok(());
     }
@@ -5119,6 +5186,133 @@ fn sync_copilot_app_usage_logs_from_with_cancel(
         println!("✅ Copilot App reconciliation：清除 {} 筆錯誤資料", deleted);
     }
     Ok(())
+}
+
+/// 某個會話由 SQLite 加總而來的列，不含逐次呼叫與匯入的資料。
+const COPILOT_APP_AGGREGATES: &str = "assistant_type = 'copilot' AND source_kind = ?1
+    AND source_dir_key = ?2
+    AND ((session_id = ?3 AND parent_session_id IS NULL) OR parent_session_id = ?3)
+    AND import_source_id IS NOT NULL AND import_source_id NOT LIKE '%:call:%'
+    AND import_batch_id IS NULL";
+
+/// Copilot 有時把同一次呼叫寫成好幾筆，回合或代理不同。時間（差幾毫秒）、耗時與數字都相同時
+/// 只算最早的那一筆；沒有耗時的無法確定，全部保留。
+const FIRST_COPY: &str = "NOT EXISTS (
+    SELECT 1 FROM assistant_usage_events AS o
+    WHERE o.session_id = e.session_id AND o.id < e.id AND e.duration_ms > 0
+      AND o.duration_ms = e.duration_ms AND o.model IS e.model
+      AND o.input_tokens IS e.input_tokens AND o.output_tokens IS e.output_tokens
+      AND o.cache_read_tokens IS e.cache_read_tokens
+      AND ABS(julianday(o.created_at) - julianday(e.created_at)) * 86400 < 0.05)";
+
+/// 可以從來源整個重算的會話有哪些回合；不可以時是 `None`，由呼叫端逐回合檢查。
+///
+/// 每一列舊資料的開始時間都要還在來源裡，而且來源的用量沒有比較少。Copilot 曾經把整個
+/// 會話重複寫入再自行刪除，當時多算的加總會比現在的來源大，這時要能證明是重複才重算：
+/// 同一次呼叫是兩列的開頭，或某個回合連耗時都正好是來源的整數倍。其他情況可能是來源
+/// 刪除了舊紀錄，保留原本的用量。
+fn copilot_app_rebuild_turns(
+    conn: &Connection,
+    store: &Connection,
+    source_key: &str,
+    session_id: &str,
+) -> Result<Option<Vec<i64>>, String> {
+    /// 輸入、輸出、快取讀取、快取寫入、推理、耗時。
+    type Sums = [i64; 6];
+    let add = |sums: &mut Sums, values: Sums| {
+        for (sum, value) in sums.iter_mut().zip(values) {
+            *sum = sum.saturating_add(value);
+        }
+    };
+    let values = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Sums> {
+        let mut values = [0; 6];
+        for (ix, value) in values.iter_mut().enumerate() {
+            *value = row.get(ix + 3)?;
+        }
+        Ok(values)
+    };
+    let describe = |error: rusqlite::Error| format!("比對 Copilot App 會話失敗: {error}");
+    let mut stmt = conn
+        .prepare_cached(&format!(
+            "SELECT timestamp, turn_no - 1, COALESCE(model, ''), COALESCE(tokens_input, 0),
+                    COALESCE(tokens_output, 0), COALESCE(tokens_cache_read, 0),
+                    COALESCE(tokens_cache_write, 0), COALESCE(tokens_reasoning, 0),
+                    COALESCE(duration_ms, 0)
+             FROM usage_entries WHERE {COPILOT_APP_AGGREGATES}"
+        ))
+        .map_err(describe)?;
+    let mut rows = stmt
+        .query(params![COPILOT_APP_SOURCE_KIND, source_key, session_id])
+        .map_err(describe)?;
+    // 每個開始時間有幾列，以及每個回合與模型的用量。
+    let mut starts: HashMap<(String, String), usize> = HashMap::new();
+    let mut stored: HashMap<(i64, String), Sums> = HashMap::new();
+    while let Some(row) = rows.next().map_err(describe)? {
+        let model: String = row.get(2).map_err(describe)?;
+        let turn = row.get(1).map_err(describe)?;
+        let start = (row.get(0).map_err(describe)?, model.clone());
+        *starts.entry(start).or_default() += 1;
+        let sums = stored.entry((turn, model)).or_default();
+        add(sums, values(row).map_err(describe)?);
+    }
+    if starts.is_empty() {
+        return Ok(None);
+    }
+    let mut stmt = store
+        .prepare_cached(&format!(
+            "SELECT created_at, turn_index, COALESCE(model, ''),
+                    MAX(COALESCE(input_tokens, 0) - COALESCE(cache_read_tokens, 0), 0),
+                    COALESCE(output_tokens, 0), COALESCE(cache_read_tokens, 0),
+                    COALESCE(cache_write_tokens, 0), COALESCE(reasoning_tokens, 0),
+                    COALESCE(duration_ms, 0), {FIRST_COPY}
+             FROM assistant_usage_events AS e
+             WHERE session_id = ? AND turn_index IS NOT NULL"
+        ))
+        .map_err(describe)?;
+    let mut rows = stmt.query([session_id]).map_err(describe)?;
+    let mut calls: HashMap<(String, String), usize> = HashMap::new();
+    let mut source: HashMap<(i64, String), Sums> = HashMap::new();
+    let mut turns = BTreeSet::new();
+    while let Some(row) = rows.next().map_err(describe)? {
+        let start: String = row.get(0).map_err(describe)?;
+        let turn: i64 = row.get(1).map_err(describe)?;
+        let model: String = row.get(2).map_err(describe)?;
+        turns.insert(turn);
+        let first: bool = row.get(9).map_err(describe)?;
+        let start = (normalize_copilot_app_timestamp(&start), model.clone());
+        // 重複的呼叫不增加次數，但它的時間仍算是在來源裡。
+        *calls.entry(start).or_default() += usize::from(first);
+        if first {
+            let sums = source.entry((turn, model)).or_default();
+            add(sums, values(row).map_err(describe)?);
+        }
+    }
+    if starts.keys().any(|start| !calls.contains_key(start)) {
+        return Ok(None);
+    }
+    let total = |all: &HashMap<(i64, String), Sums>| {
+        let mut sums = [0; 6];
+        all.values().for_each(|values| add(&mut sums, *values));
+        sums
+    };
+    let (new, old) = (total(&source), total(&stored));
+    // 耗時不是用量，只用來辨認重複。
+    let covered = new[..5].iter().zip(&old[..5]).all(|(new, old)| new >= old);
+    let twice = || {
+        starts
+            .iter()
+            .any(|(start, rows)| *rows > calls[start].max(1))
+    };
+    let multiple = || {
+        stored.iter().any(|(turn, old)| {
+            source.get(turn).is_some_and(|new| {
+                let times = |n: i64| new.iter().zip(old).all(|(new, old)| new * n == *old);
+                new[5] > 0 && (2..=4).any(times)
+            })
+        })
+    };
+    let rebuild = covered || twice() || multiple();
+    Ok(rebuild.then(|| turns.into_iter().collect()))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -7846,14 +8040,14 @@ fn insert_usage_entries(
         tx.execute(
             "INSERT INTO usage_entries (
                     assistant_type, source_kind, usage_identity, timestamp, date, session_id, session_name, transcript_path, cwd, version, turn_no, model, model_id,
-                    tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_reasoning, tokens_total,
-                    delta_input, delta_output, delta_cache_read, delta_cache_write, delta_reasoning, delta_total,
+                    tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_cache_write_5m, tokens_cache_write_1h, tokens_reasoning, tokens_total,
+                    delta_input, delta_output, delta_cache_read, delta_cache_write, delta_cache_write_5m, delta_cache_write_1h, delta_reasoning, delta_total,
                     duration_ms, premium_requests, reported_cost_usd, reasoning_effort, source_dir_key,
                     parent_session_id, agent_nickname, agent_role
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?
                 )",
@@ -7875,12 +8069,16 @@ fn insert_usage_entries(
                 tokens.map(|value| value.output as i64),
                 tokens.and_then(|value| value.cache_read.map(|v| v as i64)),
                 tokens.and_then(|value| value.cache_write.map(|v| v as i64)),
+                tokens.and_then(|value| value.cache_write_5m.map(|v| v as i64)),
+                tokens.and_then(|value| value.cache_write_1h.map(|v| v as i64)),
                 tokens.and_then(|value| value.reasoning.map(|v| v as i64)),
                 tokens.map(|value| value.total as i64),
                 delta.map(|value| value.input as i64),
                 delta.map(|value| value.output as i64),
                 delta.and_then(|value| value.cache_read.map(|v| v as i64)),
                 delta.and_then(|value| value.cache_write.map(|v| v as i64)),
+                delta.and_then(|value| value.cache_write_5m.map(|v| v as i64)),
+                delta.and_then(|value| value.cache_write_1h.map(|v| v as i64)),
                 delta.and_then(|value| value.reasoning.map(|v| v as i64)),
                 delta.map(|value| value.total as i64),
                 cost.and_then(|value| value.total_api_duration_ms.map(|v| v as i64)),
@@ -22496,6 +22694,96 @@ mod tests {
         );
     }
 
+    /// 同一次呼叫被 Copilot 重複寫入，之後又自行刪除。
+    fn rewrite_turns(f: &AppReviewFixture, copies: i64) {
+        let store = f.store.as_ref().unwrap();
+        for copy in 1..=copies {
+            store
+                .execute(
+                    "INSERT INTO assistant_usage_events (id, session_id, turn_index, model,
+                        agent_id, initiator, input_tokens, output_tokens, cache_read_tokens,
+                        cache_write_tokens, reasoning_tokens, duration_ms, created_at)
+                     SELECT id + 100 * ?1, session_id, turn_index + ?1, model, agent_id,
+                        initiator, input_tokens, output_tokens, cache_read_tokens,
+                        cache_write_tokens, reasoning_tokens, duration_ms, created_at
+                     FROM assistant_usage_events WHERE id < 100",
+                    [copy],
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn copilot_app_calls_written_twice_count_once() {
+        let mut f = AppReviewFixture::new(&["app"]);
+        f.native(1, "app", "2026-07-23T12:00:00Z", Some(0), None);
+        f.native(2, "app", "2026-07-23T12:01:00Z", Some(1), None);
+        rewrite_turns(&f, 2);
+        f.sync();
+        assert_eq!(
+            cli_daily_totals(&f.conn, "app"),
+            vec![("2026-07-23".to_string(), 220)]
+        );
+        // 數字與耗時相同，但時間不同，是另一次呼叫。
+        f.native(3, "app", "2026-07-23T12:02:00Z", Some(1), None);
+        f.sync();
+        assert_eq!(
+            cli_daily_totals(&f.conn, "app"),
+            vec![("2026-07-23".to_string(), 330)]
+        );
+    }
+
+    #[test]
+    fn copilot_app_totals_from_deleted_copies_are_rebuilt() {
+        let mut f = AppReviewFixture::new(&["app"]);
+        let key = test_copilot_source_key(&f.root);
+        f.native(1, "app", "2026-07-23T12:00:00Z", Some(0), None);
+        f.native(2, "app", "2026-07-23T12:01:00Z", Some(1), None);
+        f.sync();
+        // 舊版在重複還沒刪除時同步：第一回合是兩倍，第二回合多出一列同樣開始時間的加總。
+        f.conn
+            .execute(
+                "UPDATE usage_entries SET tokens_input = 40, tokens_output = 20,
+                    tokens_cache_read = 160, tokens_total = 220, delta_input = 40,
+                    delta_output = 20, delta_cache_read = 160, delta_total = 220,
+                    duration_ms = 100 WHERE turn_no = 1",
+                [],
+            )
+            .unwrap();
+        let repair = format!("migration:copilot_app_rebuild_v1:{key}");
+        f.conn
+            .execute("DELETE FROM sync_state WHERE filename = ?", [&repair])
+            .unwrap();
+        f.sync();
+        let once = vec![("2026-07-23".to_string(), 220)];
+        assert_eq!(cli_daily_totals(&f.conn, "app"), once);
+        f.sync();
+        assert_eq!(cli_daily_totals(&f.conn, "app"), once);
+    }
+
+    #[test]
+    fn copilot_app_turns_that_move_do_not_leave_the_old_rows() {
+        let mut f = AppReviewFixture::new(&["app"]);
+        f.native(1, "app", "2026-07-23T12:00:00Z", Some(0), None);
+        f.native(2, "app", "2026-07-23T12:01:00Z", Some(1), None);
+        f.sync();
+        // Copilot 改寫會話：同一批呼叫換到後面的回合，並多了一次新的呼叫。
+        f.store
+            .as_ref()
+            .unwrap()
+            .execute(
+                "UPDATE assistant_usage_events SET turn_index = turn_index + 5, id = id + 10",
+                [],
+            )
+            .unwrap();
+        f.native(20, "app", "2026-07-23T12:02:00Z", Some(7), None);
+        f.sync();
+        assert_eq!(
+            cli_daily_totals(&f.conn, "app"),
+            vec![("2026-07-23".to_string(), 330)]
+        );
+    }
+
     #[test]
     fn copilot_app_forced_rescan_keeps_rows_when_native_source_shrinks() {
         let mut f = AppReviewFixture::new(&["app"]);
@@ -27217,6 +27505,46 @@ mod tests {
             .unwrap();
         assert_eq!(count_after_resync, 1);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pi_sessions_from_older_versions_are_read_again() {
+        let root = temp_jsonl_path("pi-reread");
+        let session_dir = root.join("agent").join("sessions").join("--tmp--p");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("a.jsonl"),
+            concat!(
+                r#"{"type":"session","version":3,"id":"s","timestamp":"2026-12-03T14:00:00.000Z","cwd":"/tmp/p"}"#, "\n",
+                r#"{"type":"message","timestamp":"2026-12-03T14:00:02.000Z","message":{"role":"assistant","model":"m","usage":{"input":10,"output":5,"cacheWrite":30,"cacheWrite1h":20,"totalTokens":45}}}"#, "\n",
+                r#"{"type":"compaction","timestamp":"2026-12-03T14:00:03.000Z","summary":"s","usage":{"input":1,"output":1,"totalTokens":2}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_pi_usage_logs(&mut conn, &root).unwrap();
+        // 舊版只留下回覆，也沒有 1 小時的快取寫入。
+        conn.execute_batch(
+            "DELETE FROM usage_entries WHERE turn_no = 2;
+             UPDATE usage_entries SET delta_cache_write_5m = NULL, delta_cache_write_1h = NULL;
+             DELETE FROM sync_state WHERE filename = 'migration:pi_all_spending_v1';",
+        )
+        .unwrap();
+
+        init_db(&conn).unwrap();
+        sync_pi_usage_logs(&mut conn, &root).unwrap();
+
+        let (rows, total, short, long): (u64, u64, u64, u64) = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(delta_total), SUM(delta_cache_write_5m), SUM(delta_cache_write_1h)
+                 FROM usage_entries WHERE assistant_type = 'pi'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((rows, total, short, long), (2, 47, 10, 20));
         let _ = fs::remove_dir_all(root);
     }
 

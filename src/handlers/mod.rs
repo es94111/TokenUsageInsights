@@ -125,6 +125,8 @@ pub struct SessionSummary {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     /// 找不到官方價格的用量，沒有計入 `cost_usd`。
     pub unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
@@ -161,6 +163,8 @@ pub struct MonthlyDailyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }
@@ -188,6 +192,8 @@ pub struct ModelSessionDetail {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
     pub session_model: String,
     pub session_total_tokens: u64,
@@ -197,6 +203,7 @@ pub struct ModelSessionDetail {
     pub session_total_cache_write_tokens: u64,
     pub session_total_reasoning_tokens: u64,
     pub session_cost_usd: f64,
+    pub session_estimated_cost_usd: f64,
     pub session_unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
     pub agent_nickname: Option<String>,
@@ -233,6 +240,8 @@ pub struct YearlyMonthlyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }

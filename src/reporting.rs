@@ -115,6 +115,8 @@ pub struct MonthlyProjectSummary {
     pub sessions_count: usize,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
 }
 
@@ -128,6 +130,8 @@ pub struct MonthlyModelSummary {
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
 }
 
@@ -139,6 +143,8 @@ pub struct AgentBreakdown {
     pub total_cache_read_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub total_cost_usd: f64,
+    /// `total_cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
     pub total_sessions: usize,
 }
@@ -745,6 +751,7 @@ pub(crate) fn summarize_models_by_mode(
                 total_output_tokens: usage.output_tokens,
                 total_cache_read_tokens: usage.cache_read_tokens,
                 cost_usd: usage.cost_usd,
+                estimated_cost_usd: usage.estimated_cost_usd,
                 unpriced_tokens: usage.unpriced_tokens,
             },
         )
@@ -782,6 +789,7 @@ struct ProjectUsageAggregation {
     sessions_count: usize,
     total_tokens: u64,
     cost_usd: f64,
+    estimated_cost_usd: f64,
     unpriced_tokens: u64,
 }
 
@@ -840,13 +848,21 @@ pub(crate) fn build_period_report(
         }
         summary.add_usage(&session.usage);
 
-        let cwd = latest_usage_entry(rows.iter().copied())
+        let latest = latest_usage_entry(rows.iter().copied());
+        // 請求數是整段對話的累計值，只能取最後一筆，不可以逐列加總。
+        let requests = latest
+            .and_then(|latest| latest.cost.as_ref()?.total_premium_requests)
+            .unwrap_or(0.0) as u64;
+        summary.total_requests = summary.total_requests.saturating_add(requests);
+
+        let cwd = latest
             .and_then(|latest| latest.cwd.clone())
             .unwrap_or_else(|| "Unknown CWD".to_string());
         let project = project_stats.entry(cwd).or_default();
         project.sessions_count += 1;
         project.total_tokens += session.usage.total_tokens;
         project.cost_usd += session.usage.cost_usd;
+        project.estimated_cost_usd += session.usage.estimated_cost_usd;
         project.unpriced_tokens += session.usage.unpriced_tokens;
 
         let agent = agent_breakdown.entry(assistant.clone()).or_default();
@@ -856,6 +872,7 @@ pub(crate) fn build_period_report(
         agent.total_cache_read_tokens += session.usage.cache_read_tokens;
         agent.total_reasoning_tokens += session.usage.reasoning_tokens;
         agent.total_cost_usd += session.usage.cost_usd;
+        agent.estimated_cost_usd += session.usage.estimated_cost_usd;
         agent.unpriced_tokens += session.usage.unpriced_tokens;
         agent.total_sessions += 1;
         sessions.push(session);
@@ -877,6 +894,7 @@ pub(crate) fn build_period_report(
             sessions_count: stats.sessions_count,
             total_tokens: stats.total_tokens,
             cost_usd: stats.cost_usd,
+            estimated_cost_usd: stats.estimated_cost_usd,
             unpriced_tokens: stats.unpriced_tokens,
         })
         .collect::<Vec<_>>();
@@ -2109,6 +2127,77 @@ mod tests {
 
         assert!((result.usage.cost_usd - 0.0123).abs() < 1e-9);
         assert!((result.models[0].usage.cost_usd - 0.0123).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_report_counts_the_requests_of_each_session_once() {
+        // 每一列記錄的是到當時為止的累計值。
+        let dated = |session: &str, turn: u32, requests: f64| {
+            let mut entry = summary_entry(turn, "gpt-5", token_stats(10, 0, 0), true);
+            entry.session_id = session.to_string();
+            entry.cost = Some(CostStats {
+                total_api_duration_ms: None,
+                total_duration_ms: None,
+                total_premium_requests: Some(requests),
+                reported_cost_usd: None,
+            });
+            DatedUsageEntry {
+                entry,
+                assistant_type: "copilot".to_string(),
+                date: format!("2026-12-0{turn}"),
+                import_source_id: None,
+            }
+        };
+        let entries = [
+            dated("a", 1, 1.0),
+            dated("a", 2, 2.0),
+            dated("a", 3, 3.0),
+            dated("b", 1, 2.0),
+        ];
+        let report = build_period_report(&entries, str::to_string, &Pricing::only(""));
+        assert_eq!(report.summary.total_requests, 5);
+    }
+
+    #[test]
+    fn every_row_of_a_report_says_how_much_is_estimated() {
+        // Pi 沒有寫明這個模型是向哪一家付費；Claude Code 自己的模型可以確定。
+        let dated = |assistant: &str, model: &str| {
+            let mut entry = summary_entry(1, model, token_stats(1_000_000, 0, 0), true);
+            entry.session_id = format!("{assistant}-session");
+            entry.timestamp = "2026-12-27T00:00:00Z".to_string();
+            entry.cwd = Some(format!("/{assistant}"));
+            DatedUsageEntry {
+                entry,
+                assistant_type: assistant.to_string(),
+                date: "2026-12-27".to_string(),
+                import_source_id: None,
+            }
+        };
+        let entries = [
+            dated("pi", "claude-opus-5-6"),
+            dated("claude", "claude-opus-5-5"),
+        ];
+        let pricing = Pricing::with_prices(crate::prices::PriceBook::bundled());
+        let report = build_period_report(&entries, str::to_string, &pricing);
+
+        assert_eq!(report.summary.total_cost_usd, 8.0);
+        assert_eq!(report.summary.estimated_cost_usd, 4.0);
+        assert_eq!(report.breakdown[0].usage.estimated_cost_usd, 4.0);
+        let agents = &report.agent_breakdown;
+        assert_eq!(agents["pi"].estimated_cost_usd, 4.0);
+        assert_eq!(agents["claude"].estimated_cost_usd, 0.0);
+        for project in &report.projects {
+            let expected = if project.cwd == "/pi" { 4.0 } else { 0.0 };
+            assert_eq!(project.estimated_cost_usd, expected, "{}", project.cwd);
+        }
+        for model in &report.models {
+            let expected = if model.model == "claude-opus-5-6" {
+                4.0
+            } else {
+                0.0
+            };
+            assert_eq!(model.estimated_cost_usd, expected, "{}", model.model);
+        }
     }
 
     #[test]

@@ -4,6 +4,25 @@
 
 ## [未發行]
 
+## [1.14.1] - 2026-12-28
+
+更正 GitHub Copilot App 重複加總的用量，並補上 Pi 漏算的用量。
+
+更新後第一次啟動會再更正一次過去的用量，GitHub Copilot 的總數可能明顯變少。這項更正會改寫資料庫，要退回舊版請先備份 `~/.token-usage-insights/token_usage_insights.db`。
+
+### 修正
+
+- GitHub Copilot App 舊會話的用量不再重複加總。Copilot 曾把整個會話重複寫入再自行刪除，留下的總數是實際的 2 到 4 倍；能證明重複的會話會從來源重算，無法證明的保留原值。
+- Pi 與 OMP 的壓縮摘要、分支摘要、快取保溫與工具另外花費的用量現在會計入，保存 1 小時的快取寫入也改用正確的價格。
+- 年報的「總請求」不再固定顯示 0。
+- GPT-5.4 與 GPT-5.5 沒有公告「快速模式＋長提示」的價格，這種用量改為未計價，不再用倍率推算。
+
+### 變更
+
+- 每個 Agent、月份、日期、模型、資料夾、會話與電腦都會標示費用是「推估」還是「含推估」，不再只標在總額。
+- 工具沒有記錄 Claude 的快取寫入量時（例如 Copilot），費用標示為推估，因為實際費用可能更高。
+- 每日價格檢查會核對官方頁面列出的每一個價格，包含長提示、快速模式與快取寫入。官方頁面已改價但其他來源還沒更新時也會提醒，發布前先做和看板相同的檢查。
+
 ## [1.14.0] - 2026-12-28
 
 費用改用「用量發生當時」的官方公告價，並每天自動更新；同時修正同一筆用量被重複計算的問題。
@@ -1452,7 +1471,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.1...HEAD
+[1.14.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...v1.14.0
 [1.13.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...v1.13.0
