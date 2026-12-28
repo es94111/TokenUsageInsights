@@ -860,7 +860,14 @@ pub(crate) fn build_period_report(
         }
         summary.add_usage(&session.usage);
 
-        let cwd = latest_usage_entry(rows.iter().copied())
+        let latest = latest_usage_entry(rows.iter().copied());
+        // 請求數是整段對話的累計值，只能取最後一筆，不可以逐列加總。
+        let requests = latest
+            .and_then(|latest| latest.cost.as_ref()?.total_premium_requests)
+            .unwrap_or(0.0) as u64;
+        summary.total_requests = summary.total_requests.saturating_add(requests);
+
+        let cwd = latest
             .and_then(|latest| latest.cwd.clone())
             .unwrap_or_else(|| "Unknown CWD".to_string());
         let project = project_stats.entry(cwd).or_default();
@@ -2132,6 +2139,35 @@ mod tests {
 
         assert!((result.usage.cost_usd - 0.0123).abs() < 1e-9);
         assert!((result.models[0].usage.cost_usd - 0.0123).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_report_counts_the_requests_of_each_session_once() {
+        // 每一列記錄的是到當時為止的累計值。
+        let dated = |session: &str, turn: u32, requests: f64| {
+            let mut entry = summary_entry(turn, "gpt-5", token_stats(10, 0, 0), true);
+            entry.session_id = session.to_string();
+            entry.cost = Some(CostStats {
+                total_api_duration_ms: None,
+                total_duration_ms: None,
+                total_premium_requests: Some(requests),
+                reported_cost_usd: None,
+            });
+            DatedUsageEntry {
+                entry,
+                assistant_type: "copilot".to_string(),
+                date: format!("2026-12-0{turn}"),
+                import_source_id: None,
+            }
+        };
+        let entries = [
+            dated("a", 1, 1.0),
+            dated("a", 2, 2.0),
+            dated("a", 3, 3.0),
+            dated("b", 1, 2.0),
+        ];
+        let report = build_period_report(&entries, str::to_string, &Pricing::only(""));
+        assert_eq!(report.summary.total_requests, 5);
     }
 
     #[test]
