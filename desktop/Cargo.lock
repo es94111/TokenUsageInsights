@@ -7501,6 +7501,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "ruzstd",
+ "same-file",
  "self-replace",
  "serde",
  "serde_json",

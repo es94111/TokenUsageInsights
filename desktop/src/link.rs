@@ -12,7 +12,7 @@ use url::form_urlencoded;
 /// 之後打包成 App 時使用的網址開頭。
 pub const SCHEME: &str = "token-usage-insights";
 
-/// 沒有寫明的部分保持目前的樣子。
+/// 沒有寫明的部分保持目前的樣子；但寫明了要看哪一份報表時，沒寫的目錄代表全部。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Link {
     pub agent: Option<String>,
@@ -75,7 +75,7 @@ impl Link {
                 "end" => end = time::date(value),
                 "dir" => link.folder = (!value.is_empty()).then(|| value.to_string()),
                 "chart" => {
-                    link.trend = match value {
+                    link.trend = match value.to_ascii_lowercase().as_str() {
                         "trend" => Some(true),
                         "kline" => Some(false),
                         _ => None,
@@ -119,10 +119,10 @@ impl Link {
             Tab::Range => "range",
         });
         add("tab", tab);
-        let device = self.device.as_ref().and_then(|device| match device {
-            DeviceScope::All => None,
-            DeviceScope::Local => Some("local"),
-            DeviceScope::Remote(id) => Some(id.as_str()),
+        let device = self.device.as_ref().map(|device| match device {
+            DeviceScope::All => "all",
+            DeviceScope::Local => "local",
+            DeviceScope::Remote(id) => id.as_str(),
         });
         add("device", device);
         add("date", self.date.as_deref());

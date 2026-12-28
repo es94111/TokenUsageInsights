@@ -29,8 +29,8 @@ impl Lane {
             .spawn(move || {
                 let mut reader = Err(String::new());
                 for job in queue {
-                    // 第一次啟動時資料庫可能還沒建立，之後的查詢要再試一次。
-                    if reader.is_err() {
+                    // 第一次啟動時資料庫可能還沒建立，使用中也可能被刪除重建。
+                    if reader.as_ref().map_or(true, Reader::is_replaced) {
                         reader = Reader::open(&path);
                     }
                     // 一份報表出錯不可以讓後面的查詢都停擺。

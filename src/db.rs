@@ -1608,6 +1608,51 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("建立全域搜尋索引表失敗: {error}"))?;
 
+    track_usage_changes(conn)
+}
+
+/// 每一筆用量寫入時，`usage_revision` 就加一，桌面程式才知道畫面需不需要更新。
+///
+/// 只看列數與 Token 加總會漏掉補上的模型名稱、更正的日期或目錄。放在資料庫裡，所有寫入
+/// 的地方才不會漏掉。更新時只有內容真的不同才算。
+fn track_usage_changes(conn: &Connection) -> Result<(), String> {
+    let describe = |error: rusqlite::Error| format!("建立用量變更記錄失敗: {error}");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS usage_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            value INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO usage_revision VALUES (1, 0);
+         -- 每個資料庫檔案自己的編號，重建後會不同。
+         CREATE TABLE IF NOT EXISTS usage_database (id INTEGER NOT NULL);
+         INSERT INTO usage_database
+            SELECT random() WHERE NOT EXISTS (SELECT 1 FROM usage_database);",
+    )
+    .map_err(describe)?;
+    let bump = "UPDATE usage_revision SET value = value + 1 WHERE id = 1;";
+    for table in ["usage_entries", "remote_usage_entries", "sync_devices"] {
+        let columns = (conn.prepare(&format!("PRAGMA table_info({table})")))
+            .and_then(|mut statement| {
+                let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+                names.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(describe)?;
+        let changed = (columns.iter())
+            .map(|column| format!("old.{column} IS NOT new.{column}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        // 之後的版本可能增加欄位，所以每次開啟都重新建立。
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS trg_{table}_revision_u;
+             CREATE TRIGGER IF NOT EXISTS trg_{table}_revision_i
+                AFTER INSERT ON {table} BEGIN {bump} END;
+             CREATE TRIGGER IF NOT EXISTS trg_{table}_revision_d
+                AFTER DELETE ON {table} BEGIN {bump} END;
+             CREATE TRIGGER trg_{table}_revision_u
+                AFTER UPDATE ON {table} WHEN {changed} BEGIN {bump} END;"
+        ))
+        .map_err(describe)?;
+    }
     Ok(())
 }
 

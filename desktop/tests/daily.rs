@@ -833,3 +833,105 @@ async fn a_link_opens_its_report_and_can_be_copied(cx: &mut TestAppContext) {
     open(&mut test, "https://example.com/?tab=yearly");
     assert_eq!(test.label("period").unwrap(), "2026-12-02");
 }
+
+/// 面板送來的更新要等得到：檢查在另一條執行緒上跑。
+fn follow(test: &mut Test, mut done: impl FnMut(&mut Test) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done(test) {
+        assert!(Instant::now() < deadline, "沒有自動更新");
+        let clock = test.cx.executor();
+        clock.advance_clock(Duration::from_millis(2100));
+        test.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+        test.ready();
+    }
+}
+
+/// 沒寫目錄的網址代表全部；複製當下的報表，之後怎麼篩選都回得來。
+#[gpui_kit::test]
+async fn a_copied_link_returns_to_the_same_report(cx: &mut TestAppContext) {
+    let database = Database::new("same-link");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let all = test.sessions();
+    let link = test.view.read_with(test.cx, |view, _| view.link());
+    assert!(link.url().contains("device=all"), "{}", link.url());
+
+    test.click("folder");
+    test.click(("choice", 1usize));
+    assert_ne!(test.sessions(), all);
+    test.view
+        .update(test.cx, |view, cx| view.open_link(&link, cx));
+    test.ready();
+    assert_eq!(test.sessions(), all);
+
+    test.click("session-search");
+    test.update(|window, cx| window.input("nothing like this", cx));
+    test.view
+        .update(test.cx, |view, cx| view.open_link(&link, cx));
+    test.ready();
+    assert_eq!(test.sessions(), all);
+}
+
+/// Token 沒變、只補上模型時也要更新；資料庫換成另一份時要重新開啟。
+#[gpui_kit::test]
+async fn corrected_usage_and_a_rebuilt_database_are_noticed(cx: &mut TestAppContext) {
+    let database = Database::new("corrected");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let before = test.label("card-cost").unwrap();
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute("UPDATE usage_entries SET model = 'gpt-5.5'", [])
+        .unwrap();
+    drop(conn);
+    follow(&mut test, |test| test.label("card-cost").unwrap() != before);
+
+    let total = test.label("card-total").unwrap();
+    let other = Database::new("corrected-other");
+    let conn = Connection::open(&other.0).unwrap();
+    conn.execute("UPDATE usage_entries SET delta_total = delta_total * 2", [])
+        .unwrap();
+    drop(conn);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", database.0.display()));
+    }
+    std::fs::rename(&other.0, &database.0).unwrap();
+    follow(&mut test, |test| test.label("card-total").unwrap() != total);
+}
+
+/// 用鍵盤選到的 Agent，在自動更新改變順序後仍是同一個。
+#[gpui_kit::test]
+async fn the_keyboard_stays_on_the_same_agent_when_the_order_changes(cx: &mut TestAppContext) {
+    let database = Database::new("same-row");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let focused = |test: &mut Test| {
+        test.update(|window, cx| {
+            window.render_frame(cx);
+            let mut rows = (0usize..9).map_while(|ix| window.try_find(("share", ix)));
+            let row = rows.find(|row| row.focused() == Some(true))?;
+            Some(row.label()?.split(" for ").next()?.to_string())
+        })
+    };
+    let order = |test: &mut Test| test.label(("share", 0usize)).unwrap();
+    for _ in 0..60 {
+        test.press("tab");
+        if focused(&mut test).is_some() {
+            break;
+        }
+    }
+    let (name, first) = (focused(&mut test).unwrap(), order(&mut test));
+    // 滑鼠移動不會讓鍵盤的焦點消失。
+    test.update(|window, cx| {
+        move_mouse(900.0, 500.0, window, cx);
+        assert!(token_panel::ui::by_keyboard(window));
+    });
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute(
+        "UPDATE usage_entries SET delta_input = delta_input * 900, delta_total = delta_total * 900
+         WHERE assistant_type = (SELECT assistant_type FROM usage_entries
+            WHERE date = '2026-12-02' GROUP BY 1 ORDER BY SUM(delta_total) LIMIT 1)",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+    follow(&mut test, |test| order(test) != first);
+    assert_eq!(focused(&mut test).unwrap(), name);
+}

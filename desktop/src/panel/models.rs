@@ -86,6 +86,23 @@ impl Groups {
     fn height(&self) -> f32 {
         self.lines.iter().map(Line::height).sum::<f32>() + 16.0 + 2.0
     }
+
+    /// 另一份清單的第 `ix` 列，在這一份的第幾列。
+    fn find(&self, other: &Self, ix: usize) -> usize {
+        let same = |line: &Line| match (line, other.lines.get(ix)) {
+            (Line::Session(new, _), Some(Line::Session(old, _))) => {
+                let key = |session: &ModelSessionDetail| {
+                    let place = (session.source_kind.clone(), session.source_dir_key.clone());
+                    let when = (session.date.clone(), session.assistant_type.clone());
+                    (session.session_id.clone(), place, when)
+                };
+                key(&self.sessions[*new]) == key(&other.sessions[*old])
+            }
+            (Line::Date(new, ..), Some(Line::Date(old, ..))) => new == old,
+            _ => false,
+        };
+        self.lines.iter().position(same).unwrap_or(ix)
+    }
 }
 
 impl Line {
@@ -105,6 +122,12 @@ pub(super) fn title(period: &Period) -> i18n::Key {
         Period::Day(_) => k::DAILY_MODELS_TITLE,
         Period::Month(_) | Period::Range(..) => k::MONTHLY_MODELS_TITLE,
         Period::Year(_) => k::YEARLY_MODELS_TITLE,
+    }
+}
+
+impl Drill {
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 }
 
@@ -145,11 +168,13 @@ impl Panel {
                         let count = groups.lines.len();
                         let state = ListState::new(count, ListAlignment::Top, px(200.0));
                         let state = state.measure_all();
-                        // 重新整理後留在原本捲到的地方。
-                        if let Some((open, Sessions::Ready(_, old))) = &this.models.open
+                        // 重新整理後留在原本看到的會話，前面多了幾筆也一樣。
+                        if let Some((open, Sessions::Ready(before, old))) = &this.models.open
                             && *open == chosen
                         {
-                            state.scroll_to(old.logical_scroll_top());
+                            let mut at = old.logical_scroll_top();
+                            at.item_ix = groups.find(before, at.item_ix);
+                            state.scroll_to(at);
                         }
                         Sessions::Ready(Rc::new(groups), state)
                     }
@@ -247,7 +272,7 @@ impl Panel {
             let open = (self.models.open.as_ref()).filter(|(open, _)| *open == chosen);
             let is_open = open.is_some();
             let hot = Hot::new(("model", ix), 160, window, cx);
-            let toggle = Hot::new(("model-toggle", ix), 0, window, cx);
+            let toggle = Hot::row(("model-toggle", ix), 0, &chosen, window, cx);
             let turn = gpui_kit::base::Transition::new(std::time::Duration::from_millis(180))
                 .ease(ui::quart);
             let goal = if is_open { 1.0 } else { 0.0 };

@@ -141,7 +141,10 @@ impl Stacked {
         self.hidden = hidden.collect();
         drop(drawn);
         if self.data.labels != labels {
-            self.pointer.set(None, cx);
+            // 只在後面多了幾天時，指到的仍是同一天。
+            if !labels.starts_with(&self.data.labels) {
+                self.pointer.set(None, cx);
+            }
             // 重畫之前滑鼠還會用舊的版面換算位置，指到已經不存在的項目。
             self.frame.take();
         }

@@ -72,7 +72,7 @@ impl Panel {
         // 收合側欄後，標題要讓出展開按鈕的位置。
         let hidden = self.collapsed || is_narrow(window);
         let shift = if hidden { 42.0 } else { 0.0 };
-        div()
+        ui::stops(div(), ui::Stop::Header)
             .absolute()
             .top_0()
             .left_0()

@@ -30,6 +30,8 @@ pub(super) struct Popup {
     pub kind: Which,
     /// 鍵盤選到的項目。
     active: Option<usize>,
+    /// 開啟時的目錄清單。自動更新換掉它時，選到的那一項才不會變成別的。
+    folders: Vec<(String, String)>,
     focus: FocusHandle,
     /// 關閉後把焦點還給原本的元件。
     before: Option<FocusHandle>,
@@ -118,6 +120,7 @@ impl Panel {
         self.popup = Some(Popup {
             kind,
             active,
+            folders: self.day.folders.clone(),
             focus,
             before,
             scroll,
@@ -147,7 +150,10 @@ impl Panel {
         let same =
             |page: &&Page| discriminant(&page.query.period) == discriminant(&self.wanted.period);
         let page = self.page.as_ref().filter(same);
-        let mut periods = page.map_or(Vec::new(), |page| page.known.clone());
+        // 記錄檔的日期不正確時會出現 `unknown`，不能選。
+        let known = page.map_or(&[][..], |page| &page.known).iter();
+        let usable = |period: &&String| period.starts_with(|c: char| c.is_ascii_digit());
+        let mut periods: Vec<_> = known.filter(usable).cloned().collect();
         if let Some(period) = self.wanted.period.text()
             && !periods.contains(&period)
         {
@@ -176,6 +182,15 @@ impl Panel {
         std::iter::once(all).chain(each).collect()
     }
 
+    /// 清單開著時維持開啟當時的內容。
+    fn listed_folders(&self) -> &[(String, String)] {
+        let open = self
+            .popup
+            .as_ref()
+            .filter(|popup| popup.kind == Which::Folder);
+        open.map_or(&self.day.folders, |popup| &popup.folders)
+    }
+
     fn choices(&self, kind: Which, cx: &App) -> Vec<(SharedString, bool)> {
         match kind {
             Which::Menu | Which::Date | Which::Start | Which::End => Vec::new(),
@@ -183,7 +198,7 @@ impl Panel {
                 let all = t(k::SESSION_CWD_FILTER_ALL, cx).into();
                 let chosen = &self.day.folder;
                 std::iter::once((all, chosen.is_none()))
-                    .chain(self.day.folders.iter().map(|(id, name)| {
+                    .chain(self.listed_folders().iter().map(|(id, name)| {
                         let name = ui::one_line(name);
                         (name.into(), chosen.as_ref() == Some(id))
                     }))
@@ -248,7 +263,9 @@ impl Panel {
             }
             Which::Date | Which::Start | Which::End => {}
             Which::Folder => {
-                let folder = ix.checked_sub(1).and_then(|ix| self.day.folders.get(ix));
+                let folder = ix
+                    .checked_sub(1)
+                    .and_then(|ix| self.listed_folders().get(ix));
                 let folder = folder.map(|(id, _)| id.clone());
                 self.close(window, cx);
                 self.choose_folder(folder, cx);
@@ -514,10 +531,8 @@ impl Panel {
         let room = room - header::button_top(window) - 42.0 - 8.0 - self.strip(window) - 12.0;
         let help = rows.split_off(prices);
         let looks = rows.split_off(theme);
-        floating(&colors)
-            .id("menu")
-            .test_support()
-            .role(Role::Menu)
+        let list = div()
+            .id("menu-items")
             // 視窗很矮時可以捲動。
             .max_h(px(room.max(120.0)))
             .overflow_y_scroll()
@@ -525,7 +540,6 @@ impl Panel {
             .when(popup.kind == Which::Menu, |menu| {
                 menu.track_scroll(&popup.scroll)
             })
-            .w(px(272.0))
             .p(px(8.0))
             .flex()
             .flex_col()
@@ -538,7 +552,17 @@ impl Panel {
                     .child(self.language_row(window, cx)),
             )
             .child(divider(&colors))
-            .child(group(k::HEADER_MENU_GROUP_HELP, cx).children(help))
+            .child(group(k::HEADER_MENU_GROUP_HELP, cx).children(help));
+        floating(&colors)
+            .id("menu")
+            .test_support()
+            .role(Role::Menu)
+            .relative()
+            .w(px(272.0))
+            .child(list)
+            .when(popup.kind == Which::Menu, |menu| {
+                menu.child(scrollbar("menu-bar", &popup.scroll, true, cx))
+            })
     }
 
     fn menu_item(

@@ -47,10 +47,16 @@ fn load_status(dir: &Path) -> FeedStatus {
         .unwrap_or_default()
 }
 
-/// 看板上次存檔的時間；改變時代表有新的價格。
-pub fn saved_at() -> Option<std::time::SystemTime> {
-    let saved = fs::metadata(directory().join("v1.json")).ok()?;
-    saved.modified().ok()
+/// 看板存了新的價格檔時才重新讀取，可以經常呼叫。
+pub fn reload() {
+    static SEEN: Mutex<Option<std::time::SystemTime>> = Mutex::new(None);
+    let saved = fs::metadata(directory().join("v1.json")).and_then(|file| file.modified());
+    let mut seen = SEEN.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Ok(saved) = saved {
+        if seen.replace(saved) != Some(saved) {
+            load_saved();
+        }
+    }
 }
 
 /// 套用上次下載的價格。比程式內附的版本舊、或檔案損壞時不使用。

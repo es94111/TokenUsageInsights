@@ -6,10 +6,10 @@ use super::Panel;
 use crate::{
     calc::time,
     lane::{Lane, Pending},
-    report::Period,
+    report::{Period, Query},
 };
 use chrono::NaiveDate;
-use gpui_kit::{Context, Task};
+use gpui_kit::{App, Context, Task};
 use std::time::{Duration, Instant};
 use token_usage_insights::reports::{self, Version};
 
@@ -21,6 +21,8 @@ pub(super) struct Follow {
     /// 正在為了新的用量重新讀取，不需要顯示載入中。
     pub quietly: bool,
     started: Option<Instant>,
+    /// 這一次讀取成功後才算看過的版本。
+    pub reading: Option<Version>,
     /// 上一次更新花了多久。
     cost: Duration,
     /// 資料庫很大時第一次檢查要讀一兩秒，不可以讓報表等它。
@@ -28,8 +30,8 @@ pub(super) struct Follow {
     task: Option<Task<()>>,
 }
 
-/// 資料的版本，以及最近一個有資料的日期。
-type Found = (Version, Option<NaiveDate>);
+/// 資料的版本、最近一個有資料的日期，以及檢查時看的報表。
+type Found = (Version, Option<NaiveDate>, Query);
 
 impl Panel {
     /// 要在第一次讀取報表之前呼叫，之後的每個改變才不會漏掉。
@@ -85,40 +87,45 @@ impl Panel {
                 let known = reports::dates(conn, &query.agent, &query.device)?;
                 known.iter().find_map(|day| time::date(day))
             };
-            Ok((version, latest))
+            Ok((version, latest, query))
         })
     }
 
-    fn catch_up(&mut self, (version, latest): Found, cx: &mut Context<Self>) {
+    fn catch_up(&mut self, (version, latest, query): Found, cx: &mut Context<Self>) {
         let same = (self.follow.seen.as_ref()).is_some_and(|seen| seen.is_same(&version));
-        // 檢查期間使用者可能換了報表，留著舊的版本，下次才會再比對。
-        if !same && !self.can_refresh() {
-            return;
-        }
-        self.follow.seen = Some(version);
         if same {
+            self.follow.seen = Some(version);
             return;
         }
-        // 原本就停在最新的一天，而且沒有在找東西時，跟著換到新的一天。
-        let next = latest.filter(|_| self.is_on_the_latest_day());
-        match next.map(|day| Period::Day(Some(day))) {
-            Some(day) if day != self.wanted.period => self.show_period(day, cx),
-            _ => {
-                self.fetch(cx);
-                self.follow.quietly = true;
-                self.follow.started = Some(cx.background_executor().now());
-            }
+        // 檢查期間使用者可能換了報表，留著舊的版本，下次才會再比對。
+        if !self.can_refresh() || query != self.wanted {
+            return;
         }
+        // 原本就停在最新的一天，而且沒有在看或找東西時，跟著換到新的一天。
+        let next = latest.filter(|_| self.is_on_the_latest_day(cx));
+        if let Some(day) = next {
+            self.wanted.period = Period::Day(Some(day));
+        }
+        self.fetch(cx);
+        // 換日也是自動更新，畫面不需要變淡。
+        self.quiet = true;
+        self.follow.quietly = true;
+        self.follow.reading = Some(version);
+        self.follow.started = Some(cx.background_executor().now());
     }
 
-    fn is_on_the_latest_day(&self) -> bool {
+    fn is_on_the_latest_day(&self, cx: &App) -> bool {
         let Some(page) = &self.page else { return true };
         let latest = page.known.iter().find_map(|day| time::date(day));
-        page.query.period == Period::Day(latest) && !self.day.is_filtered()
+        let busy = self.day.is_filtered(cx) || self.models.is_open();
+        page.query.period == Period::Day(latest) && !busy
     }
 
-    /// 讀取結束。回傳這一次是不是自動更新。
-    pub(super) fn followed(&mut self, cx: &mut Context<Self>) -> bool {
+    /// 讀取結束。回傳這一次是不是自動更新。失敗時不算看過，下次會再試。
+    pub(super) fn followed(&mut self, ok: bool, cx: &mut Context<Self>) -> bool {
+        if let Some(version) = self.follow.reading.take().filter(|_| ok) {
+            self.follow.seen = Some(version);
+        }
         if let Some(started) = self.follow.started.take() {
             self.follow.cost = cx.background_executor().now() - started;
         }

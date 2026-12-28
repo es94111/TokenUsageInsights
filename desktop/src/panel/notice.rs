@@ -109,11 +109,7 @@ impl Panel {
                 .p(px(52.0))
                 .when(!left, |card| card.items_center())
                 .child(picture)
-                .child(
-                    label(title, 28.0, FontWeight::EXTRA_BOLD, colors.text)
-                        .height(40.0)
-                        .cut(),
-                )
+                .child(label(title, 28.0, FontWeight::EXTRA_BOLD, colors.text).cut())
                 .child(
                     div()
                         .mt(px(12.0))
@@ -187,8 +183,9 @@ fn big_button(
         .aria_label(name)
         .relative()
         .top(px(-hot.lift()))
-        .h(px(46.0))
         .px(px(28.0))
+        // 高度跟著文字：上下內距 12 加框線。
+        .h(px(label(name, 14.0, weight, tint).tall(cx) + 26.0))
         .rounded(px(8.0))
         .border_1()
         .border_color(edge)

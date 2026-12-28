@@ -17,7 +17,8 @@ use gpui_kit::{
 };
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{HashMap, HashSet},
+    hash::{DefaultHasher, Hash, Hasher as _},
     rc::Rc,
     time::Duration,
 };
@@ -30,6 +31,19 @@ pub const BOLD: FontWeight = FontWeight::BOLD;
 /// 原版幾乎所有轉場都用的曲線。
 pub fn quart(t: f32) -> f32 {
     cubic_bezier(0.25, 1.0, 0.5, 1.0)(t)
+}
+
+/// Tab 依這個順序走過各區，和畫面疊放的先後無關。
+#[derive(Clone, Copy)]
+pub enum Stop {
+    Toggle = 1,
+    Sidebar,
+    Header,
+    Content,
+}
+
+pub fn stops<E: gpui_kit::InteractiveElement>(element: E, stop: Stop) -> E {
+    element.tab_index(stop as isize).tab_stop(false).tab_group()
 }
 
 pub fn row() -> Div {
@@ -321,13 +335,42 @@ struct Edge {
 }
 
 impl Hot {
+    /// 清單的一列。自動更新改變順序時，焦點會跟著同一筆內容，不會停在原本的位置。
+    pub fn row(
+        id: (&'static str, usize),
+        ms: u64,
+        content: &impl Hash,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        content.hash(&mut hasher);
+        let key = ElementId::from((id.0, hasher.finish() as usize));
+        // 換了內容就換成那筆內容自己的焦點。
+        let focus = window.use_keyed_state((key, "row-focus"), cx, |_, cx| {
+            cx.focus_handle().tab_stop(true)
+        });
+        let focus = focus.read(cx).clone();
+        Self::with_focus(id.into(), ms, focus, window, cx)
+    }
+
     pub fn new(id: impl Into<ElementId>, ms: u64, window: &mut Window, cx: &mut App) -> Self {
         let id = id.into();
+        let key = ElementId::from((id.clone(), "focus"));
+        let focus = window.use_keyed_state(key, cx, |_, cx| cx.focus_handle().tab_stop(true));
+        let focus = focus.read(cx).clone();
+        Self::with_focus(id, ms, focus, window, cx)
+    }
+
+    fn with_focus(
+        id: ElementId,
+        ms: u64,
+        focus: FocusHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         let key = |part: &'static str| ElementId::from((id.clone(), part));
         let hovered = window.use_keyed_state(key("hover"), cx, |_, _| false);
-        let focus =
-            window.use_keyed_state(key("focus"), cx, |_, cx| cx.focus_handle().tab_stop(true));
-        let focus = focus.read(cx).clone();
         let edge = window.use_keyed_state(key("edge"), cx, |_, _| Rc::<Edge>::default());
         let edge = edge.read(cx).clone();
         let on = *hovered.read(cx);
@@ -335,7 +378,7 @@ impl Hot {
         let target = if on { 1.0 } else { 0.0 };
         let t = transition(key("t"), target, policy, window, cx);
         let holds = focus.is_focused(window);
-        let focused = holds && window.last_input_was_keyboard();
+        let focused = holds && by_keyboard(window);
         Self {
             id,
             t,
@@ -483,8 +526,30 @@ pub enum Area {
     List(ListState),
 }
 
+/// 最近是用鍵盤操作，還是按下滑鼠。只移動滑鼠不算，和瀏覽器的 `:focus-visible` 相同。
+pub fn by_keyboard(window: &Window) -> bool {
+    let id = window.window_handle().window_id();
+    window.last_input_was_keyboard() || TRACK.with_borrow(|track| track.keyboard.contains(&id))
+}
+
+/// 要放在視窗最外層的元件上，每次重畫都會更新。
+pub fn note_input<E: gpui_kit::InteractiveElement>(element: E, window: &Window) -> E {
+    let id = window.window_handle().window_id();
+    // 移到焦點的按鍵可能由更外層處理，這裡收不到，所以看視窗的記錄。
+    if window.last_input_was_keyboard() {
+        TRACK.with_borrow_mut(|track| track.keyboard.insert(id));
+    }
+    element.capture_any_mouse_down(move |_, window, _| {
+        if TRACK.with_borrow_mut(|track| track.keyboard.remove(&id)) {
+            window.refresh();
+        }
+    })
+}
+
 #[derive(Default)]
 struct Track {
+    /// 目前以鍵盤操作的視窗。
+    keyboard: HashSet<WindowId>,
     /// 目前正在排版的元件在哪些區域裡，由外到內。
     areas: Vec<Area>,
     /// 每個視窗上次捲到的焦點。共用一份的話，兩個視窗會互相蓋掉，永遠重畫不完。
@@ -525,7 +590,7 @@ fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
                     return Vec::new();
                 }
                 track.last.insert(id, focus.downgrade());
-                if window.last_input_was_keyboard() {
+                if window.last_input_was_keyboard() || track.keyboard.contains(&id) {
                     track.areas.clone()
                 } else {
                     Vec::new()
@@ -604,7 +669,7 @@ pub fn focus_marks(focus: &FocusHandle, radius: f32, window: &Window, cx: &App) 
     let mut marks = Vec::new();
     if focus.is_focused(window) {
         marks.push(reveal(focus).into_any_element());
-        if window.last_input_was_keyboard() {
+        if by_keyboard(window) {
             marks.push(ring(radius, cx).into_any_element());
         }
     }

@@ -17,11 +17,13 @@ use rusqlite::Connection;
 /// 用量、其他電腦與價格的摘要。內容相同時，每一份報表也會相同。
 #[derive(Clone, Debug, PartialEq)]
 struct Content {
-    /// 列數、最大的編號與各項 Token。重新匯入的列會換編號。
-    usage: [f64; 7],
-    remote: [f64; 3],
-    devices: String,
+    /// 每一筆用量寫入就加一。
+    usage: i64,
+    /// 是哪一個資料庫檔案；換成備份或刪除重建後，`usage` 可能剛好相同。
+    file: i64,
     prices: u64,
+    /// 使用者在 `config.yaml` 自訂的價格。
+    own_prices: Option<String>,
 }
 
 /// 資料目前的樣子，用來判斷畫面需不需要更新。
@@ -29,7 +31,6 @@ struct Content {
 pub struct Version {
     /// 其他連線每次寫入都會改變，不代表用量有變。
     commits: i64,
-    saved_prices: Option<std::time::SystemTime>,
     content: Content,
 }
 
@@ -39,56 +40,36 @@ impl Version {
     }
 }
 
-/// 沒有人寫入時只需要幾微秒，可以經常呼叫。必須一直使用同一個連線。
+/// 沒有人寫入時只需要幾微秒，可以經常呼叫。
 pub fn version(conn: &Connection, before: Option<&Version>) -> Result<Version, String> {
-    fn numbers<const N: usize>(conn: &Connection, query: &str) -> rusqlite::Result<[f64; N]> {
-        conn.query_row(query, [], |row| {
-            let mut found = [0.0; N];
-            for (ix, value) in found.iter_mut().enumerate() {
-                *value = row.get::<_, Option<f64>>(ix)?.unwrap_or(0.0);
-            }
-            Ok(found)
-        })
-    }
     let describe = |error: rusqlite::Error| format!("無法檢查用量有沒有更新: {error}");
-    let commits = conn
-        .query_row("PRAGMA data_version", [], |row| row.get(0))
-        .map_err(describe)?;
-    let saved_prices = crate::prices::feed::saved_at();
-    let new_prices = before.is_none_or(|before| before.saved_prices != saved_prices);
-    if let Some(before) = before.filter(|before| !new_prices && before.commits == commits) {
-        return Ok(before.clone());
-    }
-    if new_prices {
-        crate::prices::feed::load_saved();
-    }
-    let content = Content {
-        usage: numbers(
-            conn,
-            "SELECT COUNT(*) * 1.0, MAX(id) * 1.0, TOTAL(delta_input), TOTAL(delta_output),
-                TOTAL(delta_cache_read), TOTAL(delta_cache_write), TOTAL(delta_total)
-             FROM usage_entries",
-        )
-        .map_err(describe)?,
-        remote: numbers(
-            conn,
-            "SELECT COUNT(*) * 1.0, MAX(rowid) * 1.0, TOTAL(delta_total) FROM remote_usage_entries",
-        )
-        .map_err(describe)?,
-        devices: conn
-            .query_row(
-                "SELECT COALESCE(GROUP_CONCAT(device_id || name || published_at), '')
-                 FROM (SELECT * FROM sync_devices ORDER BY device_id)",
-                [],
-                |row| row.get(0),
+    let number = |query: &str| conn.query_row(query, [], |row| row.get::<_, i64>(0));
+    let commits = number("PRAGMA data_version").map_err(describe)?;
+    let file = number("SELECT id FROM usage_database").unwrap_or(0);
+    let same = |before: &&Version| before.commits == commits && before.content.file == file;
+    let usage = match before.filter(same) {
+        Some(before) => before.content.usage,
+        None => match number("SELECT value FROM usage_revision") {
+            Ok(usage) => usage,
+            // 看板還沒更新到會記錄變更的版本，改用較粗略的方式判斷。
+            Err(_) => number(
+                "SELECT COUNT(*) + MAX(id) + CAST(TOTAL(delta_total) AS INTEGER) FROM usage_entries",
             )
             .map_err(describe)?,
-        prices: crate::prices::current().book().revision,
+        },
     };
+    crate::prices::feed::reload();
     Ok(Version {
         commits,
-        saved_prices,
-        content,
+        content: Content {
+            usage,
+            file,
+            prices: crate::prices::current().book().revision,
+            own_prices: crate::config::read_config_file()
+                .ok()
+                .flatten()
+                .map(|(_, text)| text),
+        },
     })
 }
 
@@ -312,13 +293,26 @@ mod tests {
             .unwrap();
         let third = version(&reader, Some(&second)).unwrap();
         assert!(!third.is_same(&second));
-        writer
-            .execute(
+        // Token 都相同，只有補上模型、更正目錄或日期，也要更新畫面。
+        let mut last = third;
+        for (change, is_new) in [
+            ("UPDATE usage_entries SET model = 'known'", true),
+            ("UPDATE usage_entries SET cwd = '/work'", true),
+            ("UPDATE usage_entries SET cwd = '/work'", false),
+            ("UPDATE usage_entries SET reported_cost_usd = 0.5", true),
+            ("UPDATE usage_entries SET date = '2026-12-02'", true),
+            (
                 "INSERT INTO sync_devices VALUES ('d', 'Office', 'macos', '1', '2026-12-01')",
-                [],
-            )
-            .unwrap();
-        assert!(!version(&reader, Some(&third)).unwrap().is_same(&third));
+                true,
+            ),
+            ("UPDATE sync_devices SET name = 'Home'", true),
+            ("UPDATE sync_state SET last_synced_size = 2", false),
+        ] {
+            writer.execute(change, []).unwrap();
+            let next = version(&reader, Some(&last)).unwrap();
+            assert_eq!(!next.is_same(&last), is_new, "{change}");
+            last = next;
+        }
         std::fs::remove_file(path).unwrap();
     }
 }

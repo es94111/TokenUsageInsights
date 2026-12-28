@@ -23,6 +23,13 @@ pub fn key(session: &SessionSummary) -> Key<'_> {
     ]
 }
 
+pub type Owned = [String; 5];
+
+/// 可以跨報表保存的 [`Key`]。
+pub fn owned(session: &SessionSummary) -> Owned {
+    key(session).map(str::to_owned)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum By {
     Name,

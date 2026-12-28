@@ -4,7 +4,7 @@
 //! 資料，即使看板正在寫入。
 
 use rusqlite::OpenFlags;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -29,6 +29,9 @@ impl Cancel {
 
 pub struct Reader {
     conn: Connection,
+    path: PathBuf,
+    /// 開啟的是哪一個檔案。
+    file: Option<same_file::Handle>,
     current: Arc<Mutex<Cancel>>,
 }
 
@@ -47,7 +50,18 @@ impl Reader {
         };
         conn.progress_handler(CHECK_EVERY, Some(is_cancelled))
             .map_err(describe)?;
-        Ok(Self { conn, current })
+        Ok(Self {
+            conn,
+            path: database.to_path_buf(),
+            file: same_file::Handle::from_path(database).ok(),
+            current,
+        })
+    }
+
+    /// 資料庫被刪除重建或換成備份後，舊的連線只會一直讀到已經不在的那一份。
+    pub fn is_replaced(&self) -> bool {
+        let now = same_file::Handle::from_path(&self.path).ok();
+        now.is_some() && now != self.file
     }
 
     /// 已取消時回傳 `None`，代表沒有人需要這個結果。
@@ -101,6 +115,20 @@ mod tests {
         assert_eq!(reader.read(&Cancel::default(), count), Some(Ok(2)));
         std::fs::remove_file(path).unwrap();
         assert!(Reader::open(Path::new("/nonexistent/x.db")).is_err());
+    }
+
+    #[test]
+    fn a_rebuilt_database_is_noticed() {
+        let (path, other) = (database(), database());
+        let reader = Reader::open(&path).unwrap();
+        assert!(!reader.is_replaced());
+        std::fs::remove_file(&path).unwrap();
+        // 還沒有新的檔案時，先沿用原本的內容。
+        assert!(!reader.is_replaced());
+        std::fs::rename(&other, &path).unwrap();
+        assert!(reader.is_replaced());
+        assert!(!Reader::open(&path).unwrap().is_replaced());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

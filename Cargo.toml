@@ -25,6 +25,7 @@ zip = { version = "9.0", default-features = false, features = ["deflate"] }
 self-replace = "1.5.0"
 base64 = "0.22"
 uuid = { version = "1", features = ["v7"] }
+same-file = "1.0.6"
 
 [dev-dependencies]
 

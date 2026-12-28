@@ -139,7 +139,7 @@ impl Panel {
                     .iter()
                     .map(|line| &line.3)
                     .chain([&total_cost])
-                    .map(|cost| cost.width(window, cx))
+                    .map(|cost| cost.plain_width(window, cx))
                     .fold(0.0, f32::max),
                 _ => 104.0,
             })
@@ -192,7 +192,7 @@ impl Panel {
         let top = table::top(tall);
         for (ix, (id, usage, numbers, cost)) in lines.iter().enumerate() {
             let id = SharedString::from((*id).clone());
-            let hot = Hot::new(("share", ix), 160, window, cx);
+            let hot = Hot::row(("share", ix), 160, &id, window, cx);
             let open = id.clone();
             let name = agents::name(&id);
             let mut cells = vec![
@@ -217,7 +217,9 @@ impl Panel {
                 all.total_tokens as f64,
                 cx,
             )));
-            cells.push(place(7).child(cost.at_end(("share-cost", ix), cx)));
+            let inner = columns.width(7) - PAD * 2.0 + 0.5;
+            let cost_cell = cost.within(("share-cost", ix), inner, window, cx);
+            cells.push(place(7).child(cost_cell));
             cells.push(place(8).child(meter(&id, usage.total_cost_usd, all.total_cost_usd, cx)));
             body.push(
                 hot.bind(div())
@@ -248,8 +250,9 @@ impl Panel {
                             .right_auto()
                             .bottom_auto()
                             .top(px(1.5))
-                            .left(px(-2.0))
-                            .w(px(text_width(&name) + 52.0))
+                            // 左邊那條線和原版一樣，被表格的外框裁掉。
+                            .left(px(0.0))
+                            .w(px(text_width(&name) + 50.0))
                             .h(px(34.0))
                     }))
                     .into_any_element(),
@@ -271,7 +274,9 @@ impl Panel {
         }));
         cells.push(place(6));
         cells.push(place(7).child(total_cost.at_end(("share-cost", lines.len()), cx)));
-        cells.push(place(8).gap(px(4.0)).children(total_notes));
+        let inner = columns.width(8) - PAD * 2.0 + 0.5;
+        let tall = table::notes_width(&total_notes, window, cx) > inner;
+        cells.push(place(8).child(table::stacked_notes(total_notes, tall, false)));
         body.push(
             div()
                 .flex()

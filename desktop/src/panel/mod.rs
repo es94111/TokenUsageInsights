@@ -48,7 +48,7 @@ use gpui_kit::{
 };
 use popup::Popup;
 use std::{mem::discriminant, rc::Rc, sync::Arc, time::Duration};
-use token_usage_insights::{reader::Connection, sync::DeviceScope};
+use token_usage_insights::{prices, reader::Connection, sync::DeviceScope};
 
 actions!(
     panel,
@@ -312,7 +312,10 @@ impl Panel {
             self.save(|settings| settings.trend = trend);
             self.rebuild_day_chart(cx);
         }
-        self.day.ask_folder(link.folder.clone());
+        if link.tab.is_some() || link.date.is_some() || link.folder.is_some() {
+            self.day.ask_folder(link.folder.clone().unwrap_or_default());
+            self.day.forget_search();
+        }
         self.popup = None;
         self.scroll.set_offset(Default::default());
         self.show(query, cx);
@@ -335,8 +338,8 @@ impl Panel {
                 Period::Range(start, end) => Some((start, end)),
                 _ => None,
             },
-            device: (query.device != DeviceScope::All).then(|| query.device.clone()),
-            folder: self.day.folder().filter(|_| is_day),
+            device: Some(query.device.clone()),
+            folder: self.day.wanted_folder().filter(|_| is_day),
             trend: is_day.then_some(self.settings.trend),
         }
     }
@@ -383,9 +386,14 @@ impl Panel {
         // 讀取執行緒一次只做一件事，先停掉舊的查詢才不用排在它後面。
         self.query = None;
         self.follow.quietly = false;
+        self.follow.reading = None;
         self.quiet = (self.page.as_ref()).is_some_and(|page| page.query == self.wanted);
         let (load, wanted) = (self.load.clone(), self.wanted.clone());
-        let pending = self.lane.read(move |conn| load(conn, &wanted));
+        let pending = self.lane.read(move |conn| {
+            // 自動刷新與手動重新整理也要用看板最新下載的價格。
+            prices::feed::reload();
+            load(conn, &wanted)
+        });
         self.query = Some(cx.spawn(async move |this, cx| {
             let result = pending.await;
             this.update(cx, |this, cx| this.receive(result, cx)).ok();
@@ -395,7 +403,7 @@ impl Panel {
 
     fn receive(&mut self, result: Result<Page, String>, cx: &mut Context<Self>) {
         self.query = None;
-        let quietly = self.followed(cx);
+        let quietly = self.followed(result.is_ok(), cx);
         match result {
             Ok(page) => {
                 let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
@@ -437,7 +445,9 @@ impl Panel {
                     Period::Year(year) => self.year = year.clone(),
                     Period::Range(start, end) => self.range = (*start, *end),
                 }
-                self.page = Some(page);
+                let old = self.page.replace(page);
+                let hovered = (old.as_ref().and_then(Page::day))
+                    .and_then(|report| self.day.hovered_session(report));
                 if !gone && std::mem::take(&mut self.asked) {
                     let done = match period {
                         Period::Day(_) => k::RELOAD_SUCCESS,
@@ -447,7 +457,11 @@ impl Panel {
                     };
                     self.notify(Kind::Done, t(done, cx), cx);
                 }
-                self.day_loaded(same_day, cx);
+                self.day.hold.set(quietly && same_day);
+                self.day_loaded(same_day, hovered, cx);
+                if !gone {
+                    self.day.drop_asked();
+                }
                 self.rebuild_charts(same, cx);
                 self.refresh_sessions(same, cx);
                 if gone {
@@ -468,10 +482,11 @@ impl Panel {
                 let error = ui::one_line(reason(&error, i18n::lang(cx)));
                 self.live.finished(false);
                 self.asked = false;
+                self.day.drop_asked();
                 match &self.page {
                     // 退回還看得到的那一份，標題才不會配上別的月份的內容。
                     // 自動更新失敗時不打擾使用者，下次再試。
-                    Some(_) if quietly => {}
+                    Some(page) if quietly => self.wanted = page.query.clone(),
                     Some(page) => {
                         let text = format!("{}: {error}", t(self.failure(), cx));
                         let query = page.query.clone();
@@ -972,7 +987,7 @@ impl Render for Panel {
                     .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .child(
-                        div()
+                        ui::stops(div(), ui::Stop::Content)
                             .pt(px(head + 14.0))
                             .pb(px(32.0))
                             .pl(px(margin))
@@ -1006,7 +1021,7 @@ impl Render for Panel {
             .children(self.popups(window, cx))
             .child(self.toast_list(window, cx));
 
-        ui::column()
+        ui::note_input(ui::column(), window)
             .id("panel")
             .relative()
             .size_full()

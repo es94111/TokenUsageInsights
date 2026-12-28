@@ -107,6 +107,8 @@ struct Language {
     choice: Option<Lang>,
     shown: Lang,
     fallbacks: FontFallbacks,
+    /// 等寬文字用的。
+    mono: FontFallbacks,
 }
 
 impl Global for Language {}
@@ -120,10 +122,16 @@ pub fn init(choice: Option<Lang>, cx: &mut App) {
 pub fn set_language(choice: Option<Lang>, cx: &mut App) {
     let shown = choice.unwrap_or_else(Lang::system);
     let fallbacks = FontFallbacks::from_fonts(shown.han_fonts());
+    let mut mono = shown.han_fonts();
+    if shown == Lang::Ja && cfg!(target_os = "macos") {
+        // 瀏覽器的日文等寬字是 Osaka，比 Hiragino 窄，表格才會和網頁一樣寬。
+        mono.insert(0, "Osaka".into());
+    }
     cx.set_global(Language {
         choice,
         shown,
         fallbacks,
+        mono: FontFallbacks::from_fonts(mono),
     });
     component::set_locale(shown.tag());
     cx.refresh_windows();
@@ -131,9 +139,15 @@ pub fn set_language(choice: Option<Lang>, cx: &mut App) {
 
 /// For text that is painted directly instead of laid out as an element.
 pub fn font(family: &'static str, weight: FontWeight, cx: &App) -> Font {
+    let language = cx.global::<Language>();
+    let fallbacks = if family == crate::theme::MONO {
+        &language.mono
+    } else {
+        &language.fallbacks
+    };
     Font {
         weight,
-        fallbacks: Some(cx.global::<Language>().fallbacks.clone()),
+        fallbacks: Some(fallbacks.clone()),
         ..gpui_kit::font(family)
     }
 }

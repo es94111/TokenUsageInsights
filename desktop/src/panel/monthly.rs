@@ -342,7 +342,7 @@ impl Panel {
                 let text = cell_label(text.clone(), weight[column], tints[column]);
                 columns.cell(column, PAD).child(text)
             });
-            let hot = Hot::new(("day", ix), 160, window, cx);
+            let hot = Hot::row(("day", ix), 160, &texts[0], window, cx);
             let date = texts[0].clone();
             let row = plain_row(
                 &hot,

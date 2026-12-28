@@ -62,7 +62,7 @@ impl Panel {
         if !APP_BUILD_DATE.is_empty() {
             version += &format!(" ({})", APP_BUILD_DATE.replace('-', "/"));
         }
-        div()
+        ui::stops(div(), ui::Stop::Sidebar)
             .relative()
             .w(px(width))
             .h_full()
@@ -223,7 +223,8 @@ impl Panel {
         // 原版的圖示在按鈕中偏上 2，轉 180 度後變成偏下 2。
         .relative()
         .top(px(-2.0 + 4.0 * turn));
-        hot.bind(div())
+        let button = hot
+            .bind(div())
             .role(Role::Button)
             .aria_label(name)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
@@ -238,7 +239,12 @@ impl Panel {
             .bg(colors.surface_hover.opacity(hot.t))
             .active(|style| style.top(px(21.0)))
             .child(glyph)
-            .children(hot.ring(6.0, cx))
+            .children(hot.ring(6.0, cx));
+        ui::stops(div(), ui::Stop::Toggle)
+            .absolute()
+            .top_0()
+            .left_0()
+            .child(button)
     }
 
     fn agent_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {

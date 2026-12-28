@@ -97,6 +97,10 @@ pub(super) struct Day {
     pub hovered: Option<usize>,
     /// 表格內容的頂端，不含捲動。
     pub top: Rc<std::cell::Cell<Option<f32>>>,
+    /// 畫面上第一個完整的會話，以及它離表格頂端多遠。
+    pub anchor: Rc<std::cell::RefCell<Option<(sessions::Owned, f32)>>>,
+    /// 剛自動更新完，下一次畫面要把那個會話留在原處。
+    pub hold: std::cell::Cell<bool>,
     _events: [Subscription; 2],
 }
 
@@ -211,6 +215,8 @@ impl Day {
             calendar,
             hovered: None,
             top: Default::default(),
+            anchor: Default::default(),
+            hold: Default::default(),
             _events: [typed, picked],
         }
     }
@@ -229,26 +235,36 @@ impl Day {
         });
     }
 
-    /// 正在搜尋或只看某個目錄。
-    pub fn is_filtered(&self) -> bool {
-        self.folder.is_some() || !self.query.is_empty()
+    /// 正在搜尋或只看某個目錄。輸入法還在組字時也算。
+    pub fn is_filtered(&self, cx: &gpui_kit::App) -> bool {
+        self.folder.is_some() || !self.search.read(cx).value().is_empty()
     }
 
-    pub fn folder(&self) -> Option<String> {
-        self.folder.clone()
+    /// 要換到別的報表，不再搜尋。
+    pub fn forget_search(&mut self) {
+        self.query.clear();
+        self.found = Found::Nothing;
+        self.searching = None;
+        self.clear = true;
+    }
+
+    /// 選取的目錄；網址剛指定、還沒讀到資料時是指定的那一個。
+    pub fn wanted_folder(&self) -> Option<String> {
+        let asked = self.asked.clone().or(self.folder.clone());
+        asked.filter(|folder| !folder.is_empty())
     }
 
     /// 下一次讀到資料時只看這個目錄。
-    pub fn ask_folder(&mut self, folder: Option<String>) {
-        self.asked = folder;
+    pub fn ask_folder(&mut self, folder: String) {
+        self.asked = Some(folder);
     }
 
     fn in_folder(&self, session: &SessionSummary) -> bool {
         (self.folder.as_ref()).is_none_or(|folder| sessions::folder(&session.cwd) == *folder)
     }
 
-    /// 只重算表格的列。
-    fn arrange(&mut self, report: &UsageDetailsResponse) {
+    /// 只重算表格的列。滑鼠停著的家族維持變色。
+    fn arrange(&mut self, report: &UsageDetailsResponse, before: Option<sessions::Owned>) {
         let matches = |session: &SessionSummary| match &self.found {
             Found::Done(found, _) => found.contains(&sessions::key(session).map(str::to_owned)),
             _ => true,
@@ -258,7 +274,20 @@ impl Day {
             .map(|(ix, _)| ix)
             .collect();
         self.shown.rows = sessions::rows(&report.sessions, &shown, self.sort);
-        self.hovered = None;
+        let is_same = |ix: &usize| Some(sessions::owned(&report.sessions[*ix])) == before;
+        self.hovered = (self.shown.rows.iter())
+            .find(|row| is_same(&row.ix))
+            .map(|row| row.root);
+    }
+
+    /// 網址指定的目錄只用在那一次讀取。
+    pub fn drop_asked(&mut self) {
+        self.asked = None;
+    }
+
+    /// 滑鼠停著的家族，換成另一份資料之前要先記下來。
+    pub fn hovered_session(&self, report: &UsageDetailsResponse) -> Option<sessions::Owned> {
+        report.sessions.get(self.hovered?).map(sessions::owned)
     }
 
     /// 標題旁的數量。
@@ -291,16 +320,18 @@ impl Day {
 
 impl Panel {
     /// 讀到新的報表。`same` 代表仍是同一天、同一個 Agent。
-    pub(super) fn day_loaded(&mut self, same: bool, cx: &mut Context<Self>) {
+    pub(super) fn day_loaded(
+        &mut self,
+        same: bool,
+        hovered: Option<sessions::Owned>,
+        cx: &mut Context<Self>,
+    ) {
         self.live.finished(true);
         if !same {
             self.day.folder = None;
-            self.day.query.clear();
-            self.day.found = Found::Nothing;
-            self.day.searching = None;
-            self.day.clear = true;
+            self.day.forget_search();
         }
-        self.filter_day(cx);
+        self.filter_day(hovered, cx);
         let report = self.page.as_ref().and_then(Page::day);
         let changed = report.is_some_and(|report| self.day.searched != Some(print(report)));
         // 正在搜尋時先讓它做完，結束後會再比對一次。
@@ -311,27 +342,27 @@ impl Panel {
 
     pub(super) fn choose_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
         self.day.folder = folder;
-        self.filter_day(cx);
+        self.filter_day(None, cx);
         cx.notify();
     }
 
     pub(super) fn sort_sessions(&mut self, by: sessions::By, cx: &mut Context<Self>) {
         self.day.sort.pick(by);
         if let Some(report) = self.page.as_ref().and_then(Page::day) {
-            self.day.arrange(report);
+            self.day.arrange(report, None);
         }
         cx.notify();
     }
 
     /// 依工作目錄重新加總，並更新表格與圖表。
-    fn filter_day(&mut self, cx: &mut Context<Self>) {
+    fn filter_day(&mut self, hovered: Option<sessions::Owned>, cx: &mut Context<Self>) {
         let Some(report) = self.page.as_ref().and_then(Page::day) else {
             return;
         };
         let day = &mut self.day;
         day.folders = sessions::folders(&report.sessions, &report.home_dir);
-        if let Some(asked) = day.asked.take() {
-            day.folder = sessions::find_folder(&day.folders, &asked, &report.home_dir);
+        if let Some(asked) = &day.asked {
+            day.folder = sessions::find_folder(&day.folders, asked, &report.home_dir);
         }
         let known = |folder: &String| day.folders.iter().any(|(id, _)| id == folder);
         day.folder = day.folder.take().filter(known);
@@ -345,7 +376,7 @@ impl Panel {
         } else {
             report.summary.clone()
         };
-        day.arrange(report);
+        day.arrange(report, hovered);
         self.rebuild_day_chart(cx);
     }
 
@@ -385,7 +416,7 @@ impl Panel {
         }
         // 搜尋時先顯示未篩選的結果。
         if let Some(report) = self.page.as_ref().and_then(Page::day) {
-            self.day.arrange(report);
+            self.day.arrange(report, None);
         }
         cx.notify();
     }
@@ -442,7 +473,7 @@ impl Panel {
         }
         if let Some(report) = self.page.as_ref().and_then(Page::day) {
             let changed = self.day.searched.is_some_and(|old| old != print(report));
-            self.day.arrange(report);
+            self.day.arrange(report, None);
             if changed {
                 self.run_search(Duration::ZERO, cx);
             }
@@ -581,9 +612,13 @@ impl Panel {
         let ease = gpui_kit::base::Transition::new(Duration::from_millis(180)).ease(ui::quart);
         let goal = if trend { 1.0 } else { 0.0 };
         let slide = gpui_kit::base::transition("chart-mode-lit", goal, ease, window, cx);
+        // 兩格一樣寬，取文字比較長的那一格。
+        let text = |name| label(t(name, cx), 11.52, ui::BOLD, colors.muted).width(window, cx);
+        let wide = text(k::CHART_MODE_TREND).max(text(k::CHART_MODE_KLINE)) + 16.0;
         let option = |name, lit: f32| {
             div()
-                .min_w(px(48.0))
+                .w(px(wide.max(48.0)))
+                .flex_none()
                 .h(px(26.0))
                 .px(px(8.0))
                 .flex()

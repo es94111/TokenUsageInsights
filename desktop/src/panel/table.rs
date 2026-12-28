@@ -347,9 +347,7 @@ impl Cost {
 
     pub fn width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
         let (text, notes) = self.labels(cx);
-        let gaps = 4.0 * notes.len().saturating_sub(1) as f32;
-        let notes: f32 = notes.iter().map(|note| note.width(window, cx)).sum();
-        text.width(window, cx).max(notes + gaps)
+        text.width(window, cx).max(notes_width(&notes, window, cx))
     }
 
     /// 把標示拆出來放在別的地方。
@@ -357,6 +355,31 @@ impl Cost {
         let (_, notes) = self.labels(cx);
         (self.guess, self.note) = (None, None);
         (self, notes)
+    }
+
+    /// 只看金額的寬度。表格要和沒有標示時一樣寬，標示改用 [`Cost::within`] 排。
+    pub fn plain_width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
+        self.labels(cx).0.width(window, cx)
+    }
+
+    /// 欄位不夠寬時，兩個標示排成兩行。
+    pub fn within(
+        &self,
+        id: (&'static str, usize),
+        room: f32,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let (text, notes) = self.labels(cx);
+        let tall = notes_width(&notes, window, cx) > room;
+        let notes = (!notes.is_empty()).then(|| stacked_notes(notes, tall, true));
+        ui::column()
+            .id(id)
+            .flex_none()
+            .items_end()
+            .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
+            .child(text)
+            .children(notes)
     }
 
     fn labels(&self, cx: &App) -> (Label, Vec<Label>) {
@@ -395,6 +418,22 @@ impl Cost {
             .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
             .child(text)
             .children(notes)
+    }
+}
+
+pub fn notes_width(notes: &[Label], window: &Window, cx: &App) -> f32 {
+    let gaps = 4.0 * notes.len().saturating_sub(1) as f32;
+    let notes: f32 = notes.iter().map(|note| note.width(window, cx)).sum();
+    notes + gaps
+}
+
+pub fn stacked_notes(notes: Vec<Label>, tall: bool, end: bool) -> Div {
+    if tall {
+        ui::column()
+            .when(end, |notes| notes.items_end())
+            .children(notes)
+    } else {
+        ui::row().gap(px(4.0)).children(notes)
     }
 }
 

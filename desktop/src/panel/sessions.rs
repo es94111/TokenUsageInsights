@@ -14,7 +14,7 @@ use super::{
 use crate::{
     calc::{
         format,
-        sessions::{By, Row, short},
+        sessions::{self, By, Row, short},
         time,
     },
     i18n::{Key, k, t},
@@ -235,10 +235,11 @@ impl Panel {
     fn session_title(&self, report: &UsageDetailsResponse, cx: &App) -> Div {
         let colors = palette(cx);
         let count = self.day.count(report, cx);
+        let height = heading(t(k::SESSIONS_TABLE_TITLE, cx), cx).tall(cx) + 16.0;
         // 標題下方有 16 的外距，所以看起來比旁邊的徽章高。
         ui::row()
             .flex_none()
-            .h(px(38.0))
+            .h(px(height))
             .gap(px(12.0))
             .child(
                 div()
@@ -394,7 +395,7 @@ impl Panel {
                         .child(icon(
                             "clear",
                             12.0,
-                            colors.is(color(0xffffff, 1.0), color(0x34609f, 1.0)),
+                            colors.is(color(0xffffff, 1.0), color(0x4a79bd, 1.0)),
                         ))
                         .children(clear.ring(4.0, cx)),
                 )
@@ -617,6 +618,25 @@ impl Panel {
             .into_any_element()
     }
 
+    /// 自動更新在上方多了幾列時，跟著捲動，正在看的那一列才不會往下跑。
+    fn hold_session(&self, report: &UsageDetailsResponse, tops: &[f32]) {
+        if !self.day.hold.take() {
+            return;
+        }
+        let anchor = self.day.anchor.borrow();
+        let Some((key, before)) = anchor.as_ref() else {
+            return;
+        };
+        let rows = self.day.shown.rows.iter();
+        let mut same = rows.zip(tops);
+        let same = same.find(|(row, _)| sessions::owned(&report.sessions[row.ix]) == *key);
+        if let Some((_, now)) = same {
+            let mut offset = self.scroll.offset();
+            offset.y -= px(now - before);
+            self.scroll.set_offset(offset);
+        }
+    }
+
     /// 只畫看得到的列，前後用空白撐開。
     fn session_rows(
         &self,
@@ -642,6 +662,7 @@ impl Panel {
             tops.push((sum * 2.0_f32).round() / 2.0);
         }
         let screen = f32::from(window.viewport_size().height);
+        self.hold_session(report, &tops);
         let scrolled = f32::from(self.scroll.offset().y);
         // 還不知道表格在哪裡時，先當作從畫面頂端開始。
         let start = self.day.top.get().map_or(0.0, |top| top + scrolled);
@@ -651,6 +672,12 @@ impl Panel {
             .take_while(|&ix| seen(ix))
             .last()
             .unwrap_or(first);
+        // 記住畫面上第一個完整的會話。
+        let covered = super::header::height(window);
+        let whole = (first..=last).find(|&ix| ix < rows.len() && start + tops[ix] >= covered);
+        *self.day.anchor.borrow_mut() = whole
+            .filter(|_| start < covered)
+            .map(|ix| (sessions::owned(&report.sessions[rows[ix].ix]), tops[ix]));
         let (remembered, offset) = (self.day.top.clone(), self.scroll.clone());
         let panel = cx.entity().downgrade();
         let mark = canvas(
@@ -823,7 +850,8 @@ impl Panel {
         let gap = if nested { 4.0 } else { 0.0 };
         let chips = self.name_chips(session, rooms.name, window, cx);
         let (lines, _) = wrap(chips, rooms.name - indent, gap);
-        let hot = Hot::new(("session-name", ix), 0, window, cx);
+        let key = crate::calc::sessions::key(session);
+        let hot = Hot::row(("session-name", ix), 0, &key, window, cx);
         let text = title(session);
         let full = SharedString::from(text.clone());
         let name = hot
