@@ -12,6 +12,7 @@ pub struct Item {
     pub name: SharedString,
     pub fill: Hsla,
     pub stroke: Hsla,
+    pub edge: f32,
     pub shown: bool,
 }
 
@@ -19,7 +20,7 @@ pub struct Item {
 pub fn legend(
     id: &'static str,
     items: Vec<Item>,
-    (width, border): (f32, f32),
+    width: f32,
     height: Rc<Cell<f32>>,
     toggle: OnPick,
     window: &mut Window,
@@ -33,7 +34,7 @@ pub fn legend(
             let hot = Hot::new((id, ix), 0, window, cx);
             let toggle = toggle.clone();
             // 畫布的線以邊緣為中心，一半在外面。
-            let out = px(-border / 2.0);
+            let out = px(-item.edge / 2.0);
             let symbol = div()
                 .absolute()
                 .top(out)
@@ -41,7 +42,7 @@ pub fn legend(
                 .right(out)
                 .bottom(out)
                 .bg(item.fill)
-                .border(px(border))
+                .border(px(item.edge))
                 .border_color(item.stroke);
             hot.bind(ui::row())
                 .relative()

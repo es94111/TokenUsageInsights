@@ -8,10 +8,11 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 use super::*;
-use crate::db;
+use crate::db::{self, TokenStats};
 use crate::pricing::Pricing;
 use crate::reporting::{
-    group_sessions, latest_usage_entry, session_durations_by_identity, summarize_models_by_mode,
+    group_rows, latest_usage_entry, session_durations_by_identity, summarize_each_usage,
+    summarize_models_by_mode,
 };
 use crate::reports;
 use crate::session_details::load_session_details;
@@ -19,8 +20,6 @@ use crate::session_search;
 use crate::statusline_command::statusline_command;
 use crate::sync::remote_device_id;
 
-#[cfg(test)]
-use crate::db::TokenStats;
 #[cfg(test)]
 use crate::timeline::{parse_grok_timeline, TimelineItem};
 #[cfg(test)]
@@ -45,16 +44,22 @@ pub(crate) fn aggregate_usage_details(
             row.record.import_source_id.as_deref(),
         )
     }));
-    let sessions_map = group_sessions(
+    let sessions_map = group_rows(
         entries_with_type
             .iter()
-            .map(|row| (&row.record.entry, row.assistant_type.as_str())),
+            .enumerate()
+            .map(|(index, row)| (&row.record.entry, row.assistant_type.as_str(), index)),
     );
-    let entries = entries_with_type
+    let mut entries = entries_with_type
         .iter()
         .map(|row| RawUsageEntry {
             assistant_type: row.assistant_type.clone(),
-            entry: row.record.entry.clone(),
+            entry: UsageEntry {
+                delta_tokens: Some(TokenStats::default()),
+                ..row.record.entry.clone()
+            },
+            cost_usd: 0.0,
+            unpriced_tokens: 0,
         })
         .collect::<Vec<_>>();
 
@@ -62,12 +67,25 @@ pub(crate) fn aggregate_usage_details(
 
     let mut sessions_summary = Vec::new();
     let mut session_usages = Vec::with_capacity(sessions_map.len());
-    for (identity, s_entries) in &sessions_map {
+    for (identity, rows) in &sessions_map {
+        let s_entries: Vec<&UsageEntry> = rows
+            .iter()
+            .map(|&row| &entries_with_type[row].record.entry)
+            .collect();
         let Some(last_entry) = latest_usage_entry(s_entries.iter().copied()) else {
             continue;
         };
-        let session_usage =
-            summarize_session_usage(pricing_rules, &identity.assistant_type, s_entries);
+        let session_usage = summarize_each_usage(
+            pricing_rules,
+            &identity.assistant_type,
+            &s_entries,
+            |index, tokens, usage| {
+                let entry = &mut entries[rows[index]];
+                entry.entry.delta_tokens = Some(tokens.clone());
+                entry.cost_usd = usage.cost_usd;
+                entry.unpriced_tokens = usage.unpriced_tokens;
+            },
+        );
 
         let session_duration = session_durations.get(identity).copied().unwrap_or_else(|| {
             // 對照保守：分組鍵查無預彙總時維持舊的「最新一筆累積耗時」語意。
@@ -111,6 +129,7 @@ pub(crate) fn aggregate_usage_details(
             duration_ms: session_duration,
             total_requests: session_requests,
             cost_usd: session_usage.usage.cost_usd,
+            estimated_cost_usd: session_usage.usage.estimated_cost_usd,
             unpriced_tokens: session_usage.usage.unpriced_tokens,
             // 以分組身分（含 parent_session_id）為準，確保摘要列的父層
             // 識別與 session 分組鍵一致，獨立 session 不會與同名合成
@@ -528,9 +547,10 @@ pub async fn search_sessions_by_user_prompt(
             .into_response();
     }
 
-    let normalized_query = query.to_lowercase();
+    let query = query.to_string();
     let search_result = tokio::task::spawn_blocking(move || {
-        session_search::search_user_prompts(&assistant, &date, &normalized_query, &scope)
+        let conn = db::get_db_conn()?;
+        reports::search_prompts(&conn, &date, &assistant, &scope, &query, &|| false)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -857,6 +877,19 @@ mod tests {
             agent_role: None,
             reasoning_effort: None,
         }
+    }
+
+    /// K 線逐列加總，所以每一列的用量與費用合起來必須等於當天的總額。
+    fn assert_entries_match_summary(entries: &[RawUsageEntry], summary: &DaySummary) {
+        let tokens = |entry: &RawUsageEntry| entry.entry.delta_tokens.as_ref().unwrap().total;
+        let sum: u64 = entries.iter().map(tokens).sum();
+        let cost: f64 = entries.iter().map(|entry| entry.cost_usd).sum();
+        let unpriced: u64 = entries.iter().map(|entry| entry.unpriced_tokens).sum();
+        assert_eq!(
+            (sum, unpriced),
+            (summary.total_tokens, summary.unpriced_tokens)
+        );
+        assert!((cost - summary.total_cost_usd).abs() < 1e-9);
     }
 
     fn assert_daily_summary_matches_session_totals(
@@ -1244,9 +1277,11 @@ mod tests {
         ];
         let rules = Pricing::only("gpt-5: {input: 1, cache_input: 0.1, output: 2}, gpt-5-mini: {input: 0.5, cache_input: 0.05, output: 1}");
 
-        let (summary, sessions, _, models) = aggregate_usage_details(&entries_with_type, &rules);
+        let (summary, sessions, entries, models) =
+            aggregate_usage_details(&entries_with_type, &rules);
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
+        assert_entries_match_summary(&entries, &summary);
         assert_eq!(models.len(), 2);
         assert!(models.iter().any(|model| {
             model.model == "gpt-5" && model.sessions_count == 1 && model.total_tokens == 235
@@ -1330,9 +1365,10 @@ mod tests {
         ];
         let rules = Pricing::only("gemini-2.5-pro: {input: 1, cache_input: 0.1, output: 2}, gemini-2.5-flash: {input: 0.5, cache_input: 0.05, output: 1}");
 
-        let (summary, sessions, _, _) = aggregate_usage_details(&entries_with_type, &rules);
+        let (summary, sessions, entries, _) = aggregate_usage_details(&entries_with_type, &rules);
 
         assert_daily_summary_matches_session_totals(&summary, &sessions);
+        assert_entries_match_summary(&entries, &summary);
     }
 
     #[test]

@@ -4,6 +4,12 @@
 
 ## [未發行]
 
+### 變更
+
+- 單日 K 線的費用改用每一筆用量當時的價格。過去是把整個 Session 的費用依 Token 平均分攤，便宜的快取讀取會被算得太貴。當天的總額不變。
+- `/api/<assistant>/usage/<date>` 的 `raw_entries` 增加 `cost_usd` 與 `unpriced_tokens`，`delta_tokens` 改為實際計入的用量；`sessions` 增加 `estimated_cost_usd`。
+- 依工作目錄篩選時，費用卡也會標示推估的部分。
+
 ### 安全性
 
 - 讀取其他電腦的資料時改為逐行處理。過去 445 KB 的惡意檔案會用掉約 2.7 GB 記憶體；讀取 18 萬筆真實資料也從約 410 MB 降到約 12 MB。

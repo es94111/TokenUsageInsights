@@ -7,6 +7,8 @@ static FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs")
 
 /// GPUI 畫 SVG 文字時的預設字型，用內附的同一個檔案。
 const SVG_FONT: &str = "fonts/ibm-plex-sans/IBMPlexSans-Regular.ttf";
+/// GPUI 只會再載入這一個檔案，換成圖表費用文字用的字型。
+const SVG_MONO: &str = "fonts/lilex/Lilex-Regular.ttf";
 /// 和 GPUI Kit 自己的圖示分開，同名時才不會拿錯。
 pub const PREFIX: &str = "panel/";
 
@@ -32,6 +34,7 @@ impl AssetSource for Assets {
         let Some(own) = path.strip_prefix(PREFIX) else {
             return match path {
                 SVG_FONT => Ok(find("fonts/IBMPlexSans-Regular.ttf").map(Cow::Borrowed)),
+                SVG_MONO => Ok(find("fonts/IBMPlexMono-SemiBold.ttf").map(Cow::Borrowed)),
                 _ => gpui_kit::assets::Assets.load(path),
             };
         };
@@ -65,6 +68,7 @@ mod tests {
             assert_eq!(find(name), Some(*data), "{name}");
         }
         assert!(Assets.load(SVG_FONT).unwrap().is_some());
+        assert!(Assets.load(SVG_MONO).unwrap().is_some());
         assert!(Assets.load("panel/icons/more.svg").unwrap().is_some());
         let logo = Assets.load("panel/logos/pi-logo@24.svg").unwrap().unwrap();
         assert!(String::from_utf8_lossy(&logo).contains(r#"width="24" height="24""#));

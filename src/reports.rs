@@ -10,6 +10,7 @@ use crate::handlers::{
 };
 use crate::pricing::Pricing;
 use crate::reporting::build_period_report;
+use crate::session_search::{self, SessionSearchResponse};
 use crate::sync::{report::usage_by_device, DeviceScope};
 use rusqlite::Connection;
 
@@ -42,6 +43,30 @@ pub fn daily(
         models,
         devices,
     }))
+}
+
+/// 有資料的 UTC 日期，由新到舊。
+pub fn dates(
+    conn: &Connection,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<String>, String> {
+    db::get_available_dates_in_scope(conn, assistant, scope)
+}
+
+/// 當天哪些會話的使用者提示詞包含 `query`，不分大小寫。
+///
+/// 要逐一讀取對話檔案，可能很久。`stop` 回傳 `true` 時提早結束，結果不完整。
+pub fn search_prompts(
+    conn: &Connection,
+    date: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+    query: &str,
+    stop: &dyn Fn() -> bool,
+) -> Result<SessionSearchResponse, String> {
+    let query = query.trim().to_lowercase();
+    session_search::search_user_prompts(conn, assistant, date, &query, scope, stop)
 }
 
 /// 有資料的月份，由新到舊。

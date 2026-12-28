@@ -121,6 +121,27 @@ pub fn color(id: &str) -> Hsla {
     rgb(find(id).map_or(UNKNOWN_COLOR, |agent| agent.color)).into()
 }
 
+/// 徽章的底色與框線。有些工具用的不是代表色。
+pub fn badge(id: &str) -> (Hsla, Hsla) {
+    let (hex, ground, edge) = match id {
+        "antigravity" => (0x2fb8c5, 0.13, 0.26),
+        "claude" => (0x4f7ea8, 0.15, 0.3),
+        "cursor" => (0x8b5cf6, 0.15, 0.3),
+        "grok" => (0xef4444, 0.13, 0.28),
+        "pi" => (0x6366f1, 0.15, 0.3),
+        "omp" => (0x0d9488, 0.15, 0.3),
+        "muse" => (0x007aff, 0.15, 0.3),
+        "mcode" => (0xff6b4a, 0.15, 0.3),
+        _ => (
+            find(id).map_or(UNKNOWN_COLOR, |agent| agent.color),
+            0.15,
+            0.3,
+        ),
+    };
+    let color = Hsla::from(rgb(hex));
+    (color.alpha(ground), color.alpha(edge))
+}
+
 /// 「全部」與不認得的工具使用程式本身的標誌。
 pub fn logo(id: &str, dark: bool) -> &'static str {
     match find(id) {

@@ -17,21 +17,22 @@ use crate::{
 };
 
 #[derive(Serialize)]
-pub(crate) struct SessionSearchMatch {
-    session_id: String,
-    assistant_type: String,
-    source_kind: String,
-    source_dir_key: Option<String>,
+pub struct SessionSearchMatch {
+    pub session_id: String,
+    pub assistant_type: String,
+    pub source_kind: String,
+    pub source_dir_key: Option<String>,
     /// 與 `SessionIdentity` 同一組身分欄位：獨立 session `a__b`（無父層）
     /// 與 session `a` 的合成子 Agent `b`（合成 id 同為 `a__b`）必須能在
     /// 搜尋結果中被區分並單獨選取（comment 4403291365）。
-    parent_session_id: Option<String>,
+    pub parent_session_id: Option<String>,
 }
 
 #[derive(Serialize)]
-pub(crate) struct SessionSearchResponse {
-    matches: Vec<SessionSearchMatch>,
-    unavailable_sessions: usize,
+pub struct SessionSearchResponse {
+    pub matches: Vec<SessionSearchMatch>,
+    /// 對話檔案不在這台電腦上，或無法讀取。
+    pub unavailable_sessions: usize,
 }
 
 struct SearchableSession {
@@ -95,19 +96,24 @@ fn build_searchable_sessions(
     .collect()
 }
 
+/// 要逐一讀取對話檔案，可能很久。`stop` 回傳 `true` 時不再讀下一個，結果不完整。
 pub(crate) fn search_user_prompts(
+    conn: &Connection,
     assistant: &str,
     date: &str,
     normalized_query: &str,
     scope: &crate::sync::DeviceScope,
+    stop: &dyn Fn() -> bool,
 ) -> Result<SessionSearchResponse, String> {
-    let conn = db::get_db_conn()?;
-    let entries = db::get_usage_entries_by_date_in_scope(&conn, date, assistant, scope)?;
+    let entries = db::get_usage_entries_by_date_in_scope(conn, date, assistant, scope)?;
     let sessions = build_searchable_sessions(&entries);
 
     let mut matches = Vec::new();
     let mut unavailable_sessions = 0;
     for session in sessions {
+        if stop() {
+            break;
+        }
         // 其他電腦的對話內容沒有同步，不可拿本機同名的檔案來比對。
         if crate::sync::remote_device_id(session.source_dir_key.as_deref()).is_some() {
             unavailable_sessions += 1;
@@ -126,7 +132,7 @@ pub(crate) fn search_user_prompts(
         let copilot_app_source_dir = if session.source_kind == "copilot-app" {
             match session.source_dir_key.as_deref() {
                 Some(key) => db::get_usage_source_directory(
-                    &conn,
+                    conn,
                     &session.assistant_type,
                     &session.source_kind,
                     key,
@@ -1308,9 +1314,15 @@ mod tests {
         }
         drop(conn);
 
-        let response =
-            super::search_user_prompts("codex", "2026-10-04", "needle-prompt", &Default::default())
-                .expect("搜尋必須成功");
+        let response = super::search_user_prompts(
+            &crate::db::get_db_conn().unwrap(),
+            "codex",
+            "2026-10-04",
+            "needle-prompt",
+            &Default::default(),
+            &|| false,
+        )
+        .expect("搜尋必須成功");
         assert_eq!(
             response.unavailable_sessions, 0,
             "匯入端合法 id 不得被計入無法搜尋"
@@ -1413,9 +1425,15 @@ mod tests {
         );
         drop(conn);
 
-        let response =
-            super::search_user_prompts("all", "2026-10-04", "escape-needle", &Default::default())
-                .expect("穿越 id 不得讓搜尋 panic");
+        let response = super::search_user_prompts(
+            &crate::db::get_db_conn().unwrap(),
+            "all",
+            "2026-10-04",
+            "escape-needle",
+            &Default::default(),
+            &|| false,
+        )
+        .expect("穿越 id 不得讓搜尋 panic");
         assert_eq!(
             response.unavailable_sessions, 2,
             "穿越 id／root 外 transcript 必須被計入無法搜尋"

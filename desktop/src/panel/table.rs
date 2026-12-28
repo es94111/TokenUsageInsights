@@ -1,17 +1,20 @@
-//! 表格的共用外觀：外框、表頭、欄寬與徽章。
+//! 表格的共用外觀：外框、表頭、欄寬、資料列與徽章。
 
 use super::{GUTTER, scrollbar};
 use crate::{
     calc::format,
-    i18n::{k, t},
-    theme::{color, palette},
-    ui::{self, Label, mono},
+    i18n::{Key, k, m, t},
+    theme::{color, mix, palette},
+    ui::{self, Hot, Label, icon, label, mono},
 };
 use gpui_kit::{
-    AnyElement, App, Div, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
-    div, prelude::FluentBuilder as _, px,
+    AnyElement, App, ClickEvent, Div, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
+
+/// 可以排序的表頭在文字後面多出的寬度：一個空白、4 的間隔與 16 寬的箭頭區。
+pub const ARROW: f32 = HEAD_SIZE * 0.6 + 0.4608 + 4.0 + 16.0;
 
 /// 原版表頭的高度，資料列從這裡開始算。
 pub const TOP: f32 = 32.891;
@@ -35,6 +38,12 @@ impl Columns {
             widths: content.iter().map(|width| width * total / sum).collect(),
             total,
         }
+    }
+
+    /// 每一欄的寬度已經決定，放不下就捲動。
+    pub fn fixed(widths: Vec<f32>) -> Self {
+        let total = widths.iter().sum();
+        Self { widths, total }
     }
 
     /// 一格。最後一欄吃下對齊像素時剩下的零頭。
@@ -93,6 +102,56 @@ pub fn head(cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement
         .into_any_element()
 }
 
+/// 點一下就排序的表頭。`sorted` 是目前的方向，沒有以這一欄排序時是 `None`。
+pub fn sort_head(
+    (group, ix): (&'static str, usize),
+    columns: &Columns,
+    name: Key,
+    sorted: Option<bool>,
+    click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    const PAD: f32 = 10.0;
+    let colors = palette(cx);
+    let hot = Hot::new((group, ix), 200, window, cx);
+    let lit = if sorted.is_some() { 1.0 } else { hot.t };
+    let ground = mix(colors.surface_2, colors.accent, 0.08);
+    let faint = color(if colors.dark { 0xffffff } else { 0x000000 }, 1.0)
+        .alpha((0.15 + 0.2 * hot.t) * 0.38);
+    let name = t(name, cx);
+    let arrows = match sorted {
+        Some(rising) => {
+            let (glyph, shift) = if rising {
+                ("chevron-up", -1.0)
+            } else {
+                ("chevron-down", 1.0)
+            };
+            let glyph = icon(glyph, 11.2, colors.accent);
+            ui::row().child(glyph.relative().top(px(shift)))
+        }
+        None => ui::column()
+            .items_center()
+            .child(icon("chevron-up", 8.6, faint).mb(px(-4.0)))
+            .child(icon("chevron-down", 8.6, faint)),
+    };
+    hot.bind(columns.cell(ix, PAD))
+        .role(Role::ColumnHeader)
+        .aria_label(name)
+        .aria_selected(sorted.is_some())
+        .on_click(click)
+        .relative()
+        .when(ix == 0, |cell| cell.rounded_tl(px(5.0)))
+        .when(ix + 1 == columns.widths.len(), |cell| {
+            cell.rounded_tr(px(5.0))
+        })
+        .bg(ground.opacity(lit))
+        .child(head_label(name, mix(colors.secondary, colors.accent, lit)))
+        .child(arrows.ml(px(ARROW - 16.0)).w(px(16.0)).justify_center())
+        .children(hot.ring(2.0, cx))
+        .into_any_element()
+}
+
 /// 圓角外框；放不下時在框內橫向捲動。
 pub fn frame(
     id: &'static str,
@@ -141,13 +200,13 @@ pub fn badge(text: impl Into<SharedString>, strong: bool, cx: &App) -> Div {
             colors.badge_text,
         )
     } else {
-        (
-            colors.is(color(0xffffff, 0.05), color(0x0f172a, 0.05)),
-            colors.border,
-            colors.text,
-        )
+        (badge_ground(cx), colors.border, colors.text)
     };
     tinted(ground, edge).child(mono(text, 11.0, ui::MEDIUM, tint))
+}
+
+pub fn badge_ground(cx: &App) -> Hsla {
+    palette(cx).is(color(0xffffff, 0.05), color(0x0f172a, 0.05))
 }
 
 pub fn tinted(ground: Hsla, edge: Hsla) -> Div {
@@ -173,12 +232,29 @@ pub fn cost_text(cost: f64, unpriced: u64, cx: &App) -> (String, Option<String>)
 pub struct Cost {
     text: String,
     note: Option<String>,
+    /// 沒有價格的用量。
+    hint: Option<SharedString>,
+    color: Hsla,
 }
 
 impl Cost {
     pub fn new(cost: f64, unpriced: u64, cx: &App) -> Self {
         let (text, note) = cost_text(cost, unpriced, cx);
-        Self { text, note }
+        let hint = (unpriced > 0).then(|| {
+            let tokens = format::token(unpriced as f64);
+            m::unpriced_hint(crate::i18n::lang(cx), tokens).into()
+        });
+        Self {
+            text,
+            note,
+            hint,
+            color: palette(cx).gold,
+        }
+    }
+
+    /// 金額的顏色；「未計價」固定是金色。
+    pub fn color(self, color: Hsla) -> Self {
+        Self { color, ..self }
     }
 
     pub fn width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
@@ -189,16 +265,70 @@ impl Cost {
     fn labels(&self, cx: &App) -> (Label, Option<Label>) {
         let gold = palette(cx).gold;
         let note = self.note.clone();
+        let missing = self.note.is_none() && self.hint.is_some();
         (
-            cell_label(self.text.clone(), ui::BOLD, gold),
+            cell_label(
+                self.text.clone(),
+                ui::BOLD,
+                if missing { gold } else { self.color },
+            ),
             note.map(|note| mono(note, 11.52, ui::SEMIBOLD, gold)),
         )
     }
 
-    pub fn element(&self, cx: &App) -> Div {
+    pub fn element(&self, id: (&'static str, usize), cx: &App) -> impl IntoElement + use<> {
         let (text, note) = self.labels(cx);
-        ui::row().gap(px(6.0)).child(text).children(note)
+        ui::row()
+            .id(id)
+            .gap(px(6.0))
+            .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
+            .child(text)
+            .children(note)
     }
+}
+
+pub(super) fn plain_head(columns: &Columns, keys: &[Key], cx: &App) -> AnyElement {
+    let colors = palette(cx);
+    let cells = keys.iter().enumerate().map(|(ix, key)| {
+        columns
+            .cell(ix, 10.0)
+            .child(head_label(t(*key, cx), colors.secondary))
+            .into_any_element()
+    });
+    head(cells, cx)
+}
+
+/// 滑過時上移 1 並變色的一列。
+pub(super) fn plain_row(
+    hot: &Hot,
+    height: f32,
+    last: bool,
+    cx: &App,
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<Div>> {
+    let colors = palette(cx);
+    hot.watch(div())
+        .relative()
+        .top(px(if hot.on { -1.0 } else { 0.0 }))
+        .h(px(height))
+        .flex()
+        // 和下框線一樣寬，內容才會在整列的正中間。
+        .pt(px(1.0))
+        .border_b_1()
+        .border_color(if last {
+            gpui_kit::transparent_black()
+        } else {
+            colors.border
+        })
+        .when(last, |row| row.rounded_b(px(5.0)))
+        .bg(colors.surface_selected.opacity(hot.t))
+}
+
+pub(super) fn placeholder(text: &'static str, cx: &App) -> AnyElement {
+    ui::row()
+        .h(px(64.0))
+        .justify_center()
+        .child(label(text, 13.12, ui::REGULAR, palette(cx).muted))
+        .into_any_element()
 }
 
 #[cfg(test)]

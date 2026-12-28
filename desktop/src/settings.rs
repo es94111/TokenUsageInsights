@@ -1,8 +1,11 @@
 //! 面板自己的設定。和資料庫分開存放，壞掉時回到預設值。
 
-use crate::{agents, chart::stacked::Metric, i18n::Lang};
+use crate::{agents, calc::candles::INTERVALS, chart::stacked::Metric, i18n::Lang};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
+
+/// 自動刷新的間隔，單位是秒。
+pub const EVERY: [u32; 3] = [5, 10, 30];
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
@@ -13,6 +16,14 @@ pub struct Settings {
     pub collapsed: bool,
     pub agent: String,
     pub by_tokens: bool,
+    /// 開啟時先看月報，否則是日報。
+    pub monthly: bool,
+    /// 日報的圖表是會話趨勢，否則是 K 線。
+    pub trend: bool,
+    /// 每根 K 棒幾分鐘。
+    pub minutes: u32,
+    pub live: bool,
+    pub every: u32,
 }
 
 impl Default for Settings {
@@ -24,6 +35,11 @@ impl Default for Settings {
             collapsed: false,
             agent: agents::ALL.into(),
             by_tokens: false,
+            monthly: false,
+            trend: false,
+            minutes: 60,
+            live: false,
+            every: 10,
         }
     }
 }
@@ -53,6 +69,13 @@ impl Store {
             .unwrap_or_default();
         if !agents::ids().any(|id| id == settings.agent) {
             settings.agent = agents::ALL.into();
+        }
+        let normal = Settings::default();
+        if !INTERVALS.contains(&settings.minutes) {
+            settings.minutes = normal.minutes;
+        }
+        if !EVERY.contains(&settings.every) {
+            settings.every = normal.every;
         }
         settings
     }
@@ -88,7 +111,11 @@ mod tests {
         store.save(&settings);
         assert_eq!(store.load(), settings);
         assert_eq!(store.load().lang(), Some(Lang::Ja));
-        fs::write(&path, r#"{"agent": "nobody", "unknown": 1}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"agent": "nobody", "minutes": 7, "every": 0, "unknown": 1}"#,
+        )
+        .unwrap();
         assert_eq!(store.load(), Settings::default());
         fs::write(&path, "{").unwrap();
         assert_eq!(store.load(), Settings::default());

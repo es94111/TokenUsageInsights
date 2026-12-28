@@ -1,16 +1,15 @@
 //! 模型表格，以及展開後依日期分組的會話。
 
 use super::{
-    Panel,
-    monthly::{placeholder, plain_head},
-    scrollbar,
+    Panel, scrollbar,
     table::{
-        self, Columns, Cost, badge, badge_width, cell_label, frame, head_label, text_width, tinted,
+        self, Columns, Cost, badge, badge_width, cell_label, frame, head_label, placeholder,
+        plain_head, plain_row, text_width, tinted,
     },
 };
 use crate::{
     agents,
-    calc::format,
+    calc::{format, time},
     i18n::{self, k, m, t},
     report::{self, Page, is_all},
     theme::{color, mix, palette},
@@ -185,9 +184,7 @@ impl Panel {
         ];
         // 展開鈕：左右內距 4、箭頭 10.56、間隔 8。
         let name_width = |name: &str, mode: &Option<Mode>| {
-            let mode = mode
-                .as_ref()
-                .map_or(0.0, |mode| badge_width(mode.name) + 8.0);
+            let mode = mode.as_ref().map_or(0.0, |mode| mode.width() + 8.0);
             badge_width(name) + mode + 26.56
         };
         let note = |text: &str| mono(text.to_string(), 11.52, ui::REGULAR, colors.cache_note);
@@ -215,6 +212,7 @@ impl Panel {
             .collect();
         let columns = Columns::new(content, room, 0.0);
         let mut rows = vec![plain_head(&columns, &keys, cx)];
+        let mut above = 0.0;
         for (ix, (rank, name, mode, sessions, tokens, cached, cost)) in
             lines.into_iter().enumerate()
         {
@@ -253,11 +251,15 @@ impl Panel {
                         .min_w_0()
                         .child(mono(name, 11.0, ui::MEDIUM, colors.badge_text).cut()),
                 )
-                .children(mode.map(|mode| mode.element()))
+                .children(mode.map(|mode| mode.element(cx)))
                 .children(toggle.ring(6.0, cx));
             let last = ix + 1 == models.len() && !is_open;
+            // 沒有快取副行的列比較矮。
+            let tall = if cached.is_some() { 52.797 } else { 48.797 };
+            let height = slot(table::TOP + above, tall, 0);
+            above += tall;
             rows.push(
-                super::monthly::plain_row(&hot, slot(table::TOP, 52.797, ix), last, cx)
+                plain_row(&hot, height, last, cx)
                     .when(is_open, |row| {
                         row.bg(mix(colors.surface_2, colors.accent, 0.05))
                     })
@@ -277,7 +279,11 @@ impl Panel {
                                 .children(cached.map(|text| note(&text))),
                         ),
                     )
-                    .child(columns.cell(4, PAD).child(cost.element(cx)))
+                    .child(
+                        columns
+                            .cell(4, PAD)
+                            .child(cost.element(("model-cost", ix), cx)),
+                    )
                     .into_any_element(),
             );
             if let Some((_, sessions)) = open {
@@ -285,12 +291,17 @@ impl Panel {
                 rows.push(self.drill(sessions, scope, window, cx));
             }
         }
+        let (title, nothing) = if page.query.period.is_day() {
+            (k::DAILY_MODELS_TITLE, k::PLACEHOLDER_NO_DAILY_MODELS)
+        } else {
+            (k::MONTHLY_MODELS_TITLE, k::PLACEHOLDER_NO_MODELS)
+        };
         if models.is_empty() {
-            rows.push(placeholder(t(k::PLACEHOLDER_NO_MODELS, cx), cx));
+            rows.push(placeholder(t(nothing, cx), cx));
         }
         frame(
             "models",
-            t(k::MONTHLY_MODELS_TITLE, cx),
+            t(title, cx),
             (&columns, room),
             &self.table_scroll[3],
             rows,
@@ -422,11 +433,11 @@ impl Panel {
                     .px(px(4.0))
                     .rounded(px(4.0))
                     .child(mono(text.clone(), 12.0, ui::BOLD, tint));
-                let button = if known {
+                let button = if let Some(date) = date.clone() {
                     hot.bind(button.relative().bg(colors.accent.alpha(0.1 * hot.t)))
                         .role(Role::Button)
                         .aria_label(format!("{text} · {}", t(k::VIEW_DATE, cx)))
-                        .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_day(&date, cx)))
                         .children(hot.ring(4.0, cx))
                         .into_any_element()
                 } else {
@@ -453,6 +464,16 @@ impl Panel {
         .into_any_element()
     }
 
+    /// 其他電腦的名稱；這台電腦的會話不標示。
+    pub(super) fn device_name(&self, id: Option<&str>, cx: &App) -> Option<String> {
+        let (page, id) = (self.page.as_ref()?, id?);
+        let device = page.devices.iter().find(|device| device.id == id);
+        Some(device.map_or_else(
+            || t(k::DEVICE_UNKNOWN, cx).to_string(),
+            |device| ui::one_line(&device.name),
+        ))
+    }
+
     fn session_row(
         &self,
         ix: usize,
@@ -474,27 +495,9 @@ impl Panel {
         } else {
             ui::one_line(&session.cwd)
         };
-        let time = report::local_time(&session.timestamp, "%H:%M:%S").unwrap_or("—".into());
-        let agent = all.then(|| {
-            let color = agents::color(&session.assistant_type);
-            tinted(color.alpha(0.15), color.alpha(0.3))
-                .gap(px(6.0))
-                .child(framed_logo(&session.assistant_type, 14, cx))
-                .child(mono(
-                    agents::short_name(&session.assistant_type),
-                    11.0,
-                    ui::MEDIUM,
-                    color,
-                ))
-        });
-        let device = self.page.as_ref().and_then(|page| {
-            let id = session.device_id.as_ref()?;
-            let device = page.devices.iter().find(|device| device.id == *id);
-            Some(device.map_or_else(
-                || t(k::DEVICE_UNKNOWN, cx).to_string(),
-                |device| ui::one_line(&device.name),
-            ))
-        });
+        let time = time::local(&session.timestamp, "%H:%M:%S").unwrap_or("—".into());
+        let agent = all.then(|| agent_badge(&session.assistant_type, cx));
+        let device = self.device_name(session.device_id.as_deref(), cx);
         let tokens = format::token(session.total_tokens as f64);
         let end = |width: f32| div().flex().flex_none().w(px(width)).justify_end();
         hot.bind(ui::row())
@@ -518,7 +521,10 @@ impl Panel {
                             .gap(px(8.0))
                             .child(mono(name, 12.48, ui::BOLD, colors.text).cut())
                             .children(agent)
-                            .children(source_badge(session, cx))
+                            .children(
+                                source_badge(&session.source_kind, &session.assistant_type, cx)
+                                    .map(|source| source.element(cx)),
+                            )
                             .children(device.map(|name| badge(name, false, cx))),
                     )
                     .child(mono(path, 10.72, ui::MEDIUM, colors.muted).cut()),
@@ -538,53 +544,86 @@ fn chevron(turn: f32, tint: gpui_kit::Hsla) -> impl IntoElement {
     )))
 }
 
-struct Mode {
-    name: &'static str,
-    agent: bool,
-    dark: bool,
+/// 有工具顏色與標誌的徽章。
+pub(super) fn agent_badge(id: &str, cx: &App) -> Div {
+    let color = agents::color(id);
+    let (ground, edge) = agents::badge(id);
+    tinted(ground, edge)
+        .gap(px(6.0))
+        .child(framed_logo(id, 14, cx))
+        .child(mono(agents::short_name(id), 11.0, ui::MEDIUM, color))
 }
 
-fn mode_badge(mode: &str, cx: &App) -> Option<Mode> {
+/// 會話從哪個程式來。
+pub(super) enum Source {
+    Plain(SharedString),
+    Cursor { name: &'static str, agent: bool },
+}
+
+type Mode = Source;
+
+fn mode_badge(mode: &str, cx: &App) -> Option<Source> {
     let (key, agent) = match mode {
         "agent" => (k::SOURCE_CURSOR_AGENT, true),
         "ide" => (k::SOURCE_CURSOR_IDE, false),
         _ => return None,
     };
-    Some(Mode {
-        name: t(key, cx),
-        agent,
-        dark: palette(cx).dark,
-    })
+    let name = t(key, cx);
+    Some(Source::Cursor { name, agent })
 }
 
-impl Mode {
-    fn element(&self) -> Div {
-        let (ground, edge, tint) = match (self.agent, self.dark) {
+impl Source {
+    fn name(&self) -> &str {
+        match self {
+            Self::Plain(name) => name,
+            Self::Cursor { name, .. } => name,
+        }
+    }
+
+    pub fn width(&self) -> f32 {
+        badge_width(self.name())
+    }
+
+    /// 會話名稱欄裡的樣子：和名稱相同的字型與顏色。
+    pub fn beside_name(&self, window: &Window, cx: &App) -> (f32, Div) {
+        let colors = palette(cx);
+        let name = label(self.name().to_string(), 11.0, ui::MEDIUM, colors.accent);
+        let name = name.height(13.75);
+        let width = name.width(window, cx) + 22.0;
+        (
+            width,
+            tinted(table::badge_ground(cx), colors.border).child(name),
+        )
+    }
+
+    pub fn element(&self, cx: &App) -> Div {
+        let agent = match self {
+            Self::Plain(name) => return badge(name.clone(), false, cx),
+            Self::Cursor { agent, .. } => *agent,
+        };
+        let (ground, edge, tint) = match (agent, palette(cx).dark) {
             (true, true) => ((0xa855f7, 0.14), (0xc084fc, 0.38), 0xd8b4fe),
             (true, false) => ((0x9333ea, 0.1), (0x7e22ce, 0.28), 0x7e22ce),
             (false, true) => ((0x2dd4bf, 0.12), (0x5eead4, 0.34), 0x5eead4),
             (false, false) => ((0x14b8a6, 0.1), (0x0d9488, 0.28), 0x0f766e),
         };
-        let name = mono(self.name, 11.0, ui::MEDIUM, color(tint, 1.0));
-        tinted(color(ground.0, ground.1), color(edge.0, edge.1)).child(name)
+        let name = mono(self.name().to_string(), 11.0, ui::MEDIUM, color(tint, 1.0));
+        tinted(color(ground.0, ground.1), color(edge.0, edge.1)).child(name.spacing(0.22))
     }
 }
 
-/// 會話從哪個程式來，規則和網頁的 `getSessionSourceBadge` 相同。
-fn source_badge(session: &ModelSessionDetail, cx: &App) -> Option<Div> {
-    let name: SharedString = match (
-        session.source_kind.as_str(),
-        session.assistant_type.as_str(),
-    ) {
+/// 規則和網頁的 `getSessionSourceBadge` 相同。
+pub(super) fn source_badge(kind: &str, agent: &str, cx: &App) -> Option<Source> {
+    let name: SharedString = match (kind, agent) {
         ("vscode-chat", _) => "VS Code".into(),
         ("copilot-app" | "antigravity-app", _) => "App".into(),
         (_, "antigravity" | "copilot") | ("codex-cli", _) => "CLI".into(),
         ("codex-desktop", _) => "Desktop".into(),
-        ("cursor-agent", _) => return mode_badge("agent", cx).map(|mode| mode.element()),
-        ("cursor-ide", _) => return mode_badge("ide", cx).map(|mode| mode.element()),
+        ("cursor-agent", _) => return mode_badge("agent", cx),
+        ("cursor-ide", _) => return mode_badge("ide", cx),
         ("grok-build-usage", _) => t(k::GROK_SOURCE_USAGE, cx).into(),
         ("grok-build-context", _) => t(k::GROK_SOURCE_CONTEXT, cx).into(),
         _ => return None,
     };
-    Some(badge(name, false, cx))
+    Some(Source::Plain(name))
 }

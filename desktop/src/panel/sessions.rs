@@ -1,0 +1,837 @@
+//! 日報的會話表格：標題列的篩選與搜尋、階層，以及只畫看得到的那幾列。
+
+use super::{
+    GUTTER, Panel,
+    cards::{card, heading},
+    models::{Source, agent_badge, source_badge},
+    popup::Which,
+    scrollbar,
+    table::{
+        self, Columns, Cost, badge, badge_width, cell_label, head, head_label, sort_head,
+        text_width, tinted,
+    },
+};
+use crate::{
+    calc::{
+        format,
+        sessions::{By, Row, short},
+        time,
+    },
+    i18n::{Key, k, t},
+    report::{Page, is_all},
+    theme::{Palette, color, mix, palette},
+    ui::{self, Hot, icon, label, mono},
+};
+use gpui_kit::{
+    AnyElement, App, BoxShadow, Context, Div, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, canvas, component::input::Input, div, point,
+    prelude::FluentBuilder as _, px,
+};
+use token_usage_insights::handlers::{SessionSummary, UsageDetailsResponse};
+
+const PAD: f32 = 10.0;
+/// 名稱欄與 Model 欄扣掉內距的寬度。
+const NAME: f32 = 190.0;
+const MODEL: f32 = 170.0;
+/// 畫面上下各多畫這麼多，捲動時才不會看到空白。
+const EXTRA: f32 = 400.0;
+
+/// 標題、排序的欄位，以及最少的寬度。
+const HEADS: [(By, Key, f32); 13] = [
+    (By::Name, k::COL_SESSION, 210.0),
+    (By::Agent, k::COL_ASSISTANT, 128.0),
+    (By::Model, k::COL_MODEL, 190.0),
+    (By::Turns, k::COL_TURNS, 0.0),
+    (By::Input, k::COL_INPUT, 0.0),
+    (By::Output, k::COL_OUTPUT, 0.0),
+    (By::Reasoning, k::COL_REASONING, 0.0),
+    (By::Cache, k::COL_CACHE, 0.0),
+    (By::Total, k::COL_TOTAL, 0.0),
+    (By::Cost, k::COL_COST, 0.0),
+    (By::Duration, k::COL_DURATION, 0.0),
+    (By::Time, k::COL_TIME, 0.0),
+    (By::Cwd, k::COL_PROJECT_CWD, 240.0),
+];
+
+/// 名稱欄或 Model 欄裡的徽章。
+struct Chip {
+    width: f32,
+    height: f32,
+    element: Div,
+}
+
+/// 依寬度換行，和瀏覽器的 `flex-wrap` 相同。回傳每一行的徽章與高度。
+fn wrap(chips: Vec<Chip>, room: f32, gap: f32) -> (Vec<Vec<Chip>>, f32) {
+    let mut lines: Vec<Vec<Chip>> = Vec::new();
+    let mut used = 0.0;
+    for chip in chips {
+        match lines.last_mut() {
+            Some(line) if used + gap + chip.width <= room + 0.5 => {
+                used += gap + chip.width;
+                line.push(chip);
+            }
+            _ => {
+                used = chip.width;
+                lines.push(vec![chip]);
+            }
+        }
+    }
+    let height = lines.iter().map(|line| tallest(line)).sum::<f32>()
+        + gap * lines.len().saturating_sub(1) as f32;
+    (lines, height)
+}
+
+fn tallest(line: &[Chip]) -> f32 {
+    line.iter().map(|chip| chip.height).fold(0.0, f32::max)
+}
+
+fn stack(lines: Vec<Vec<Chip>>, gap: f32) -> Div {
+    ui::column()
+        .gap(px(gap))
+        .children(lines.into_iter().map(|line| {
+            let height = tallest(&line);
+            let chips = line.into_iter().map(|chip| chip.element);
+            ui::row().h(px(height)).gap(px(gap)).children(chips)
+        }))
+}
+
+/// 子代理的小徽章：文字、底與框的顏色。
+fn small(text: String, dark: u32, light: u32, colors: &Palette, window: &Window, cx: &App) -> Chip {
+    let hex = if colors.dark { dark } else { light };
+    let (ground, edge) = if colors.dark {
+        (0.1, 0.25)
+    } else {
+        (0.08, 0.2)
+    };
+    // 紫色的文字比底色亮一點。
+    let tint = match hex {
+        0xa78bfa => 0xc084fc,
+        0xf43f5e => 0xfb7185,
+        _ => hex,
+    };
+    let text = label(text, 10.0, ui::MEDIUM, color(tint, 1.0)).height(12.0);
+    let width = text.width(window, cx) + 12.0;
+    let element = ui::row()
+        .h(px(16.0))
+        .flex_none()
+        .max_w(px(NAME))
+        .px(px(5.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(color(hex, edge))
+        .bg(color(hex, ground))
+        .child(text.cut());
+    // 下方 3 的外距也算進高度。
+    Chip {
+        width: width.min(NAME),
+        height: 19.0,
+        element: div().h(px(19.0)).child(element),
+    }
+}
+
+/// 會話名稱下方的來源或電腦名稱。
+fn beside(source: &Source, window: &Window, cx: &App) -> Chip {
+    let (width, element) = source.beside_name(window, cx);
+    Chip {
+        width: width.min(160.0),
+        height: 23.75,
+        element: element.max_w(px(160.0)),
+    }
+}
+
+/// 會話的 `subagent` 角色和徽章重複，不顯示。
+fn role(session: &SessionSummary) -> Option<String> {
+    let role = session.agent_role.as_deref()?.trim();
+    let same = ["", "subagent", "sub-agent"].contains(&role.to_lowercase().as_str());
+    (!same).then(|| ui::one_line(role))
+}
+
+fn title(session: &SessionSummary) -> String {
+    let name = if session.session_name.is_empty() {
+        &session.session_id
+    } else {
+        &session.session_name
+    };
+    ui::one_line(name)
+}
+
+impl Panel {
+    pub(super) fn session_card(
+        &self,
+        page: &Page,
+        report: &UsageDetailsResponse,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let narrow = room < 760.0;
+        let controls = self.session_controls(window, cx);
+        let name = self.session_title(report, cx);
+        let head = if narrow {
+            ui::column().gap(px(12.0)).child(name).child(controls)
+        } else {
+            ui::row()
+                .h(px(40.0))
+                .gap(px(16.0))
+                .child(name)
+                .child(controls)
+        };
+        card(cx)
+            .gap(px(18.0))
+            .child(head)
+            .child(self.session_table(page, report, room, window, cx))
+    }
+
+    fn session_title(&self, report: &UsageDetailsResponse, cx: &App) -> Div {
+        let colors = palette(cx);
+        let count = self.day.count(report, cx);
+        // 標題下方有 16 的外距，所以看起來比旁邊的徽章高。
+        ui::row()
+            .flex_none()
+            .h(px(38.0))
+            .gap(px(12.0))
+            .child(
+                div()
+                    .h_full()
+                    .child(heading(t(k::SESSIONS_TABLE_TITLE, cx), cx)),
+            )
+            .child(
+                ui::row()
+                    .id("session-count")
+                    .test_support()
+                    .role(Role::Status)
+                    .aria_label(count.clone())
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(colors.accent.alpha(0.26))
+                    .bg(colors.surface_selected)
+                    .child(mono(count, 11.0, ui::SEMIBOLD, colors.accent).natural()),
+            )
+    }
+
+    fn session_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let day = &self.day;
+        let none = day.folders.is_empty();
+        let shown: SharedString = (day.folder.as_ref())
+            .and_then(|folder| day.folders.iter().find(|(id, _)| id == folder))
+            .map_or_else(
+                || t(k::SESSION_CWD_FILTER_ALL, cx).into(),
+                |(_, name)| name.clone().into(),
+            );
+        let hot = Hot::new("folder", 180, window, cx);
+        let lit = if none { 0.0 } else { hot.t };
+        let edge = if hot.focused {
+            colors.accent
+        } else {
+            mix(colors.border, colors.border_strong, lit)
+        };
+        let name = t(k::SESSION_CWD_FILTER_ARIA_LABEL, cx);
+        let face = if none {
+            hot.watch(ui::row()).opacity(0.62)
+        } else {
+            hot.bind(ui::row())
+                .on_click(cx.listener(|this, _, window, cx| this.open(Which::Folder, window, cx)))
+        };
+        let picker = face
+            .role(Role::ComboBox)
+            .aria_label(format!("{name}: {shown}"))
+            // 展開清單時不可以蓋住它。
+            .when(self.popup.is_none(), |field| {
+                field.tooltip(ui::hint(shown.clone()))
+            })
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .max_w(px(340.0))
+            .h(px(40.0))
+            .pl(px(12.0))
+            .pr(px(10.0))
+            .gap(px(6.0))
+            .justify_between()
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(edge)
+            .bg(mix(colors.select, colors.select_hover, lit))
+            .child(mono(shown, 12.48, ui::MEDIUM, colors.text).natural().cut())
+            .child(icon("chevron-down", 12.0, colors.text))
+            .child(ui::remember(self.boxes[Which::Folder as usize].clone()))
+            .children(hot.ring(8.0, cx));
+        let caption = label(
+            t(k::SESSION_CWD_FILTER_LABEL, cx),
+            11.52,
+            ui::SEMIBOLD,
+            colors.muted,
+        )
+        .height(13.824);
+        ui::row()
+            .flex_1()
+            .min_w_0()
+            .justify_end()
+            .gap(px(12.0))
+            .child(
+                ui::row()
+                    .flex_grow(1.0)
+                    .flex_shrink_1()
+                    .flex_basis(px(330.0))
+                    .min_w_0()
+                    .max_w(px(420.0))
+                    .gap(px(8.0))
+                    .child(caption)
+                    .child(picker),
+            )
+            .child(self.session_search(window, cx))
+    }
+
+    fn session_search(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let search = &self.day.search;
+        let (focused, empty) = {
+            let state = search.read(cx).presentation();
+            let focused = state.focus_handle().is_focused(window);
+            (focused, search.read(cx).value().is_empty())
+        };
+        let tint = if focused { colors.accent } else { colors.muted };
+        let clear = Hot::new("search-clear", 140, window, cx);
+        let field = Input::new(search)
+            .id("session-search")
+            .aria_label(t(k::SESSION_SEARCH_LABEL, cx))
+            .appearance(false)
+            .focus_bordered(false)
+            .px(px(0.0))
+            .py(px(0.0))
+            .h(px(24.0))
+            .text_size(px(13.0))
+            .line_height(px(18.0))
+            .font_weight(ui::MEDIUM)
+            .text_color(colors.text);
+        ui::row()
+            .relative()
+            .flex_grow(1.0)
+            .flex_shrink_1()
+            .flex_basis(px(280.0))
+            .min_w_0()
+            .h(px(40.0))
+            .px(px(12.0))
+            .gap(px(8.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(if focused {
+                colors.accent.alpha(0.64)
+            } else {
+                colors.border
+            })
+            .bg(colors.select)
+            .child(icon("search", 16.0, tint))
+            .child(div().flex_1().min_w_0().mt(px(-3.0)).child(field))
+            .when(!empty, |field| {
+                field.child(
+                    clear
+                        .bind(ui::row())
+                        .role(Role::Button)
+                        .aria_label(t(k::DRAWER_SEARCH_CLEAR, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.day.search.update(cx, |search, cx| {
+                                search.clean(window, cx);
+                                search.focus(window, cx);
+                            });
+                        }))
+                        .relative()
+                        .size(px(16.0))
+                        .justify_center()
+                        .child(icon("close", 12.0, mix(colors.muted, colors.text, clear.t)))
+                        .children(clear.ring(4.0, cx)),
+                )
+            })
+            .when(focused, |field| {
+                field.child(
+                    div()
+                        .absolute()
+                        .top(px(-4.0))
+                        .left(px(-4.0))
+                        .right(px(-4.0))
+                        .bottom(px(-4.0))
+                        .rounded(px(9.0))
+                        .border(px(3.0))
+                        .border_color(colors.accent.alpha(0.12)),
+                )
+            })
+    }
+
+    /// 名稱欄的徽章。
+    fn name_chips(&self, session: &SessionSummary, window: &Window, cx: &App) -> Vec<Chip> {
+        let colors = palette(cx);
+        let mut chips = Vec::new();
+        let nested = is_child(session);
+        if nested {
+            let name = t(k::SUBAGENT_LABEL, cx).to_string();
+            chips.push(small(name, 0xa78bfa, 0x7c3aed, &colors, window, cx));
+        }
+        if session.assistant_type != "cursor"
+            && let Some(source) = source_badge(&session.source_kind, &session.assistant_type, cx)
+        {
+            chips.push(beside(&source, window, cx));
+        }
+        if let Some(name) = self.device_name(session.device_id.as_deref(), cx) {
+            chips.push(beside(&Source::Plain(name.into()), window, cx));
+        }
+        if nested {
+            let nickname = session.agent_nickname.as_deref().unwrap_or_default().trim();
+            if !nickname.is_empty() {
+                let name = ui::one_line(nickname);
+                chips.push(small(name, 0x2dd4bf, 0x0d9488, &colors, window, cx));
+            }
+            if let Some(role) = role(session) {
+                chips.push(small(role, 0xf43f5e, 0xe11d48, &colors, window, cx));
+            }
+        }
+        chips
+    }
+
+    fn model_chips(&self, session: &SessionSummary, cx: &App) -> Vec<Chip> {
+        let colors = palette(cx);
+        let model = ui::one_line(&session.model);
+        let mut chips = vec![Chip {
+            width: badge_width(&model).min(MODEL),
+            height: 23.75,
+            element: tinted(color(0x9b51e0, 0.1), color(0x9b51e0, 0.2))
+                .max_w(px(MODEL))
+                .child(mono(model, 11.0, ui::MEDIUM, colors.badge_text).cut()),
+        }];
+        if session.assistant_type == "cursor"
+            && let Some(source) = source_badge(&session.source_kind, &session.assistant_type, cx)
+        {
+            chips.push(Chip {
+                width: source.width(),
+                height: 23.75,
+                element: source.element(cx),
+            });
+        }
+        if let Some(effort) = session
+            .reasoning_effort
+            .as_deref()
+            .filter(|text| !text.is_empty())
+        {
+            let effort = ui::one_line(effort);
+            let ground = color(0x7f8ea3, 0.15);
+            chips.push(Chip {
+                width: badge_width(&effort),
+                height: 23.75,
+                element: tinted(ground, colors.border).child(mono(
+                    effort,
+                    11.0,
+                    ui::SEMIBOLD,
+                    colors.reasoning,
+                )),
+            });
+        }
+        chips
+    }
+
+    fn row_height(&self, session: &SessionSummary, row: &Row, window: &Window, cx: &App) -> f32 {
+        let nested = is_child(session);
+        let (gap, room) = if nested {
+            (4.0, NAME - row.depth as f32 * 16.0)
+        } else {
+            (0.0, NAME)
+        };
+        let (_, chips) = wrap(self.name_chips(session, window, cx), room, gap);
+        // 名稱 16.4、編號 13.75 加上方 2；子代理的徽章列下方還有 3。
+        let name = 16.406 + 15.75 + chips + if nested { 3.0 } else { 0.0 };
+        let (_, model) = wrap(self.model_chips(session, cx), MODEL, 6.0);
+        name.max(model).max(24.0) + 19.0
+    }
+
+    fn session_table(
+        &self,
+        page: &Page,
+        report: &UsageDetailsResponse,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = palette(cx);
+        let all = is_all(&page.query.agent);
+        let rows = &self.day.shown.rows;
+        let heads: Vec<_> = (HEADS.into_iter())
+            .filter(|(by, ..)| all || *by != By::Agent)
+            .collect();
+        let costs: Vec<_> = (rows.iter())
+            .map(|row| {
+                let session = &report.sessions[row.ix];
+                Cost::new(session.cost_usd, session.unpriced_tokens, cx).color(colors.accent)
+            })
+            .collect();
+        let widths = heads.iter().map(|(by, name, least)| {
+            let title = head_label(t(*name, cx), colors.secondary).width(window, cx);
+            let body = match by {
+                By::Agent => (rows.iter())
+                    .map(|row| {
+                        let agent = &report.sessions[row.ix].assistant_type;
+                        badge_width(&crate::agents::short_name(agent)) + 20.0
+                    })
+                    .fold(0.0, f32::max),
+                By::Cost => (costs.iter())
+                    .map(|cost| cost.width(window, cx))
+                    .fold(0.0, f32::max),
+                By::Name | By::Model | By::Cwd | By::Turns => 0.0,
+                _ => (rows.iter())
+                    .map(|row| text_width(&value(*by, &report.sessions[row.ix])))
+                    .fold(0.0, f32::max),
+            };
+            ((title + table::ARROW).max(body) + PAD * 2.0).max(*least)
+        });
+        let mut widths: Vec<f32> = widths.collect();
+        let spare = room - widths.iter().sum::<f32>();
+        // 視窗很寬時，剩下的空間給最後的路徑欄。
+        if let Some(last) = widths.last_mut() {
+            *last += spare.max(0.0);
+        }
+        let columns = Columns::fixed(widths);
+        let sort = self.day.sort;
+        let titles: Vec<_> = (heads.iter().enumerate())
+            .map(|(ix, (by, name, _))| {
+                let by = *by;
+                let sorted = (sort.by == by).then_some(sort.rising);
+                let click = cx.listener(move |this, _, _, cx| this.sort_sessions(by, cx));
+                let id = ("session-sort", ix);
+                sort_head(id, &columns, *name, sorted, click, window, cx)
+            })
+            .collect();
+        let mut body = vec![head(titles, cx)];
+        if rows.is_empty() {
+            let text = t(self.day.nothing(), cx);
+            body.push(
+                ui::row()
+                    .h(px(97.0))
+                    .w(px(room))
+                    .justify_center()
+                    .child(cell_label(text, ui::MEDIUM, colors.text))
+                    .into_any_element(),
+            );
+        } else {
+            body.extend(self.session_rows(report, &heads, &columns, &costs, window, cx));
+        }
+        let wide = columns.total > room + 0.5;
+        let scroll = &self.table_scroll[4];
+        div()
+            .id("sessions")
+            .test_support()
+            .role(Role::Table)
+            .aria_label(t(k::SESSIONS_TABLE_TITLE, cx))
+            .relative()
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(colors.border)
+            .child(
+                div()
+                    .id("session-rows")
+                    .w_full()
+                    .when(wide, |area| {
+                        area.overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(scroll)
+                            .pb(px(GUTTER))
+                    })
+                    .child(ui::column().w(px(columns.total)).children(body)),
+            )
+            .when(wide, |frame| {
+                frame.child(scrollbar("session-bar", scroll, false, cx))
+            })
+            .into_any_element()
+    }
+
+    /// 只畫看得到的列，前後用空白撐開。
+    fn session_rows(
+        &self,
+        report: &UsageDetailsResponse,
+        heads: &[(By, Key, f32)],
+        columns: &Columns,
+        costs: &[Cost],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let rows = &self.day.shown.rows;
+        let mut tops = Vec::with_capacity(rows.len() + 1);
+        let mut sum = 0.0;
+        tops.push(0.0);
+        for row in rows {
+            sum += self.row_height(&report.sessions[row.ix], row, window, cx);
+            // 版面只能對齊到半個像素，先取好才不會越差越多。
+            tops.push((sum * 2.0_f32).round() / 2.0);
+        }
+        let screen = f32::from(window.viewport_size().height);
+        let scrolled = f32::from(self.scroll.offset().y);
+        // 還不知道表格在哪裡時，先當作從畫面頂端開始。
+        let start = self.day.top.get().map_or(0.0, |top| top + scrolled);
+        let seen = |ix: usize| start + tops[ix + 1] > -EXTRA && start + tops[ix] < screen + EXTRA;
+        let first = (0..rows.len()).find(|&ix| seen(ix)).unwrap_or(0);
+        let last = (first..rows.len())
+            .take_while(|&ix| seen(ix))
+            .last()
+            .unwrap_or(first);
+        let (remembered, offset) = (self.day.top.clone(), self.scroll.clone());
+        let panel = cx.entity().downgrade();
+        let mark = canvas(
+            move |bounds, _, cx| {
+                let top = f32::from(bounds.origin.y - offset.offset().y);
+                let before = remembered.replace(Some(top));
+                // 位置改變就再畫一次，第一次出現或上方內容變高時才不會漏掉。
+                if before.is_none_or(|before| (before - top).abs() > EXTRA / 2.0) {
+                    cx.defer(move |cx| {
+                        panel.update(cx, |_, cx| cx.notify()).ok();
+                    });
+                }
+            },
+            |_, _, _, _| {},
+        );
+        let space = |height: f32| div().h(px(height)).flex_none();
+        let mut body = vec![
+            space(tops[first])
+                .relative()
+                .child(mark.absolute().top_0().size(px(1.0)))
+                .into_any_element(),
+        ];
+        let root = self.day.hovered;
+        for ix in first..=last {
+            let session = &report.sessions[rows[ix].ix];
+            let height = tops[ix + 1] - tops[ix];
+            let lit = root == Some(rows[ix].root);
+            let place = Place {
+                ix,
+                height,
+                lit,
+                last: ix + 1 == rows.len(),
+            };
+            let cost = &costs[ix];
+            let home = &report.home_dir;
+            body.push(self.session_cells(session, heads, columns, place, (cost, home), window, cx));
+        }
+        body.push(space(tops[rows.len()] - tops[last + 1]).into_any_element());
+        body
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn session_cells(
+        &self,
+        session: &SessionSummary,
+        heads: &[(By, Key, f32)],
+        columns: &Columns,
+        place: Place,
+        (cost, home): (&Cost, &str),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = palette(cx);
+        let row = &self.day.shown.rows[place.ix];
+        let nested = is_child(session);
+        let ix = place.ix;
+        let on = gpui_kit::base::Transition::new(std::time::Duration::from_millis(160));
+        let goal = if place.lit { 1.0 } else { 0.0 };
+        let id = gpui_kit::ElementId::from(("session-lit", ix));
+        let lit = gpui_kit::base::transition(id, goal, on.ease(ui::quart), window, cx);
+        let family = colors.is(color(0x22d3ee, 0.06), color(0x0891b2, 0.06));
+        let ground = if nested {
+            colors.is(color(0xa78bfa, 0.015), color(0x7c3aed, 0.005))
+        } else {
+            gpui_kit::transparent_black()
+        };
+        let cells: Vec<_> = (heads.iter().enumerate())
+            .map(|(at, (by, ..))| {
+                let cell = columns.cell(at, PAD);
+                let text = |tint| cell_label(value(*by, session), ui::MEDIUM, tint);
+                match by {
+                    By::Name => cell.child(self.session_name(session, row, ix, window, cx)),
+                    By::Agent => cell.child(agent_badge(&session.assistant_type, cx)),
+                    By::Model => {
+                        let (lines, _) = wrap(self.model_chips(session, cx), MODEL, 6.0);
+                        cell.child(stack(lines, 6.0))
+                    }
+                    By::Turns => cell.child(badge(session.max_turn_no.to_string(), false, cx)),
+                    By::Input | By::Output | By::Time => cell.child(text(colors.secondary)),
+                    By::Reasoning => cell.child(text(colors.reasoning)),
+                    By::Cache => cell.child(text(colors.cache)),
+                    By::Total => {
+                        cell.child(cell_label(value(*by, session), ui::BOLD, colors.total))
+                    }
+                    By::Cost => cell.child(cost.element(("session-cost", ix), cx)),
+                    By::Duration => cell.child(text(colors.text)),
+                    By::Cwd => {
+                        let path = ui::one_line(&short(&session.cwd, home));
+                        let path = if path.is_empty() { "-".into() } else { path };
+                        let full = SharedString::from(path.clone());
+                        cell.child(
+                            div()
+                                .id(("session-cwd", ix))
+                                .flex()
+                                .min_w_0()
+                                .tooltip(ui::hint(full))
+                                .child(cell_label(path, ui::MEDIUM, colors.secondary).cut()),
+                        )
+                    }
+                }
+            })
+            .collect();
+        let root = row.root;
+        div()
+            .id(("session-row", ix))
+            .test_support()
+            .role(Role::Row)
+            .aria_label(title(session))
+            .cursor_pointer()
+            .relative()
+            .h(px(place.height))
+            .flex()
+            .flex_none()
+            .hover(|row| row.top(px(-1.0)))
+            .border_b_1()
+            .border_color(if place.last {
+                gpui_kit::transparent_black()
+            } else {
+                colors.border
+            })
+            .when(place.last, |row| row.rounded_b(px(5.0)))
+            .bg(mix(ground, family, lit))
+            .when(lit > 0.0, |row| {
+                row.shadow(vec![BoxShadow {
+                    color: colors
+                        .is(color(0x22d3ee, 0.15), color(0x0891b2, 0.15))
+                        .opacity(lit),
+                    offset: point(px(0.0), px(0.0)),
+                    blur_radius: px(2.5),
+                    spread_radius: px(0.0),
+                    inset: true,
+                }])
+            })
+            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+                let next = on.then_some(root);
+                // 移到下一列時，離開上一列的事件可能比較晚到。
+                if *on || this.day.hovered == Some(root) {
+                    this.day.hovered = next;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
+            .children(cells)
+            .into_any_element()
+    }
+
+    fn session_name(
+        &self,
+        session: &SessionSummary,
+        row: &Row,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = palette(cx);
+        let nested = is_child(session);
+        let indent = if nested { row.depth as f32 * 16.0 } else { 0.0 };
+        let gap = if nested { 4.0 } else { 0.0 };
+        let (lines, _) = wrap(self.name_chips(session, window, cx), NAME - indent, gap);
+        let hot = Hot::new(("session-name", ix), 0, window, cx);
+        let text = title(session);
+        let full = SharedString::from(text.clone());
+        let name = hot
+            .bind(div())
+            .role(Role::Button)
+            .aria_label(format!("{}: {text}", t(k::OPEN_SESSION, cx)))
+            .tooltip(ui::hint(full))
+            .on_click(cx.listener(|this, _, _, cx| {
+                cx.stop_propagation();
+                this.not_ready(cx);
+            }))
+            .relative()
+            .flex()
+            .w_full()
+            .child(
+                label(text, 13.12, ui::SEMIBOLD, colors.accent)
+                    .height(16.406)
+                    .cut(),
+            )
+            .children(
+                hot.focused
+                    .then(|| ui::ring(0.0, cx).top(px(-1.0)).bottom(px(-1.0))),
+            );
+        let id = div().flex().mt(px(2.0)).max_w(px(100.0)).child(
+            mono(
+                ui::one_line(&session.session_id),
+                11.0,
+                ui::SEMIBOLD,
+                colors.muted,
+            )
+            .cut(),
+        );
+        let chips = (!lines.is_empty()).then(|| stack(lines, gap));
+        let connector = (nested && row.depth > 0).then(|| {
+            div()
+                .absolute()
+                .top(px(2.0))
+                .left(px((row.depth as f32 - 1.0) * 16.0 + 4.0))
+                .w(px(8.0))
+                .h(px(9.0))
+                .border_l_1()
+                .border_b_1()
+                .border_color(colors.muted)
+        });
+        let column = ui::column()
+            .relative()
+            .w(px(NAME))
+            .pl(px(indent))
+            .children(connector);
+        if nested {
+            let parent = row.parent.and_then(|parent| {
+                let report = self.page.as_ref()?.day()?;
+                Some(title(&report.sessions[parent]))
+            });
+            let parent = parent.or_else(|| session.parent_session_id.clone());
+            let hint = format!(
+                "{}: {}",
+                t(k::SUBAGENT_PARENT_LABEL, cx),
+                ui::one_line(&parent.unwrap_or_default())
+            );
+            column
+                .children(chips.map(|chips| {
+                    div()
+                        .id(("session-chips", ix))
+                        .mb(px(3.0))
+                        .tooltip(ui::hint(hint.into()))
+                        .child(chips)
+                }))
+                .child(name)
+                .child(id)
+        } else {
+            column.child(name).children(chips).child(id)
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Place {
+    ix: usize,
+    height: f32,
+    lit: bool,
+    last: bool,
+}
+
+fn is_child(session: &SessionSummary) -> bool {
+    (session.parent_session_id.as_deref()).is_some_and(|parent| !parent.is_empty())
+}
+
+/// 純文字的欄位。
+fn value(by: By, session: &SessionSummary) -> String {
+    let tokens = |count: u64| format::token(count as f64);
+    match by {
+        By::Input => tokens(session.total_input_tokens),
+        By::Output => tokens(session.total_output_tokens),
+        By::Reasoning => tokens(session.total_reasoning_tokens),
+        By::Cache => tokens(session.total_cache_read_tokens),
+        By::Total => tokens(session.total_tokens),
+        By::Duration => format::duration(session.duration_ms),
+        By::Time => time::local(&session.timestamp, "%H:%M:%S").unwrap_or("-".into()),
+        _ => String::new(),
+    }
+}

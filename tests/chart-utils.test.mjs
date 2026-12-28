@@ -153,3 +153,25 @@ test('daily candle costs remain isolated for equal session IDs from different so
   assert.equal(candles[9].cost, 6);
   assert.equal(candles.reduce((total, candle) => total + candle.cost, 0), 7);
 });
+
+test('aggregateDailyTokenCandles uses the cost of each entry when the API provides it', () => {
+  const entry = (hour, input, cost_usd) => ({
+    assistant_type: 'codex',
+    source_kind: 'codex-cli',
+    session_id: 'session-1',
+    turn_no: 2,
+    timestamp: `2026-09-14T${hour}:00:00Z`,
+    delta_tokens: { input, output: 0, total: input },
+    cost_usd,
+  });
+  const candles = aggregateDailyTokenCandles(
+    [entry('08', 100, 0.5), entry('09', 100, 0)],
+    [{ assistant_type: 'codex', source_kind: 'codex-cli', session_id: 'session-1', total_tokens: 200, cost_usd: 0.5 }],
+    60,
+    '2026-09-14',
+    new Date('2026-09-15T00:00:00Z')
+  );
+
+  assert.equal(candles[8].cost, 0.5);
+  assert.equal(candles[9].cost, 0);
+});

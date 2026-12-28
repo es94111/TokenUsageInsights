@@ -1,0 +1,887 @@
+//! 日報的內容，以及工作目錄篩選與提示詞搜尋的狀態。
+
+use super::{
+    Kind, Panel,
+    cards::{self, Stat, TABLE_INSET, card, heading},
+    notice::prose,
+};
+use crate::{
+    calc::{
+        candles::{INTERVALS, PERIODS, Use},
+        format,
+        sessions::{self, Row, Sort},
+        time,
+    },
+    chart::{
+        kline::{self, Kline, cost_label},
+        trend::{self, Trend},
+    },
+    i18n::{self, k, m, t},
+    lane::Lane,
+    report::{Page, Period, is_all},
+    settings::Settings,
+    theme::{mix, palette},
+    ui::{self, Hot, label, mono},
+};
+use gpui_kit::{
+    AnyElement, AppContext as _, Context, Div, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window,
+    base::input::InputEvent,
+    component::{
+        calendar::{CalendarEvent, CalendarState, Date, Matcher},
+        input::InputState,
+    },
+    div,
+    prelude::FluentBuilder as _,
+    px,
+};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
+use token_usage_insights::{
+    handlers::{RawUsageEntry, SessionSummary, UsageDetailsResponse},
+    reporting::{AgentBreakdown, DaySummary},
+    reports,
+};
+
+/// 搜尋文字的長度上限，和看板相同。
+const LONGEST: usize = 256;
+
+/// 會話的完整身分，用來比對搜尋結果。
+type Identity = [String; 5];
+
+enum Found {
+    Nothing,
+    Searching,
+    /// 符合的會話，以及無法搜尋的數量。
+    Done(HashSet<Identity>, usize),
+}
+
+/// 篩選之後的結果。篩選、排序或資料改變時才重算。
+#[derive(Default)]
+pub(super) struct Shown {
+    pub sum: DaySummary,
+    pub agents: BTreeMap<String, AgentBreakdown>,
+    /// 目前目錄裡的會話，還沒套用搜尋。
+    pub total: usize,
+    pub rows: Vec<Row>,
+}
+
+pub(super) struct Day {
+    kline: Entity<Kline>,
+    trend: Entity<Trend>,
+    pub sort: Sort,
+    /// 選取的工作目錄；`None` 是全部。
+    pub folder: Option<String>,
+    pub folders: Vec<(String, String)>,
+    pub shown: Shown,
+    pub search: Entity<InputState>,
+    query: String,
+    found: Found,
+    /// 很慢，所以有自己的執行緒。換掉它就會停止舊的搜尋。
+    searching: Option<Task<()>>,
+    lane: Rc<Lane>,
+    /// 搜尋過的資料；和目前的不同時要重新搜尋。
+    searched: Option<Print>,
+    /// 換了日期，下次畫面更新時清空搜尋框。
+    clear: bool,
+    pub calendar: Entity<CalendarState>,
+    /// 滑過的家族。
+    pub hovered: Option<usize>,
+    /// 表格內容的頂端，不含捲動。
+    pub top: Rc<std::cell::Cell<Option<f32>>>,
+    _events: [Subscription; 2],
+}
+
+/// 資料有沒有改變：列數、會話數、Token 與耗時只會增加。
+type Print = (usize, usize, u64, u64);
+
+fn print(report: &UsageDetailsResponse) -> Print {
+    let sum = &report.summary;
+    (
+        report.raw_entries.len(),
+        sum.total_sessions,
+        sum.total_tokens,
+        sum.total_duration_ms,
+    )
+}
+
+fn entry_key(entry: &RawUsageEntry) -> sessions::Key<'_> {
+    fn text(text: &Option<String>) -> &str {
+        text.as_deref().unwrap_or_default()
+    }
+    [
+        &entry.assistant_type,
+        entry.entry.source_kind.as_deref().unwrap_or("legacy"),
+        text(&entry.entry.source_dir_key),
+        &entry.entry.session_id,
+        text(&entry.entry.parent_session_id).trim(),
+    ]
+}
+
+/// K 線需要的每一筆用量。
+fn uses<'a>(entries: impl Iterator<Item = &'a RawUsageEntry>) -> Vec<Use> {
+    entries
+        .filter_map(|entry| {
+            let tokens = entry.entry.delta_tokens.as_ref()?;
+            let minute = time::minute(&entry.entry.timestamp)?;
+            let cache = tokens.cache_read.unwrap_or(0) + tokens.cache_write.unwrap_or(0);
+            let used = Use::split(minute, tokens.input, tokens.output, cache, tokens.total);
+            (used.total() > 0).then_some(Use {
+                cost: entry.cost_usd,
+                unpriced: entry.unpriced_tokens,
+                ..used
+            })
+        })
+        .collect()
+}
+
+impl Day {
+    pub fn new(
+        lane: &Rc<Lane>,
+        settings: &Settings,
+        window: &mut Window,
+        cx: &mut Context<Panel>,
+    ) -> Self {
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .clean_on_escape()
+                .validate(|text, _| text.chars().count() <= LONGEST)
+        });
+        let calendar =
+            cx.new(|cx| CalendarState::new(window, cx).time_zone(jiff::tz::TimeZone::UTC));
+        let typed = cx.subscribe(&search, |this: &mut Panel, search, event, cx| {
+            // 輸入法還在組字時先不搜尋。
+            if matches!(event, InputEvent::Change) && !search.read(cx).is_composing() {
+                let query = search.read(cx).value().trim().to_string();
+                this.search_for(query, cx);
+            }
+        });
+        let picked = cx.subscribe_in(
+            &calendar,
+            window,
+            |this: &mut Panel, _, event, window, cx| {
+                let CalendarEvent::Selected(date) = event;
+                this.close(window, cx);
+                let day = date.start().and_then(|day| time::date(&day.to_string()));
+                if let Some(day) = day {
+                    this.show_period(Period::Day(Some(day)), cx);
+                }
+            },
+        );
+        let panel = cx.entity().downgrade();
+        let open = Rc::new(move |_, _: &mut Window, cx: &mut gpui_kit::App| {
+            panel.update(cx, |panel, cx| panel.not_ready(cx)).ok();
+        });
+        let empty = kline::Data::new(&[], settings.minutes, time::today());
+        Self {
+            kline: cx.new(|cx| Kline::new(time::today(), empty, cx)),
+            trend: cx.new(|cx| Trend::new(trend::Kind::Sessions, open, cx)),
+            sort: Sort::default(),
+            folder: None,
+            folders: Vec::new(),
+            shown: Shown::default(),
+            search,
+            query: String::new(),
+            found: Found::Nothing,
+            searching: None,
+            lane: Rc::new(lane.beside("search")),
+            searched: None,
+            clear: false,
+            calendar,
+            hovered: None,
+            top: Default::default(),
+            _events: [typed, picked],
+        }
+    }
+
+    /// 需要視窗才能做的更新。
+    pub fn prepare(&mut self, window: &mut Window, cx: &mut Context<Panel>) {
+        let hint = t(k::SESSION_SEARCH_PLACEHOLDER, cx);
+        let clear = std::mem::take(&mut self.clear);
+        self.search.update(cx, |search, cx| {
+            if search.presentation().placeholder() != hint {
+                search.set_placeholder(hint, window, cx);
+            }
+            if clear {
+                search.set_value("", window, cx);
+            }
+        });
+    }
+
+    fn in_folder(&self, session: &SessionSummary) -> bool {
+        (self.folder.as_ref()).is_none_or(|folder| sessions::folder(&session.cwd) == *folder)
+    }
+
+    /// 只重算表格的列。
+    fn arrange(&mut self, report: &UsageDetailsResponse) {
+        let matches = |session: &SessionSummary| match &self.found {
+            Found::Done(found, _) => found.contains(&sessions::key(session).map(str::to_owned)),
+            _ => true,
+        };
+        let shown: Vec<usize> = (report.sessions.iter().enumerate())
+            .filter(|(_, session)| self.in_folder(session) && matches(session))
+            .map(|(ix, _)| ix)
+            .collect();
+        self.shown.rows = sessions::rows(&report.sessions, &shown, self.sort);
+        self.hovered = None;
+    }
+
+    /// 標題旁的數量。
+    pub fn count(&self, report: &UsageDetailsResponse, cx: &gpui_kit::App) -> String {
+        let language = i18n::lang(cx);
+        let (rows, total) = (self.shown.rows.len(), self.shown.total);
+        match &self.found {
+            Found::Searching => t(k::SESSION_SEARCH_LOADING, cx).into(),
+            Found::Done(_, missed) if *missed > 0 && self.folder.is_none() => {
+                m::session_search_count_partial(language, rows, total, missed)
+            }
+            Found::Done(..) => m::session_search_count(language, rows, total),
+            Found::Nothing if self.folder.is_some() => {
+                m::session_cwd_filter_count(language, rows, report.sessions.len())
+            }
+            Found::Nothing => m::session_count(language, rows as u64),
+        }
+    }
+
+    /// 表格沒有任何一列時的說明。
+    pub fn nothing(&self) -> i18n::Key {
+        match (&self.found, &self.folder) {
+            (Found::Done(..), Some(_)) => k::PLACEHOLDER_NO_SESSION_CWD_SEARCH_RESULTS,
+            (Found::Done(..), None) => k::PLACEHOLDER_NO_SESSION_SEARCH_RESULTS,
+            (_, Some(_)) => k::PLACEHOLDER_NO_SESSION_CWD_RESULTS,
+            _ => k::PLACEHOLDER_NO_SESSIONS,
+        }
+    }
+}
+
+impl Panel {
+    /// 讀到新的報表。`same` 代表仍是同一天、同一個 Agent。
+    pub(super) fn day_loaded(&mut self, same: bool, cx: &mut Context<Self>) {
+        self.live.finished(true);
+        if !same {
+            self.day.folder = None;
+            self.day.query.clear();
+            self.day.found = Found::Nothing;
+            self.day.searching = None;
+            self.day.clear = true;
+        }
+        self.filter_day(cx);
+        let report = self.page.as_ref().and_then(Page::day);
+        let changed = report.is_some_and(|report| self.day.searched != Some(print(report)));
+        // 正在搜尋時先讓它做完，結束後會再比對一次。
+        if changed && !self.day.query.is_empty() && self.day.searching.is_none() {
+            self.run_search(Duration::ZERO, cx);
+        }
+    }
+
+    pub(super) fn choose_folder(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
+        self.day.folder = folder;
+        self.filter_day(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sort_sessions(&mut self, by: sessions::By, cx: &mut Context<Self>) {
+        self.day.sort.pick(by);
+        if let Some(report) = self.page.as_ref().and_then(Page::day) {
+            self.day.arrange(report);
+        }
+        cx.notify();
+    }
+
+    /// 依工作目錄重新加總，並更新表格與圖表。
+    fn filter_day(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.page.as_ref().and_then(Page::day) else {
+            return;
+        };
+        let day = &mut self.day;
+        day.folders = sessions::folders(&report.sessions, &report.home_dir);
+        let known = |folder: &String| day.folders.iter().any(|(id, _)| id == folder);
+        day.folder = day.folder.take().filter(known);
+        let kept: Vec<_> = (report.sessions.iter())
+            .filter(|session| day.in_folder(session))
+            .collect();
+        day.shown.total = kept.len();
+        day.shown.agents = sessions::agents(kept.iter().copied());
+        day.shown.sum = if day.folder.is_some() {
+            sessions::summary(kept.iter().copied())
+        } else {
+            report.summary.clone()
+        };
+        day.arrange(report);
+        self.rebuild_day_chart(cx);
+    }
+
+    fn rebuild_day_chart(&mut self, cx: &mut Context<Self>) {
+        let Some(report) = self.page.as_ref().and_then(Page::day) else {
+            return;
+        };
+        let day = &self.day;
+        let kept: Vec<_> = (report.sessions.iter())
+            .filter(|session| day.in_folder(session))
+            .collect();
+        if self.settings.trend {
+            let data = latest(kept, cx);
+            day.trend.update(cx, |trend, cx| trend.show(data, cx));
+            return;
+        }
+        let keys: HashSet<_> = kept.iter().map(|session| sessions::key(session)).collect();
+        let entries = (report.raw_entries.iter())
+            .filter(|entry| day.folder.is_none() || keys.contains(&entry_key(entry)));
+        let Some(date) = time::date(&report.date) else {
+            return;
+        };
+        let data = kline::Data::new(&uses(entries), self.settings.minutes, date);
+        day.kline.update(cx, |kline, cx| kline.show(date, data, cx));
+    }
+
+    fn search_for(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.day.query == query {
+            return;
+        }
+        self.day.query = query;
+        self.day.searching = None;
+        self.day.found = Found::Nothing;
+        if !self.day.query.is_empty() {
+            self.day.found = Found::Searching;
+            self.run_search(Duration::from_millis(250), cx);
+        }
+        // 搜尋時先顯示未篩選的結果。
+        if let Some(report) = self.page.as_ref().and_then(Page::day) {
+            self.day.arrange(report);
+        }
+        cx.notify();
+    }
+
+    /// 已經有結果時留著它，直到新的結果出來。
+    fn run_search(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let Some(page) = &self.page else { return };
+        let Some(report) = page.day() else { return };
+        self.day.searched = Some(print(report));
+        let (date, scope) = (report.date.clone(), page.query.clone());
+        let (lane, query) = (self.day.lane.clone(), self.day.query.clone());
+        self.day.searching = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let pending = lane.read_until(move |conn, cancel| {
+                let stop = || cancel.is_cancelled();
+                reports::search_prompts(conn, &date, &scope.agent, &scope.device, &query, &stop)
+            });
+            let result = pending.await;
+            this.update(cx, |this, cx| this.search_done(result, cx))
+                .ok();
+        }));
+    }
+
+    fn search_done(
+        &mut self,
+        result: Result<token_usage_insights::session_search::SessionSearchResponse, String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.day.searching = None;
+        match result {
+            Ok(result) => {
+                let identity = |found: token_usage_insights::session_search::SessionSearchMatch| {
+                    let text = Option::unwrap_or_default;
+                    [
+                        found.assistant_type,
+                        found.source_kind,
+                        text(found.source_dir_key),
+                        found.session_id,
+                        text(found.parent_session_id),
+                    ]
+                };
+                let found = result.matches.into_iter().map(identity).collect();
+                self.day.found = Found::Done(found, result.unavailable_sessions);
+            }
+            Err(error) => {
+                // 下次讀到資料時再試一次。
+                self.day.searched = None;
+                if matches!(self.day.found, Found::Searching) {
+                    self.day.found = Found::Nothing;
+                }
+                let text = format!("{}: {error}", t(k::SESSION_SEARCH_FAILED, cx));
+                self.notify(Kind::Error, text, cx);
+            }
+        }
+        if let Some(report) = self.page.as_ref().and_then(Page::day) {
+            let changed = self.day.searched.is_some_and(|old| old != print(report));
+            self.day.arrange(report);
+            if changed {
+                self.run_search(Duration::ZERO, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// 月曆只能選有記錄以來到今天的日期。
+    pub(super) fn prepare_calendar(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let civil = |text: &str| text.parse::<jiff::civil::Date>().ok();
+        let known = (self.page.as_ref()).filter(|page| page.query.period.is_day());
+        let oldest = known.and_then(|page| civil(page.known.last()?));
+        let today = civil(&time::today().to_string());
+        let chosen = self.wanted.period.text().and_then(|day| civil(&day));
+        self.day.calendar.update(cx, |calendar, cx| {
+            let shut = Matcher::interval(oldest, today);
+            calendar.set_disabled_matcher(Matcher::custom(|_| false), window, cx);
+            calendar.set_date(Date::Single(chosen.or(today)), window, cx);
+            calendar.set_disabled_matcher(shut, window, cx);
+        });
+    }
+
+    pub(super) fn daily(
+        &self,
+        page: &Page,
+        report: &UsageDetailsResponse,
+        room: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let gap = |height: f32| div().h(px(height)).flex_none().into_any_element();
+        let shown = &self.day.shown;
+        let stats = day_stats(&shown.sum, cx);
+        let mut parts = vec![cards::stats(stats, room, window, cx).into_any_element()];
+        if is_all(&page.query.agent) {
+            parts.push(gap(28.0));
+            let inner = room - TABLE_INSET;
+            let share = self.share((&shown.sum, &shown.agents), inner, window, cx);
+            parts.push(share.into_any_element());
+            parts.push(gap(28.0));
+        } else {
+            parts.push(gap(42.0));
+        }
+        parts.push(self.day_chart(window, cx).into_any_element());
+        parts.push(gap(52.0));
+        let models: Vec<_> = report.models.iter().collect();
+        let table = self.model_table(page, &models, room - TABLE_INSET, window, cx);
+        parts.push(
+            card(cx)
+                .gap(px(18.0))
+                .child(heading(t(k::DAILY_MODELS_TITLE, cx), cx))
+                .child(table)
+                .into_any_element(),
+        );
+        parts.push(gap(28.0));
+        let table = self.session_card(page, report, room - TABLE_INSET, window, cx);
+        parts.push(table.into_any_element());
+        parts.push(gap(14.0));
+        ui::column().w_full().children(parts)
+    }
+
+    fn day_chart(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let trend = self.settings.trend;
+        let (title, caption) = if trend {
+            (k::CHART_DAILY_TITLE, k::CHART_TREND_CAPTION)
+        } else {
+            (k::CHART_DAILY_KLINE_TITLE, k::CHART_KLINE_CAPTION)
+        };
+        let gold = colors.gold;
+        let badge = ui::row()
+            .h(px(20.0))
+            .px(px(7.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(gold.alpha(0.38))
+            .bg(gold.alpha(0.1))
+            .child(mono(t(k::CHART_EXPERIMENTAL, cx), 10.4, ui::BOLD, gold).height(10.4));
+        let head = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap(px(16.0))
+            .mb(px(12.0))
+            .child(
+                ui::column()
+                    .min_w_0()
+                    .child(
+                        ui::row()
+                            .h(px(22.0))
+                            .gap(px(8.0))
+                            .child(heading(t(title, cx), cx))
+                            .when(!trend, |row| row.child(badge)),
+                    )
+                    .child(
+                        div()
+                            .mt(px(6.0))
+                            .max_w(px(518.4))
+                            .text_size(px(12.0))
+                            .line_height(px(17.0))
+                            .child(prose(t(caption, cx), colors.muted, cx)),
+                    ),
+            )
+            .child(self.chart_toggle(window, cx));
+        let body: AnyElement = if trend {
+            self.day.trend.clone().into_any_element()
+        } else {
+            ui::column()
+                .child(self.market(cx))
+                .child(self.day.kline.clone())
+                .child(self.intervals(window, cx))
+                .into_any_element()
+        };
+        card(cx).child(head).child(body)
+    }
+
+    /// 趨勢與 K 線。整個是一顆按鈕，按哪裡都會切換。
+    fn chart_toggle(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = palette(cx);
+        let trend = self.settings.trend;
+        let hot = Hot::new("chart-mode", 180, window, cx);
+        let ease = gpui_kit::base::Transition::new(Duration::from_millis(180)).ease(ui::quart);
+        let goal = if trend { 1.0 } else { 0.0 };
+        let slide = gpui_kit::base::transition("chart-mode-lit", goal, ease, window, cx);
+        let option = |name, lit: f32| {
+            div()
+                .min_w(px(48.0))
+                .h(px(26.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .bg(colors.surface_selected.opacity(lit))
+                .child(
+                    label(
+                        t(name, cx),
+                        11.52,
+                        ui::BOLD,
+                        mix(colors.muted, colors.accent, lit),
+                    )
+                    .height(11.52),
+                )
+        };
+        hot.bind(div())
+            .role(Role::Switch)
+            .aria_label(t(k::CHART_MODE_TOGGLE_LABEL, cx))
+            .aria_toggled((!trend).into())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.save(|settings| settings.trend = !settings.trend);
+                this.rebuild_day_chart(cx);
+                cx.notify();
+            }))
+            .relative()
+            .flex()
+            .flex_none()
+            .h(px(34.0))
+            .p(px(3.0))
+            .gap(px(2.0))
+            .rounded(px(8.0))
+            .border_1()
+            .border_color(mix(colors.border, colors.border_strong, hot.t))
+            .bg(colors.surface_2)
+            .child(option(k::CHART_MODE_TREND, slide))
+            .child(option(k::CHART_MODE_KLINE, 1.0 - slide))
+            .children(hot.ring(8.0, cx))
+    }
+
+    /// 整天的摘要，平移圖表不會改變它。
+    fn market(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        const SPACE: f32 = 11.52 * 0.6;
+        let colors = palette(cx);
+        let kline = self.day.kline.read(cx);
+        let data = kline.data();
+        let (active, cost, unpriced) = data.sums();
+        let plain = |text: String| mono(text, 11.52, ui::REGULAR, colors.secondary).natural();
+        let strong = |text: String, tint| mono(text, 11.52, ui::BOLD, tint).natural();
+        let pair = || ui::row().gap(px(SPACE));
+        let line = || {
+            div()
+                .w(px(1.0))
+                .h(px(14.0))
+                .flex_none()
+                .bg(colors.border_strong)
+        };
+        let mut price = pair()
+            .child(plain(t(k::ESTIMATED_COST_LABEL, cx).into()))
+            .child(strong(
+                super::table::cost_text(cost, unpriced, cx).0,
+                colors.gold,
+            ));
+        if cost > 0.0 && unpriced > 0 {
+            price = price.child(strong(format!("+{}", t(k::UNPRICED, cx)), colors.gold));
+        }
+        let mut parts = vec![
+            plain(format!("{} K", kline::interval(data.minutes))).into_any_element(),
+            line().into_any_element(),
+            pair()
+                .child(strong(format::number(active as u64), colors.text))
+                .child(plain(t(k::CHART_ACTIVE_CANDLES, cx).into()))
+                .into_any_element(),
+            line().into_any_element(),
+            pair()
+                .child(plain(t(k::CHART_DAY_TOTAL, cx).into()))
+                .child(strong(format::token(data.total() as f64), colors.text))
+                .into_any_element(),
+            line().into_any_element(),
+            price.into_any_element(),
+        ];
+        if let Some(slope) = data.slope {
+            let name = format!("MA{PERIODS} {}", t(k::CHART_SLOPE_LABEL, cx));
+            parts.push(line().into_any_element());
+            parts.push(
+                pair()
+                    .child(plain(name))
+                    .child(strong(format::token_rate(slope.rate), colors.average))
+                    .into_any_element(),
+            );
+            let (mark, name, tint, ground, edge) = match slope.momentum() {
+                Ordering::Greater => (
+                    "↑",
+                    k::CHART_MOMENTUM_ACCELERATING,
+                    colors.green,
+                    colors.green.alpha(0.09),
+                    colors.green.alpha(0.34),
+                ),
+                Ordering::Less => (
+                    "↓",
+                    k::CHART_MOMENTUM_COOLING,
+                    colors.secondary,
+                    colors.purple.alpha(0.11),
+                    colors.purple.alpha(0.42),
+                ),
+                Ordering::Equal => (
+                    "→",
+                    k::CHART_MOMENTUM_STEADY,
+                    colors.muted,
+                    colors.surface_2,
+                    colors.border,
+                ),
+            };
+            let change = slope.change.map_or(String::new(), |change| {
+                format!(" {}%", format::to_fixed(change.abs().min(999.0), 1))
+            });
+            let text = format!("{mark} {}{change}", t(name, cx));
+            parts.push(
+                ui::row()
+                    .h(px(22.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .border_1()
+                    .border_color(edge)
+                    .bg(ground)
+                    .child(strong(text, tint))
+                    .into_any_element(),
+            );
+        }
+        div()
+            .id("market")
+            .h(px(28.0))
+            .mb(px(8.0))
+            .overflow_x_scroll()
+            .restrict_scroll_to_axis()
+            .child(ui::row().h_full().gap(px(8.0)).children(parts))
+    }
+
+    fn intervals(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let buttons = INTERVALS.map(|minutes| {
+            let on = self.settings.minutes == minutes;
+            let hot = Hot::new(("interval", minutes as usize), 180, window, cx);
+            let name = kline::interval(minutes);
+            let (ground, edge, tint) = if on {
+                (
+                    colors.surface_selected,
+                    colors.accent.alpha(0.38),
+                    colors.accent,
+                )
+            } else {
+                (
+                    colors.surface_2.opacity(hot.t),
+                    gpui_kit::transparent_black(),
+                    mix(colors.muted, colors.text, hot.t),
+                )
+            };
+            hot.bind(div())
+                .role(Role::Button)
+                .aria_label(format!("{} {name}", t(k::CHART_INTERVAL_LABEL, cx)))
+                .aria_toggled(on.into())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.save(|settings| settings.minutes = minutes);
+                    this.rebuild_day_chart(cx);
+                    this.day.kline.update(cx, |kline, cx| kline.to_latest(cx));
+                    cx.notify();
+                }))
+                .relative()
+                .min_w(px(52.0))
+                .h(px(32.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(edge)
+                .bg(ground)
+                .child(mono(name, 11.52, ui::SEMIBOLD, tint).natural())
+                .children(hot.ring(6.0, cx))
+        });
+        div()
+            .flex()
+            .justify_center()
+            .gap(px(4.0))
+            .mt(px(12.5))
+            .pt(px(12.0))
+            .border_t_1()
+            .border_color(colors.border)
+            .children(buttons)
+    }
+
+    /// 側欄的當日彙整指標。沒有資料時顯示「-」。
+    pub(super) fn quick_stats(&self, cx: &gpui_kit::App) -> Div {
+        let colors = palette(cx);
+        let has = (self.page.as_ref()).is_some_and(|page| page.day().is_some());
+        let sum = &self.day.shown.sum;
+        let or = |text: String| if has { text } else { "-".into() };
+        let cost = super::table::cost_text(sum.total_cost_usd, sum.unpriced_tokens, cx);
+        let cost = match cost {
+            (cost, Some(note)) => format!("{cost} {note}"),
+            (cost, None) => cost,
+        };
+        let cache = or(format::token(sum.total_cache_read_tokens as f64));
+        let cards = [
+            (
+                "quick-sessions",
+                k::STAT_TOTAL_SESSIONS,
+                sum.total_sessions.to_string(),
+                None,
+            ),
+            (
+                "quick-tokens",
+                k::STAT_TOTAL_TOKENS,
+                format::token(sum.total_tokens as f64),
+                Some(m::stat_cache_read(i18n::lang(cx), cache)),
+            ),
+            ("quick-cost", k::ESTIMATED_COST_LABEL, cost, None),
+            (
+                "quick-duration",
+                k::STAT_API_DURATION,
+                format::duration(sum.total_duration_ms),
+                None,
+            ),
+            (
+                "quick-requests",
+                k::STAT_TOTAL_REQUESTS,
+                sum.total_requests.to_string(),
+                None,
+            ),
+        ];
+        ui::column()
+            .gap(px(12.0))
+            .children(cards.map(|(id, name, value, note)| {
+                let (name, value) = (t(name, cx), or(value));
+                use gpui_kit::TestSupportExt as _;
+                ui::column()
+                    .id(id)
+                    .test_support()
+                    .role(Role::Group)
+                    .aria_label(format!("{name} {value}"))
+                    .p(px(12.0))
+                    .gap(px(4.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(colors.border)
+                    .bg(colors.surface_1)
+                    .child(label(name, 10.0, ui::REGULAR, colors.secondary))
+                    .child(label(value, 15.0, ui::BOLD, colors.text).height(19.0).cut())
+                    .children(note.map(|note| {
+                        div()
+                            .mt(px(2.0))
+                            .child(label(note, 10.0, ui::MEDIUM, colors.muted).cut())
+                    }))
+            }))
+    }
+}
+
+fn day_stats(sum: &DaySummary, cx: &gpui_kit::App) -> [Stat; 5] {
+    let language = i18n::lang(cx);
+    let tokens = |count: u64| format::token(count as f64);
+    let total = format::number(sum.total_tokens);
+    let share = |part: u64| format::percent(part as f64, sum.total_tokens as f64);
+    let named = |key, part: u64| format!("{} ({})", t(key, cx), share(part));
+    let input = sum.total_input_tokens;
+    let formula =
+        m::input_tokens_percentage_formula(language, format::number(input), share(input), &total);
+    let detail = m::reasoning_tokens_value_tooltip(
+        language,
+        tokens(input),
+        share(sum.total_reasoning_tokens),
+        tokens(sum.total_reasoning_tokens),
+    );
+    let cache = sum.total_cache_read_tokens;
+    let cache_formula =
+        m::cache_read_percentage_formula(language, format::number(cache), share(cache), &total);
+    let output = sum.total_output_tokens;
+    let output_formula = m::output_tokens_percentage_formula(
+        language,
+        format::number(output),
+        share(output),
+        &total,
+    );
+    let mut cached = Stat::new(
+        "card-cache",
+        "cache",
+        named(k::CHART_CACHE_LABEL, cache),
+        tokens(cache),
+    )
+    .hint(cache_formula);
+    if sum.total_cache_write_tokens > 0 {
+        let written = tokens(sum.total_cache_write_tokens);
+        cached = cached.note(format!("{}: {written}", t(k::CACHE_WRITE_LABEL, cx)));
+    }
+    [
+        Stat::new(
+            "card-total",
+            "total",
+            t(k::TOTAL_TOKENS_LABEL, cx),
+            tokens(sum.total_tokens),
+        ),
+        Stat::new(
+            "card-input",
+            "input",
+            named(k::INPUT_TOKENS_LABEL, input),
+            tokens(input),
+        )
+        .hint(format!("{formula}\n{detail}")),
+        cached,
+        Stat::new(
+            "card-output",
+            "output",
+            named(k::OUTPUT_TOKENS_LABEL, output),
+            tokens(output),
+        )
+        .hint(output_formula),
+        Stat::cost(sum, cx),
+    ]
+}
+
+/// 最近 15 個會話，由舊到新。
+fn latest(mut kept: Vec<&SessionSummary>, cx: &gpui_kit::App) -> trend::Data {
+    const MOST: usize = 15;
+    kept.sort_by_key(|session| time::parse(&session.timestamp));
+    let kept = &kept[kept.len().saturating_sub(MOST)..];
+    let name = |session: &&SessionSummary| -> SharedString {
+        let at = time::local(&session.timestamp, "%H:%M").unwrap_or_default();
+        let name: String = ui::one_line(&session.session_name)
+            .chars()
+            .take(10)
+            .collect();
+        format!("{at} ({name}...)").into()
+    };
+    trend::Data {
+        labels: kept.iter().map(name).collect(),
+        series: [
+            kept.iter().map(|session| session.total_tokens).collect(),
+            (kept.iter().map(|session| session.total_cache_read_tokens)).collect(),
+            kept.iter()
+                .map(|session| session.max_turn_no.into())
+                .collect(),
+        ],
+        costs: (kept.iter())
+            .map(|session| cost_label(session.cost_usd, session.unpriced_tokens, cx))
+            .collect(),
+    }
+}

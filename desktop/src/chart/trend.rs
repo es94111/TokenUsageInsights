@@ -1,40 +1,89 @@
-//! 每日 Token 消耗（長條）與會話數（折線）。
+//! Token 消耗（長條）加上會話數或 Turn 數（折線）：一個項目可以是一天或一個會話。
 
 use super::{
-    CONTEXT, Drawn, Earlier, Later, OnPick, Reset, Tween, ease_out_quart,
-    frame::{Fonts, Frame, Scale, Side},
+    Align, CONTEXT, Drawn, Earlier, Later, OnPick, Reset, Tween, Type, ease_out_quart,
+    frame::{Fonts, Frame, Room, Scale, Side, curve},
     hover_color,
     legend::{Item, legend},
     pointer::{Pointer, Pose},
     tip::{Row, Tip},
 };
 use crate::{
-    calc::format,
+    calc::{format, labels},
     i18n::{k, t},
     theme::{color, mix, palette},
 };
 use gpui_kit::{
-    App, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, FocusHandle, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathBuilder, Pixels, Point, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    canvas, component::live_region::LiveRegion, div, point, prelude::FluentBuilder as _, px, quad,
-    size,
+    App, BorderStyle, Bounds, ClickEvent, ContentMask, Context, Corners, Edges, FocusHandle,
+    FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Point,
+    Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, canvas, component::live_region::LiveRegion, div, point, prelude::FluentBuilder as _,
+    px, quad, size,
 };
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
 
-const HEIGHT: f32 = 300.0;
 const TOTAL: usize = 0;
 const CACHE: usize = 1;
-const SESSIONS: usize = 2;
+const LINE: usize = 2;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind {
+    /// 每一天，折線是會話數。
+    Days,
+    /// 每個會話，折線是 Turn 數，長條上方標示費用。
+    Sessions,
+}
 
 #[derive(Default)]
 pub struct Data {
     pub labels: Vec<SharedString>,
-    /// 總量、快取、會話數。
+    /// 總量、快取，以及折線的數量。
     pub series: [Vec<u64>; 3],
+    /// 每個會話的費用；`Kind::Days` 是空的。
+    pub costs: Vec<String>,
+}
+
+impl Kind {
+    fn is_days(self) -> bool {
+        self == Self::Days
+    }
+
+    fn height(self) -> f32 {
+        if self.is_days() { 300.0 } else { 340.0 }
+    }
+
+    /// 圖例上方與右側的留白。
+    fn padding(self) -> (f32, f32) {
+        if self.is_days() {
+            (0.0, 0.0)
+        } else {
+            (18.0, 8.0)
+        }
+    }
+
+    fn tension(self) -> f32 {
+        if self.is_days() { 0.2 } else { 0.3 }
+    }
+
+    fn name(self, series: usize, cx: &App) -> &'static str {
+        let keys = if self.is_days() {
+            [
+                k::CHART_MONTHLY_TOKEN_LABEL,
+                k::CHART_CACHE_LABEL,
+                k::CHART_MONTHLY_SESSION_LABEL,
+            ]
+        } else {
+            [
+                k::CHART_TOKEN_LABEL,
+                k::CHART_CACHE_LABEL,
+                k::CHART_TURN_LABEL,
+            ]
+        };
+        t(keys[series], cx)
+    }
 }
 
 /// 第幾組資料的第幾天。
@@ -42,6 +91,7 @@ type Mark = (usize, usize);
 type Tops = [Vec<f32>; 3];
 
 pub struct Trend {
+    kind: Kind,
     data: Rc<Data>,
     hidden: [bool; 3],
     pointer: Pointer<Mark>,
@@ -67,18 +117,10 @@ fn look(series: usize) -> Look {
     }
 }
 
-fn name(series: usize, cx: &App) -> &'static str {
-    let key = [
-        k::CHART_MONTHLY_TOKEN_LABEL,
-        k::CHART_CACHE_LABEL,
-        k::CHART_MONTHLY_SESSION_LABEL,
-    ][series];
-    t(key, cx)
-}
-
 impl Trend {
-    pub fn new(open: OnPick, cx: &mut Context<Self>) -> Self {
+    pub fn new(kind: Kind, open: OnPick, cx: &mut Context<Self>) -> Self {
         Self {
+            kind,
             data: Rc::default(),
             hidden: [false; 3],
             pointer: Pointer::new(cx),
@@ -122,7 +164,7 @@ impl Trend {
             let mut nearest: Option<(f32, Mark)> = None;
             for series in (0..3).filter(|&series| !self.hidden[series]) {
                 let top = *drawn[series].get(day)?;
-                let (center, inside) = if series == SESSIONS {
+                let (center, inside) = if series == LINE {
                     let away = (x - middle).hypot(y - top);
                     (top, away < 5.0)
                 } else {
@@ -153,33 +195,39 @@ impl Trend {
 }
 
 impl Data {
-    fn tip(&self, (series, day): Mark, at: Point<f32>, cx: &App) -> Tip {
+    fn tip(&self, kind: Kind, (series, day): Mark, at: Point<f32>, cx: &App) -> Tip {
         let value = self.series[series][day];
-        let label = name(series, cx);
+        let label = kind.name(series, cx);
         let number = format::number(value);
-        let text = if series == SESSIONS {
+        let text = if series == LINE {
             format!("{label}: {number}")
         } else {
             format!("{label}: {} ({number})", format::token(value as f64))
         };
         let look = look(series);
+        let row = Row {
+            fill: look.fill,
+            stroke: look.stroke,
+            edge: if kind.is_days() || series == LINE {
+                1.0
+            } else {
+                1.5
+            },
+            text,
+        };
+        let cost = self.costs.get(day);
         Tip {
-            title: self.labels[day].clone(),
-            rows: vec![Row {
-                fill: look.fill,
-                stroke: look.stroke,
-                text,
-            }],
-            total: None,
-            title_size: 12.0,
-            size: 12.0,
-            radius: 6.0,
-            at,
+            notes: cost
+                .map(|cost| format!("{}: {cost}", t(k::ESTIMATED_COST_LABEL, cx)))
+                .into_iter()
+                .collect(),
+            ..Tip::new(self.labels[day].clone(), vec![row], at)
         }
     }
 }
 
 struct Painting {
+    kind: Kind,
     data: Rc<Data>,
     hidden: [bool; 3],
     pose: Pose<Mark>,
@@ -199,15 +247,26 @@ impl Painting {
         window: &Window,
         cx: &App,
     ) -> (Frame, Scale, Side) {
-        let size = (area.size.width.into(), area.size.height.into(), top);
+        let (above, right) = self.kind.padding();
+        let room = Room {
+            width: area.size.width.into(),
+            height: area.size.height.into(),
+            top: top + above,
+            right,
+        };
         let fonts = || Fonts {
             value: 12.0,
             date: 10.0,
         };
-        let highest = self.data.series[SESSIONS].iter().copied().max();
+        let highest = self.data.series[LINE].iter().copied().max();
         let right = |height: f32| {
-            let room = f32::from(area.size.height) - top;
-            let scale = Scale::counts(highest.unwrap_or(0), height, room, 12.0);
+            let most = room.height - room.top;
+            let scale = if self.kind.is_days() {
+                Scale::counts
+            } else {
+                Scale::turns
+            };
+            let scale = scale(highest.unwrap_or(0), height, most, 12.0);
             let ticks = scale
                 .ticks
                 .iter()
@@ -218,10 +277,10 @@ impl Painting {
         };
         // 刻度的數量要看高度，高度又要看日期需要多少空間，所以先試排一次。
         let labels = &self.data.labels;
-        let (_, side) = right(size.1 - top);
-        let draft = Frame::new(size, fonts(), &self.left, Some(&side), labels, window, cx);
+        let (_, side) = right(room.height - room.top);
+        let draft = Frame::new(room, fonts(), &self.left, Some(&side), labels, window, cx);
         let (scale, side) = right(draft.bottom - draft.top);
-        let frame = Frame::new(size, fonts(), &self.left, Some(&side), labels, window, cx);
+        let frame = Frame::new(room, fonts(), &self.left, Some(&side), labels, window, cx);
         (frame, scale, side)
     }
 
@@ -239,7 +298,7 @@ impl Painting {
 
         let ground = frame.y(0.0) - 0.5;
         let goals: Tops = std::array::from_fn(|series| {
-            let (scale, floor) = if series == SESSIONS {
+            let (scale, floor) = if series == LINE {
                 (counts, frame.y(0.0))
             } else {
                 (&self.tokens, ground)
@@ -255,8 +314,8 @@ impl Painting {
         });
 
         // 和原版一樣，折線在最後面，總量在最前面。
-        if !self.hidden[SESSIONS] {
-            self.line(origin, frame, &now[SESSIONS], window);
+        if !self.hidden[LINE] {
+            self.line(origin, frame, &now[LINE], window);
         }
         let width = frame.slot() * 0.8 * 0.8;
         for series in [CACHE, TOTAL] {
@@ -294,13 +353,14 @@ impl Painting {
                 ));
             }
         }
+        self.costs(origin, frame, &now, window, cx);
         *self.drawn.borrow_mut() = now;
 
         if let Some(mark) = self.pose.item() {
             let Some(&y) = goals[mark.0].get(mark.1) else {
                 return;
             };
-            let tip = data.tip(mark, point(frame.x(mark.1), y), cx);
+            let tip = data.tip(self.kind, mark, point(frame.x(mark.1), y), cx);
             let shift = self.pose.shift(tip.origin(frame, &colors, window, cx));
             let pose = (shift, self.pose.fade);
             tip.paint(origin, frame, pose, &colors, window, cx);
@@ -312,20 +372,11 @@ impl Painting {
             .map(|(day, top)| (frame.x(day), *top))
             .collect();
         let at = |(x, y): (f32, f32)| origin + point(px(x), px(y));
-        let stroke = look(SESSIONS).stroke;
-        if points.len() > 1 {
-            let mut path = PathBuilder::stroke(px(2.0));
-            path.move_to(at(points[0]));
-            let bends = bends(&points, 0.2, frame);
-            for (ix, pair) in points.windows(2).enumerate() {
-                path.cubic_bezier_to(at(pair[1]), at(bends[ix].1), at(bends[ix + 1].0));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, stroke);
-            }
-        }
+        let stroke = look(LINE).stroke;
+        let place = (origin, frame);
+        curve(&points, self.kind.tension(), 2.0, place, stroke, window);
         for (day, center) in points.into_iter().enumerate() {
-            let tint = self.pose.tint((SESSIONS, day));
+            let tint = self.pose.tint((LINE, day));
             // 半徑 4 加上線寬 2 的一半；滑過時線寬變成 1。
             let radius = 5.0 - tint * 0.5;
             let area = Bounds {
@@ -342,32 +393,65 @@ impl Painting {
             ));
         }
     }
-}
 
-/// `splineCurve`：每個點前後的控制點，限制在繪圖區內。
-fn bends(points: &[(f32, f32)], tension: f32, frame: &Frame) -> Vec<((f32, f32), (f32, f32))> {
-    let limit = |(x, y): (f32, f32)| {
-        (
-            x.clamp(frame.left, frame.right),
-            y.clamp(frame.top, frame.bottom),
-        )
-    };
-    let far = |a: (f32, f32), b: (f32, f32)| (a.0 - b.0).hypot(a.1 - b.1);
-    (0..points.len())
-        .map(|ix| {
-            let now = points[ix];
-            let before = points[ix.saturating_sub(1)];
-            let after = points[(ix + 1).min(points.len() - 1)];
-            let (back, ahead) = (far(before, now), far(now, after));
-            let all = (back + ahead).max(f32::EPSILON);
-            let (dx, dy) = (after.0 - before.0, after.1 - before.1);
-            let (a, b) = (tension * back / all, tension * ahead / all);
-            (
-                limit((now.0 - a * dx, now.1 - a * dy)),
-                limit((now.0 + b * dx, now.1 + b * dy)),
-            )
-        })
-        .collect()
+    /// 長條上方的費用，外圍描邊才不會被折線蓋住。
+    fn costs(
+        &self,
+        origin: Point<Pixels>,
+        frame: &Frame,
+        now: &Tops,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let bars: Vec<_> = [TOTAL, CACHE]
+            .into_iter()
+            .filter(|&series| !self.hidden[series])
+            .collect();
+        if bars.is_empty() || self.data.costs.is_empty() {
+            return;
+        }
+        let colors = palette(cx);
+        let turned = frame.slot() < labels::TURN_BELOW;
+        let size = if turned { 9.0 } else { 10.0 };
+        let text = Type::mono(size, FontWeight::SEMIBOLD, colors.chart_cost);
+        let items: Vec<_> = (self.data.costs.iter().enumerate())
+            .map(|(ix, cost)| labels::Item {
+                x: frame.x(ix),
+                top: bars
+                    .iter()
+                    .map(|&bar| now[bar][ix])
+                    .fold(f32::MAX, f32::min),
+                dot: (!self.hidden[LINE]).then(|| now[LINE][ix]),
+                width: text.width(cost, window, cx),
+            })
+            .collect();
+        let area = labels::Area {
+            left: frame.left,
+            right: frame.right,
+            top: frame.top,
+            bottom: frame.bottom,
+        };
+        let places = labels::place(&items, &area, turned, size + 2.0);
+        let turn = if turned {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
+        let bounds = frame.plot(origin);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (cost, place) in self.data.costs.iter().zip(places) {
+                let Some((x, y)) = place else { continue };
+                let at = origin + point(px(x), px(y));
+                let halo = text.color(colors.tag);
+                halo.paint_halo(cost, at, turn, 3.5, window, cx);
+                if turned {
+                    text.paint_turned(cost, at, turn, window, cx);
+                } else {
+                    text.paint(cost, at, Align::Center, window, cx);
+                }
+            }
+        });
+    }
 }
 
 impl Render for Trend {
@@ -379,7 +463,9 @@ impl Render for Trend {
             .filter(|&series| !hidden[series])
             .flat_map(|series| data.series[series].iter().copied())
             .max();
-        let tokens = Scale::nice(highest.unwrap_or(0) as f64);
+        // 會話圖的上方要留空間給費用。
+        let roomy = if self.kind.is_days() { 1.0 } else { 1.275 };
+        let tokens = Scale::nice(highest.unwrap_or(0) as f64 * roomy);
         let left = Side {
             ticks: tokens
                 .ticks
@@ -392,9 +478,10 @@ impl Render for Trend {
             .map(|series| {
                 let look = look(series);
                 Item {
-                    name: name(series, cx).into(),
+                    name: self.kind.name(series, cx).into(),
                     fill: look.fill,
                     stroke: look.stroke,
+                    edge: if series == LINE { 2.0 } else { 1.5 },
                     shown: !hidden[series],
                 }
             })
@@ -408,23 +495,14 @@ impl Render for Trend {
             .ok();
         };
         let height = self.legend.clone();
-        let legend = legend(
-            "trend",
-            items,
-            (40.0, 1.5),
-            height,
-            Rc::new(toggle),
-            window,
-            cx,
-        );
+        let legend = legend("trend", items, 40.0, height, Rc::new(toggle), window, cx);
         let spoken: SharedString = match self.pointer.now() {
-            Some(mark) => {
-                let tip = data.tip(mark, point(0.0, 0.0), cx);
-                format!("{} · {}", tip.title, tip.rows[0].text).into()
-            }
+            Some(mark) => data.tip(self.kind, mark, point(0.0, 0.0), cx).spoken(),
             None => "".into(),
         };
+        let kind = self.kind;
         let painting = Painting {
+            kind,
             data,
             hidden,
             pose: self.pointer.pose(window, cx),
@@ -433,20 +511,30 @@ impl Render for Trend {
             drawn: self.drawn.clone(),
             tokens,
             left,
-            right_title: t(k::COL_SESSIONS_COUNT, cx).into(),
+            right_title: if kind.is_days() {
+                t(k::COL_SESSIONS_COUNT, cx).into()
+            } else {
+                t(k::COL_TURNS, cx).into()
+            },
         };
+        let (id, name) = if kind.is_days() {
+            ("monthly-trend", k::CHART_MONTHLY_TITLE)
+        } else {
+            ("session-trend", k::CHART_TREND_ARIA)
+        };
+        let (above, after) = kind.padding();
         let (top, slot) = (self.legend.clone(), self.frame.clone());
         let accent = palette(cx).accent;
         div()
-            .id("monthly-trend")
+            .id(id)
             .test_support()
             .role(Role::Figure)
-            .aria_label(t(k::CHART_MONTHLY_TITLE, cx))
+            .aria_label(t(name, cx))
             .key_context(CONTEXT)
             .track_focus(&self.focus)
             .tab_index(0)
             .relative()
-            .h(px(HEIGHT))
+            .h(px(kind.height()))
             .rounded(px(6.0))
             .focus_visible(|style| style.bg(accent.alpha(0.06)))
             .when(self.pointer.now().is_some(), |chart| chart.cursor_pointer())
@@ -469,7 +557,7 @@ impl Render for Trend {
             .on_action(cx.listener(|this, _: &Earlier, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Later, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Reset, _, cx| this.point_to(None, cx)))
-            .child(legend)
+            .child(div().pt(px(above)).pr(px(after)).child(legend))
             .child(
                 canvas(
                     move |area, window, cx| {
@@ -491,7 +579,7 @@ impl Render for Trend {
                     .size(px(1.0))
                     .overflow_hidden()
                     .opacity(0.0)
-                    .child(LiveRegion::new("monthly-trend-selection", spoken)),
+                    .child(LiveRegion::new((id, 0usize), spoken)),
             )
     }
 }

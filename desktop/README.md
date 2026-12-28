@@ -1,10 +1,11 @@
 # 原生面板
 
-Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gpui-kit) 製作。外觀照原作者的網頁製作。目前完成外框與月報；每日、年度、區間、對話內容、搜尋、匯入匯出、費用標準與教學還沒做，點了會顯示提示。還不能取代看板，也沒有隨版本發布。
+Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gpui-kit) 製作。外觀照原作者的網頁製作。目前完成外框、日報與月報；年度、區間、對話內容、全域搜尋、匯入匯出、費用標準與教學還沒做，點了會顯示提示。還不能取代看板，也沒有隨版本發布。
 
 - 直接呼叫後端函式庫，不開任何連接埠。
 - 只用唯讀連線讀資料庫，不收集也不修改資料，可以和看板同時執行。
-- 主題、語言、側欄與選取的 Agent 存在資料庫旁的 `panel.json`。
+- 主題、語言、選取的 Agent、報表與圖表的選項存在資料庫旁的 `panel.json`。
+- 日報以 UTC 切日，時間用這台電腦的時區顯示，和看板相同。
 
 ## 執行
 
@@ -25,12 +26,16 @@ cargo test
 DB=<資料庫> SHOTS=<輸出資料夾> cargo test --release --test shots
 # 只拍名稱符合的畫面
 ONLY=page-dark,menu DB=<資料庫> SHOTS=<輸出資料夾> cargo test --release --test shots
+# 自己指定操作步驟
+SCENE="demo light 1440x900 click:140,455 press:left" DB=<資料庫> SHOTS=<輸出資料夾> cargo test --release --test shots
 ```
 
 ## 規則
 
 - 顏色與尺寸以原版網頁實際量到的值為準，不是 `DESIGN.md`，兩者不同。
 - 表格與圖表的版面規則在 `panel/table.rs` 和 `chart/frame.rs`，測試用原版量到的數值核對。
+- K 線、會話階層與費用文字的規則在 `calc/`，要和 `static/chart-utils.js`、`static/session-utils.js` 一起改。
+- 會話表格只畫看得到的列。一天可能有數百個會話，全部畫出來會很慢。
 - 記錄檔裡的文字都不可信。顯示前要去掉控制字元並限制長度。
 - 所有文字放在 `locales/*.json`。五種語言缺一個，或 `{佔位符}` 不同，就無法建置。
 - 數字的寫法以 `calc/format.rs` 為準，和看板相同。

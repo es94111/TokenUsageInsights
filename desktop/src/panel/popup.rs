@@ -1,10 +1,11 @@
-//! 更多選單，以及月份、電腦、語言的下拉清單。
+//! 更多選單、月曆，以及月份、電腦、語言等下拉清單。
 
 use super::{GUTTER, MARGIN, Panel, header, scrollbar};
 use crate::{
     agents,
     i18n::{self, Key, Lang, k, t},
-    report::Query,
+    report::{Period, Query},
+    settings::EVERY,
     theme::{Palette, mix, palette},
     ui::{self, Hot, icon, label},
 };
@@ -12,13 +13,16 @@ use gpui_kit::{
     AnyElement, App, Context, Div, FocusHandle, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, Role, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, actions,
-    base::ObservedElement, deferred, div, prelude::FluentBuilder as _, px,
+    base::ObservedElement, component::calendar::Calendar, deferred, div,
+    prelude::FluentBuilder as _, px,
 };
 use token_usage_insights::sync::DeviceScope;
 
 actions!(popup, [Previous, Next, First, Last, Confirm, Close]);
 
 pub const CONTEXT: &str = "Popup";
+/// 月曆有自己的方向鍵，只需要能關閉。
+pub const DATES: &str = "Dates";
 const REPOSITORY: &str = "https://github.com/doggy8088/TokenUsageInsights";
 
 pub(super) struct Popup {
@@ -34,9 +38,18 @@ pub(super) struct Popup {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Which {
     Menu,
+    Date,
     Month,
     Device,
     Language,
+    /// 會話表格的工作目錄。
+    Folder,
+    /// 自動刷新的間隔。
+    Every,
+}
+
+impl Which {
+    pub const COUNT: usize = 7;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -74,7 +87,12 @@ impl Panel {
             Some(popup) => popup.before,
             None => window.focused(cx),
         };
-        let focus = cx.focus_handle();
+        let focus = if kind == Which::Date {
+            self.prepare_calendar(window, cx);
+            self.day.calendar.read(cx).focus_handle.clone()
+        } else {
+            cx.focus_handle()
+        };
         focus.focus(window, cx);
         let active = self.choices(kind, cx).iter().position(|choice| choice.1);
         let scroll = ScrollHandle::new();
@@ -111,11 +129,12 @@ impl Panel {
         let mut months = self
             .page
             .as_ref()
-            .map_or(Vec::new(), |page| page.months.clone());
-        if let Some(month) = &self.wanted.month
-            && !months.contains(month)
+            .filter(|page| !page.query.period.is_day())
+            .map_or(Vec::new(), |page| page.known.clone());
+        if let Some(month) = self.wanted.period.text()
+            && !months.contains(&month)
         {
-            months.push(month.clone());
+            months.push(month);
             months.sort_by(|a, b| b.cmp(a));
         }
         months
@@ -142,12 +161,28 @@ impl Panel {
 
     fn choices(&self, kind: Which, cx: &App) -> Vec<(SharedString, bool)> {
         match kind {
-            Which::Menu => Vec::new(),
+            Which::Menu | Which::Date => Vec::new(),
+            Which::Folder => {
+                let all = t(k::SESSION_CWD_FILTER_ALL, cx).into();
+                let chosen = &self.day.folder;
+                std::iter::once((all, chosen.is_none()))
+                    .chain(self.day.folders.iter().map(|(id, name)| {
+                        let name = ui::one_line(name);
+                        (name.into(), chosen.as_ref() == Some(id))
+                    }))
+                    .collect()
+            }
+            Which::Every => EVERY
+                .map(|every| {
+                    let name = format!("{every} {}", t(k::SECONDS, cx));
+                    (name.into(), every == self.settings.every)
+                })
+                .into(),
             Which::Month => self
                 .months()
                 .into_iter()
                 .map(|month| {
-                    let chosen = self.wanted.month.as_ref() == Some(&month);
+                    let chosen = self.wanted.period.text().as_ref() == Some(&month);
                     (month.into(), chosen)
                 })
                 .collect(),
@@ -184,7 +219,20 @@ impl Panel {
                 let month = self.months().get(ix).cloned();
                 self.close(window, cx);
                 if let Some(month) = month {
-                    self.show_month(month, cx);
+                    self.show_period(Period::Month(Some(month)), cx);
+                }
+            }
+            Which::Date => {}
+            Which::Folder => {
+                let folder = ix.checked_sub(1).and_then(|ix| self.day.folders.get(ix));
+                let folder = folder.map(|(id, _)| id.clone());
+                self.close(window, cx);
+                self.choose_folder(folder, cx);
+            }
+            Which::Every => {
+                self.close(window, cx);
+                if let Some(every) = EVERY.get(ix) {
+                    self.set_every(*every, cx);
                 }
             }
             Which::Device => {
@@ -252,9 +300,10 @@ impl Panel {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close(window, cx)),
             );
+        let dates = popup.kind == Which::Date;
         let keys = div()
-            .key_context(CONTEXT)
-            .track_focus(&popup.focus)
+            .key_context(if dates { DATES } else { CONTEXT })
+            .when(!dates, |keys| keys.track_focus(&popup.focus))
             .on_action(cx.listener(|this, _: &Previous, _, cx| this.step_popup(-1, cx)))
             .on_action(cx.listener(|this, _: &Next, _, cx| this.step_popup(1, cx)))
             .on_action(cx.listener(|this, _: &First, _, cx| this.jump_popup(false, cx)))
@@ -283,24 +332,50 @@ impl Panel {
                     .into_any_element(),
             );
         }
-        let place = match popup.kind {
-            Which::Menu => None,
-            Which::Month => Some(self.month_box.get()),
-            Which::Device => Some(self.device_box.get()),
-            Which::Language => Some(self.language_box.get()),
-        };
+        let place = (popup.kind != Which::Menu).then(|| self.boxes[popup.kind as usize].get());
         if let Some(place) = place {
             let room = f32::from(window.viewport_size().height);
             let origin = place.origin;
             let below = f32::from(origin.y + place.size.height) + 4.0;
-            let list = self.list(popup, (room - below - 12.0).clamp(80.0, 330.0), window, cx);
-            panels.push(
-                list.absolute()
-                    .top(px(below - self.strip(window)))
+            let strip = self.strip(window);
+            if dates {
+                // 高度固定，下方放不下時往上移。
+                let top = below.min(room - 330.0).max(strip);
+                let sheet = floating(&palette(cx)).child(
+                    Calendar::new(&self.day.calendar)
+                        .border_0()
+                        .w(place.size.width - px(2.0)),
+                );
+                panels.push(
+                    sheet
+                        .absolute()
+                        .top(px(top - strip))
+                        .left(origin.x)
+                        .into_any_element(),
+                );
+            } else {
+                // 下方空間比較小時改成往上展開。
+                let above = f32::from(origin.y) - strip - 4.0;
+                let under = room - below;
+                let up = under < 200.0 && above > under;
+                let height = if up { above } else { under };
+                let list = self.list(popup, (height - 12.0).clamp(80.0, 330.0), window, cx);
+                // 路徑很長時清單可以比欄位寬，否則每一項看起來都一樣。
+                let screen = f32::from(window.viewport_size().width);
+                let most = screen - f32::from(origin.x) - 24.0;
+                let least = f32::from(place.size.width).max(96.0);
+                let wide = self.widest_choice(popup.kind, window, cx);
+                let list = list
+                    .absolute()
                     .left(origin.x)
-                    .w(place.size.width.max(px(140.0)))
-                    .into_any_element(),
-            );
+                    .w(px(wide.min(most).max(least)));
+                panels.push(if up {
+                    let bottom = room - f32::from(origin.y) + 4.0;
+                    list.bottom(px(bottom)).into_any_element()
+                } else {
+                    list.top(px(below - strip)).into_any_element()
+                });
+            }
         }
         vec![
             deferred(
@@ -315,9 +390,18 @@ impl Panel {
         ]
     }
 
+    /// 最長的選項需要的寬度，包含左右內距與勾選記號。
+    fn widest_choice(&self, kind: Which, window: &Window, cx: &App) -> f32 {
+        let text = |text| label(text, 13.44, ui::MEDIUM, palette(cx).text);
+        let choices = self.choices(kind, cx).into_iter();
+        let widths = choices.map(|(name, _)| text(name).width(window, cx));
+        widths.fold(0.0, f32::max) + 64.0
+    }
+
     fn list(&self, popup: &Popup, height: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
-        let choices = self.choices(popup.kind, cx);
+        let kind = popup.kind;
+        let choices = self.choices(kind, cx);
         let active = popup.active;
         let rows: Vec<_> = choices
             .into_iter()
@@ -328,6 +412,9 @@ impl Panel {
                 let tint = mix(colors.text, colors.accent, lit);
                 hot.watch(ui::row())
                     .role(Role::ListBoxOption)
+                    .when(kind == Which::Folder, |row| {
+                        row.tooltip(ui::hint(text.clone()))
+                    })
                     .aria_label(text.clone())
                     .aria_selected(chosen)
                     .cursor_pointer()
@@ -454,7 +541,7 @@ impl Panel {
             None => t(k::LANGUAGE_AUTO, cx).into(),
         };
         let hot = Hot::new("language", 180, window, cx);
-        let place = self.language_box.clone();
+        let place = self.boxes[Which::Language as usize].clone();
         ui::row()
             .h(px(44.0))
             .px(px(10.0))

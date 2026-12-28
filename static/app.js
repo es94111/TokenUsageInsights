@@ -8,7 +8,7 @@ import {
   formatChartCostLabel,
   getChartDataPointX,
   layoutSessionTrendCostLabels,
-} from './chart-utils.js?v=17';
+} from './chart-utils.js?v=18';
 import {
   ALL_DEVICES,
   deviceUsageRows,
@@ -4602,6 +4602,7 @@ function summarizeDailySessions(sessions) {
     total_duration_ms: sum('duration_ms'),
     total_requests: sum('total_requests'),
     total_cost_usd: sum('cost_usd'),
+    estimated_cost_usd: sum('estimated_cost_usd'),
     unpriced_tokens: sum('unpriced_tokens'),
   };
 }

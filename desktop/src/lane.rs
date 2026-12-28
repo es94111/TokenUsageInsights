@@ -15,11 +15,15 @@ use token_usage_insights::reader::{Cancel, Connection, Reader};
 type Job = Box<dyn FnOnce(&Result<Reader, String>) + Send>;
 
 /// 一條執行緒與它自己的唯讀連線，依序執行查詢。
-pub struct Lane(mpsc::Sender<Job>);
+pub struct Lane {
+    jobs: mpsc::Sender<Job>,
+    database: PathBuf,
+}
 
 impl Lane {
     pub fn new(name: &str, database: PathBuf) -> Self {
         let (jobs, queue) = mpsc::channel::<Job>();
+        let path = database.clone();
         std::thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
@@ -27,19 +31,32 @@ impl Lane {
                 for job in queue {
                     // 第一次啟動時資料庫可能還沒建立，之後的查詢要再試一次。
                     if reader.is_err() {
-                        reader = Reader::open(&database);
+                        reader = Reader::open(&path);
                     }
                     // 一份報表出錯不可以讓後面的查詢都停擺。
                     let _ = catch_unwind(AssertUnwindSafe(|| job(&reader)));
                 }
             })
             .expect("無法建立讀取執行緒");
-        Self(jobs)
+        Self { jobs, database }
+    }
+
+    /// 讀同一個資料庫的另一條執行緒，給很慢的工作用，不讓報表等它。
+    pub fn beside(&self, name: &str) -> Self {
+        Self::new(name, self.database.clone())
     }
 
     pub fn read<T: Send + 'static>(
         &self,
         query: impl FnOnce(&Connection) -> Result<T, String> + Send + 'static,
+    ) -> Pending<T> {
+        self.read_until(move |conn, _| query(conn))
+    }
+
+    /// SQLite 的查詢會自動停止；其他很慢的步驟要自己檢查 [`Cancel`]。
+    pub fn read_until<T: Send + 'static>(
+        &self,
+        query: impl FnOnce(&Connection, &Cancel) -> Result<T, String> + Send + 'static,
     ) -> Pending<T> {
         let (reply, result) = oneshot::channel();
         let cancel = Cancel::default();
@@ -49,14 +66,14 @@ impl Lane {
                 return;
             }
             let answer = match reader {
-                Ok(reader) => reader.read(&seen, query),
+                Ok(reader) => reader.read(&seen, |conn| query(conn, &seen)),
                 Err(error) => Some(Err(error.clone())),
             };
             if let Some(answer) = answer {
                 let _ = reply.send(answer);
             }
         });
-        let _ = self.0.send(job);
+        let _ = self.jobs.send(job);
         Pending { cancel, result }
     }
 }

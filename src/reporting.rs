@@ -550,7 +550,7 @@ fn record_usage(
     assistant: &str,
     entry: &UsageEntry,
     tokens: &TokenStats,
-) {
+) -> UsageAggregation {
     let model = entry_model(entry);
     let model_label = model.unwrap_or("Unknown Model");
     let mut usage = UsageAggregation::default();
@@ -591,6 +591,7 @@ fn record_usage(
     }
 
     result.add(model_label, &usage);
+    usage
 }
 
 /// 扣掉先前的累計值。任何一項變少都代表重新計數，回傳 `None`。
@@ -657,6 +658,16 @@ pub(crate) fn summarize_session_usage<E: Borrow<UsageEntry>>(
     assistant: &str,
     entries: &[E],
 ) -> SessionUsageAggregation {
+    summarize_each_usage(pricing, assistant, entries, |_, _, _| {})
+}
+
+/// 同 [`summarize_session_usage`]，另外把每一列實際計入的用量與費用交給 `each`。
+pub(crate) fn summarize_each_usage<E: Borrow<UsageEntry>>(
+    pricing: &Pricing,
+    assistant: &str,
+    entries: &[E],
+    mut each: impl FnMut(usize, &TokenStats, &UsageAggregation),
+) -> SessionUsageAggregation {
     let entries: Vec<&UsageEntry> = entries.iter().map(Borrow::borrow).collect();
     let increments = usage_increments(&entries);
     let mut result = SessionUsageAggregation {
@@ -665,7 +676,8 @@ pub(crate) fn summarize_session_usage<E: Borrow<UsageEntry>>(
     };
     for (index, tokens) in &increments {
         if has_usage(tokens) {
-            record_usage(&mut result, pricing, assistant, entries[*index], tokens);
+            let usage = record_usage(&mut result, pricing, assistant, entries[*index], tokens);
+            each(*index, tokens, &usage);
         }
     }
     result.display_model = latest_usage_entry(increments.iter().map(|(index, _)| entries[*index]))

@@ -307,7 +307,10 @@ export function aggregateDailyTokenCandles(
     bucket.output += parts.output;
     bucket.cache += parts.cache;
     bucket.total += parts.total;
-    bucket.cost += parts.total * (sessionCostPerToken.get(sessionIdentityKey(entry)) || 0);
+    // 後端已依每一列當時的價格算好；舊版 API 沒有這個值時才平均分攤。
+    bucket.cost += Number.isFinite(entry.cost_usd)
+      ? entry.cost_usd
+      : parts.total * (sessionCostPerToken.get(sessionIdentityKey(entry)) || 0);
   });
 
   let cumulative = 0;

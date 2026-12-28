@@ -125,6 +125,8 @@ pub struct SessionSummary {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     /// 找不到官方價格的用量，沒有計入 `cost_usd`。
     pub unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
@@ -136,8 +138,12 @@ pub struct SessionSummary {
 #[derive(Serialize)]
 pub struct RawUsageEntry {
     pub assistant_type: String,
+    /// `delta_tokens` 是這一列實際計入的用量，加總等於會話的總量；沒有計入的列是 0。
     #[serde(flatten)]
     pub entry: UsageEntry,
+    /// 這一列依當時價格計算的費用。
+    pub cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 #[derive(Serialize)]

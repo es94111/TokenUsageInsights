@@ -1,14 +1,21 @@
 //! 面板的外框：目前看什麼、讀取資料、快捷鍵、選單與通知。
 
+mod cards;
+mod daily;
 mod header;
+mod live;
 mod models;
 mod monthly;
+mod notice;
 pub mod popup;
+mod sessions;
+mod share;
 mod sidebar;
 mod table;
 
 use crate::{
     agents,
+    calc::time,
     chart::{
         OnPick,
         stacked::{Agent, Metric, Stacked},
@@ -16,7 +23,7 @@ use crate::{
     },
     i18n::{self, Lang, k, t},
     lane::Lane,
-    report::{self, Page, Query, is_all},
+    report::{self, Body, Page, Period, Query, is_all},
     settings::{Settings, Store},
     theme::{self, palette},
     ui::{self, icon, label, mono, quart},
@@ -40,10 +47,7 @@ use popup::Popup;
 use std::{rc::Rc, sync::Arc, time::Duration};
 use token_usage_insights::{reader::Connection, sync::DeviceScope};
 
-actions!(
-    panel,
-    [OlderMonth, NewerMonth, Reload, ToggleSidebar, Search]
-);
+actions!(panel, [Older, Newer, Reload, ToggleSidebar, Search]);
 
 pub const CONTEXT: &str = "Panel";
 const SIDEBAR: f32 = 292.0;
@@ -61,6 +65,7 @@ type Click = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Info,
+    Done,
     Error,
 }
 
@@ -86,17 +91,18 @@ pub struct Panel {
     quiet: bool,
     stacked: Option<Entity<Stacked>>,
     trend: Entity<Trend>,
-    daily: monthly::Sort,
+    days: monthly::Sort,
+    day: daily::Day,
+    live: live::Live,
     models: models::Drill,
     popup: Option<Popup>,
     toasts: Vec<Toast>,
     toast_count: usize,
     scroll: ScrollHandle,
     side_scroll: ScrollHandle,
-    table_scroll: [ScrollHandle; 4],
-    month_box: ui::Place,
-    device_box: ui::Place,
-    language_box: ui::Place,
+    table_scroll: [ScrollHandle; 5],
+    /// 下拉清單要貼著的欄位，順序是 [`popup::Which`]。
+    boxes: [ui::Place; popup::Which::COUNT],
     focus: FocusHandle,
     /// 有紅黃綠按鈕的視窗才需要上方那一條。
     title_bar: bool,
@@ -119,12 +125,21 @@ impl Panel {
         focus.focus(window, cx);
         let settings = store.load();
         let open = Self::opener(cx);
+        let period = if settings.monthly {
+            Period::Month(None)
+        } else if settings.live {
+            Period::Day(Some(time::today()))
+        } else {
+            Period::Day(None)
+        };
+        let day = daily::Day::new(&lane, &settings, window, cx);
+        let live = settings.live && !settings.monthly;
         let mut this = Self {
             lane,
             load,
             wanted: Query {
                 agent: settings.agent.clone(),
-                month: None,
+                period,
                 device: DeviceScope::All,
             },
             store,
@@ -134,8 +149,10 @@ impl Panel {
             query: None,
             quiet: false,
             stacked: None,
-            trend: cx.new(|cx| Trend::new(open, cx)),
-            daily: monthly::Sort::default(),
+            trend: cx.new(|cx| Trend::new(trend::Kind::Days, open, cx)),
+            days: monthly::Sort::default(),
+            day,
+            live: live::Live::default(),
             models: models::Drill::default(),
             popup: None,
             toasts: Vec::new(),
@@ -143,14 +160,15 @@ impl Panel {
             scroll: ScrollHandle::new(),
             side_scroll: ScrollHandle::new(),
             table_scroll: Default::default(),
-            month_box: Default::default(),
-            device_box: Default::default(),
-            language_box: Default::default(),
+            boxes: Default::default(),
             focus,
             title_bar: false,
             _language: i18n::observe(cx, |_, cx| cx.notify()),
         };
         this.fetch(cx);
+        if live {
+            this.start_live(cx);
+        }
         this
     }
 
@@ -160,12 +178,28 @@ impl Panel {
         self
     }
 
-    /// 點圖表的某一天要開啟那天的日報。
+    /// 點月報圖表的某一天要開啟那天的日報。
     fn opener(cx: &mut Context<Self>) -> OnPick {
         let panel = cx.entity().downgrade();
-        Rc::new(move |_, _, cx| {
-            panel.update(cx, |panel, cx| panel.not_ready(cx)).ok();
+        Rc::new(move |ix, _, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    let report = panel.page.as_ref().and_then(Page::month);
+                    let day = report.and_then(|report| report.daily_breakdown.get(ix));
+                    if let Some(date) = day.map(|day| day.date.clone()) {
+                        panel.open_day(&date, cx);
+                    }
+                })
+                .ok();
         })
+    }
+
+    /// 從月報或模型明細點進某一天。
+    fn open_day(&mut self, date: &str, cx: &mut Context<Self>) {
+        if let Some(day) = time::date(date) {
+            self.scroll.set_offset(Default::default());
+            self.show_period(Period::Day(Some(day)), cx);
+        }
     }
 
     pub fn is_loading(&self) -> bool {
@@ -199,14 +233,19 @@ impl Panel {
         match result {
             Ok(page) => {
                 let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
+                let same_day = (self.page.as_ref()).is_some_and(|old| {
+                    old.query.period == page.query.period && old.query.agent == page.query.agent
+                });
                 self.wanted = page.query.clone();
                 self.error = None;
                 self.page = Some(page);
+                self.day_loaded(same_day, cx);
                 self.rebuild_charts(cx);
                 self.refresh_sessions(same, cx);
             }
             Err(error) => {
-                let text = format!("{}: {error}", t(k::MONTHLY_LOAD_FAILED, cx));
+                self.live.finished(false);
+                let text = format!("{}: {error}", t(self.failure(), cx));
                 match &self.page {
                     // 退回還看得到的那一份，標題才不會配上別的月份的內容。
                     Some(page) => {
@@ -220,18 +259,33 @@ impl Panel {
         cx.notify();
     }
 
-    fn step(&mut self, by: i32, cx: &mut Context<Self>) {
-        let month = self.wanted.month.as_deref();
-        if let Some(month) = month.and_then(|month| report::shift(month, by)) {
-            self.show_month(month, cx);
+    /// 讀取失敗時的說法。
+    fn failure(&self) -> i18n::Key {
+        if self.wanted.period.is_day() {
+            k::LOAD_FAILED
+        } else {
+            k::MONTHLY_LOAD_FAILED
         }
     }
 
-    fn show_month(&mut self, month: String, cx: &mut Context<Self>) {
-        let month = Some(month);
+    fn step(&mut self, by: i32, cx: &mut Context<Self>) {
+        // 自動刷新時固定看今天。
+        if let Some(period) = self.wanted.period.shift(by).filter(|_| !self.live.is_on()) {
+            self.show_period(period, cx);
+        }
+    }
+
+    fn show_period(&mut self, period: Period, cx: &mut Context<Self>) {
+        let monthly = !period.is_day();
+        if monthly {
+            self.stop_live(cx);
+        }
+        if self.settings.monthly != monthly {
+            self.save(|settings| settings.monthly = monthly);
+        }
         self.show(
             Query {
-                month,
+                period,
                 ..self.wanted.clone()
             },
             cx,
@@ -289,7 +343,7 @@ impl Panel {
 
     fn rebuild_charts(&mut self, cx: &mut Context<Self>) {
         self.rebuild_stacked(cx);
-        let report = self.page.as_ref().and_then(|page| page.report.as_ref());
+        let report = self.page.as_ref().and_then(Page::month);
         let Some(report) = report else { return };
         let days = &report.daily_breakdown;
         let data = trend::Data {
@@ -299,6 +353,7 @@ impl Panel {
                 days.iter().map(|day| day.total_cache_read_tokens).collect(),
                 days.iter().map(|day| day.sessions_count as u64).collect(),
             ],
+            costs: Vec::new(),
         };
         self.trend.update(cx, |trend, cx| trend.show(data, cx));
     }
@@ -306,7 +361,7 @@ impl Panel {
     fn rebuild_stacked(&mut self, cx: &mut Context<Self>) {
         let metric = self.settings.metric();
         let page = self.page.as_ref().filter(|page| is_all(&page.query.agent));
-        let report = page.and_then(|page| page.report.as_ref());
+        let report = page.and_then(Page::month);
         let data = report.map(|report| {
             let days = &report.daily_breakdown;
             let agents = report.agent_breakdown.keys().map(|id| Agent {
@@ -384,8 +439,10 @@ impl Panel {
                 None => div(),
             };
         };
-        match &page.report {
-            Some(report) => self.monthly(page, report, self.room(sidebar, window), window, cx),
+        let room = self.room(sidebar, window);
+        match &page.body {
+            Some(Body::Day(report)) => self.daily(page, report, room, window, cx),
+            Some(Body::Month(report)) => self.monthly(page, report, room, window, cx),
             None => self.no_data(page, window, cx),
         }
     }
@@ -417,6 +474,7 @@ impl Panel {
             let shift = (1.0 - shown) * if toast.leaving { -20.0 } else { 20.0 };
             let (tag, color) = match toast.kind {
                 Kind::Info => ("INFO", colors.accent),
+                Kind::Done => ("OK", colors.green),
                 Kind::Error => ("ERR", colors.red),
             };
             ui::row()
@@ -577,6 +635,7 @@ fn scrollbar(
 
 impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.day.prepare(window, cx);
         let colors = palette(cx);
         let goal = if self.settings.collapsed {
             0.0
@@ -640,8 +699,8 @@ impl Render for Panel {
             .size_full()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
-            .on_action(cx.listener(|this, _: &OlderMonth, _, cx| this.step(-1, cx)))
-            .on_action(cx.listener(|this, _: &NewerMonth, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &Older, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &Newer, _, cx| this.step(1, cx)))
             .on_action(cx.listener(|this, _: &Reload, _, cx| this.fetch(cx)))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .on_action(cx.listener(|this, _: &Search, _, cx| this.not_ready(cx)))

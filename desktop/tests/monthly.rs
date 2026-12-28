@@ -44,6 +44,13 @@ impl Database {
         }
         Self(path)
     }
+
+    /// 開啟時先看月報的設定。
+    fn store(&self) -> Store {
+        let store = Store(Some(self.0.with_extension("json")));
+        store.save(&english());
+        store
+    }
 }
 
 impl Drop for Database {
@@ -51,6 +58,7 @@ impl Drop for Database {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", self.0.display()));
         }
+        let _ = std::fs::remove_file(self.0.with_extension("json"));
     }
 }
 
@@ -90,6 +98,7 @@ fn label(window: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> 
 fn english() -> Settings {
     Settings {
         language: Some("en".into()),
+        monthly: true,
         ..Settings::default()
     }
 }
@@ -154,9 +163,9 @@ fn click_row(window: AnyWindowHandle, id: (&'static str, usize), cx: &mut TestAp
 async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut TestAppContext) {
     let database = Database::new("months");
     let load = Arc::new(report::load);
-    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
 
-    assert_eq!(label(window, "month", cx), "2026-12");
+    assert_eq!(label(window, "period", cx), "2026-12");
     assert!(label(window, "card-total", cx).contains("800k"));
     // gpt-5.5 $5 × 0.2 + Opus 5.6 $4 × 0.1；沒有官方價格的 50 萬 Token 另外標示。
     let cost = label(window, "card-cost", cx);
@@ -167,7 +176,7 @@ async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut Test
 
     press(window, "secondary-[", cx);
     settle(cx, |cx| is_ready(&view, cx));
-    assert_eq!(label(window, "month", cx), "2026-11");
+    assert_eq!(label(window, "period", cx), "2026-11");
     assert!(label(window, "card-cost", cx).contains("$0.50"));
 
     // 和原版一樣可以翻到沒有資料的月份，畫面會說明而不是留著舊數字。
@@ -175,7 +184,7 @@ async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut Test
         click(window, "newer", cx);
         settle(cx, |cx| is_ready(&view, cx));
     }
-    assert_eq!(label(window, "month", cx), "2027-01");
+    assert_eq!(label(window, "period", cx), "2027-01");
     assert!(label(window, "notice", cx).contains("2027-01"));
     assert!(!has(window, "card-total", cx));
 }
@@ -183,8 +192,8 @@ async fn the_report_shows_backend_numbers_and_moves_between_months(cx: &mut Test
 #[gpui_kit::test]
 async fn an_agent_is_remembered_and_hides_the_combined_sections(cx: &mut TestAppContext) {
     let database = Database::new("agent");
-    let file = database.0.with_extension("json");
-    let store = || Store(Some(file.clone()));
+    let store = || Store(Some(database.0.with_extension("json")));
+    database.store();
     let load = Arc::new(report::load);
     let (window, view) = open(database.0.clone(), store(), load, cx).await;
     assert!(has(window, "agents", cx) && has(window, "agent-trend", cx));
@@ -199,14 +208,13 @@ async fn an_agent_is_remembered_and_hides_the_combined_sections(cx: &mut TestApp
     click(window, "agent-all", cx);
     settle(cx, |cx| is_ready(&view, cx));
     assert!(has(window, "agents", cx));
-    std::fs::remove_file(file).unwrap();
 }
 
 #[gpui_kit::test]
 async fn a_model_opens_its_sessions_and_closes_again(cx: &mut TestAppContext) {
     let database = Database::new("model");
     let load = Arc::new(report::load);
-    let (window, _) = open(database.0.clone(), Store(None), load, cx).await;
+    let (window, _) = open(database.0.clone(), database.store(), load, cx).await;
     let session = |cx: &mut TestAppContext| {
         cx.update_window(window, |_, window, cx| {
             window.render_frame(cx);
@@ -227,8 +235,8 @@ async fn a_model_opens_its_sessions_and_closes_again(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
     let database = Database::new("menu");
-    let file = database.0.with_extension("menu.json");
-    let store = || Store(Some(file.clone()));
+    let store = || Store(Some(database.0.with_extension("json")));
+    database.store();
     let load = Arc::new(report::load);
     let (window, _) = open(database.0.clone(), store(), load, cx).await;
     // 依序是側欄收合、搜尋、更多……一路按 Tab 總會走到「更多」。
@@ -259,7 +267,6 @@ async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
     assert!(!store().load().dark);
     press(window, "secondary-b", cx);
     assert!(store().load().collapsed);
-    std::fs::remove_file(file).unwrap();
 }
 
 #[gpui_kit::test]
@@ -270,20 +277,20 @@ async fn an_older_answer_never_replaces_a_newer_one(cx: &mut TestAppContext) {
     let log = asked.clone();
     // 11 月的查詢會卡住，直到使用者已經改看別的月份。
     let load = Arc::new(move |conn: &Connection, query: &Query| {
-        log.lock().unwrap().push(query.month.clone());
-        if query.month.as_deref() == Some("2026-11") {
+        log.lock().unwrap().push(query.period.text());
+        if query.period.text().as_deref() == Some("2026-11") {
             let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
         }
         report::load(conn, query)
     });
-    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
 
     press(window, "secondary-[", cx);
     settle(cx, |_| asked.lock().unwrap().len() == 2);
     press(window, "secondary-]", cx);
     go.send(()).unwrap();
     settle(cx, |cx| is_ready(&view, cx));
-    assert_eq!(label(window, "month", cx), "2026-12");
+    assert_eq!(label(window, "period", cx), "2026-12");
     assert!(label(window, "card-total", cx).contains("800k"));
     assert_eq!(asked.lock().unwrap().len(), 3);
 }
@@ -292,16 +299,16 @@ async fn an_older_answer_never_replaces_a_newer_one(cx: &mut TestAppContext) {
 async fn a_failed_reload_keeps_the_page_that_is_still_shown(cx: &mut TestAppContext) {
     let database = Database::new("failed");
     let load = Arc::new(|conn: &Connection, query: &Query| {
-        if query.month.as_deref() == Some("2026-11") {
+        if query.period.text().as_deref() == Some("2026-11") {
             return Err("disk I/O error".to_string());
         }
         report::load(conn, query)
     });
-    let (window, view) = open(database.0.clone(), Store(None), load, cx).await;
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
     press(window, "secondary-[", cx);
     settle(cx, |cx| is_ready(&view, cx));
     // 標題退回 12 月，才不會和還留著的內容對不上。
-    assert_eq!(label(window, "month", cx), "2026-12");
+    assert_eq!(label(window, "period", cx), "2026-12");
     assert!(label(window, "card-total", cx).contains("800k"));
     let toast = cx
         .update_window(window, |_, window, cx| {

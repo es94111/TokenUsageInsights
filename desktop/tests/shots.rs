@@ -1,4 +1,5 @@
 //! 不開視窗，直接畫出面板並存成圖片，用來和原版網頁的截圖對照：
+//! 時鐘固定在 2026-12-24 15:40 UTC，和原版截圖時相同。
 //! `DB=<資料庫> SHOTS=<輸出資料夾> [ONLY=<名稱的一部分>] cargo test --release --test shots`
 
 use gpui_kit::{
@@ -15,6 +16,7 @@ use std::{
 use token_panel::{
     app,
     assets::Assets,
+    calc::time::set_clock,
     lane::Lane,
     panel::Panel,
     settings::{Settings, Store},
@@ -26,11 +28,16 @@ enum Do {
     Click(f32, f32),
     Press(&'static str),
     Scroll(f32),
+    /// 在滑鼠所在的地方左右捲動。
+    Pan(f32),
+    Type(&'static str),
+    Wait(u64),
 }
 use Do::*;
 
 struct Scene {
     name: &'static str,
+    monthly: bool,
     dark: bool,
     agent: &'static str,
     language: &'static str,
@@ -41,6 +48,7 @@ struct Scene {
 const fn scene(name: &'static str, size: (f32, f32), steps: &'static [Do]) -> Scene {
     Scene {
         name,
+        monthly: true,
         dark: true,
         agent: "all",
         language: "zh-TW",
@@ -50,6 +58,76 @@ const fn scene(name: &'static str, size: (f32, f32), steps: &'static [Do]) -> Sc
 }
 
 const WIDE: (f32, f32) = (1440.0, 900.0);
+
+/// 前一天是示範資料最完整的 2026-12-23。指定 `NOW` 時改看那一天。
+fn day(name: &'static str, height: f32, more: &[Do]) -> Scene {
+    let first = if std::env::var("NOW").is_ok() {
+        Click(119.0, 502.0)
+    } else {
+        Press("secondary-[")
+    };
+    let steps = [&[first], more].concat();
+    Scene {
+        monthly: false,
+        ..scene(name, (1440.0, height), Vec::leak(steps))
+    }
+}
+
+fn days() -> Vec<Scene> {
+    let light = |scene: Scene| Scene {
+        dark: false,
+        ..scene
+    };
+    const LONG: f32 = 4060.0;
+    const TREND: Do = Click(1310.0, 783.0);
+    vec![
+        day("day-dark", LONG, &[]),
+        light(day("day-light", LONG, &[])),
+        day("day-page-dark", 900.0, &[]),
+        light(day("day-page-light", 900.0, &[])),
+        Scene {
+            agent: "codex",
+            ..day("day-codex-dark", 2100.0, &[])
+        },
+        day("day-tip-dark", LONG, &[Hover(934.0, 1030.0)]),
+        light(day("day-tip-light", LONG, &[Hover(934.0, 1030.0)])),
+        day("day-empty-tip-dark", LONG, &[Hover(618.0, 1130.0)]),
+        day("day-trend-dark", LONG, &[TREND]),
+        light(day("day-trend-light", LONG, &[TREND])),
+        day("day-trend-tip-dark", LONG, &[TREND, Hover(1060.0, 1145.0)]),
+        day("day-15min-dark", LONG, &[Click(796.0, 1263.0)]),
+        day(
+            "day-15min-start-dark",
+            LONG,
+            &[Click(796.0, 1263.0), Hover(700.0, 1100.0), Pan(-3000.0)],
+        ),
+        day("day-5min-dark", LONG, &[Click(738.0, 1263.0)]),
+        day("day-4hr-dark", LONG, &[Click(1028.0, 1263.0)]),
+        day("day-calendar-dark", 900.0, &[Click(140.0, 455.0)]),
+        light(day("day-calendar-light", 900.0, &[Click(140.0, 455.0)])),
+        day("day-live-dark", 900.0, &[Click(232.0, 564.0)]),
+        day("day-folders-dark", LONG, &[Click(860.0, 2175.0)]),
+        day("day-bottom-dark", 900.0, &[Scroll(-9000.0)]),
+        day("day-family-dark", LONG, &[Hover(1000.0, 3600.0)]),
+        day("day-models-dark", LONG, &[Click(520.0, 1476.0)]),
+        Scene {
+            language: "en",
+            ..day("day-english-dark", LONG, &[])
+        },
+        Scene {
+            size: (960.0, 4400.0),
+            ..day("day-narrow-dark", 0.0, &[])
+        },
+        Scene {
+            agent: "grok",
+            ..day("day-none-dark", 900.0, &[])
+        },
+        Scene {
+            agent: "pi",
+            ..day("day-no-data-dark", 900.0, &[Press("secondary-[")])
+        },
+    ]
+}
 
 fn scenes() -> Vec<Scene> {
     let light = |scene: Scene| Scene {
@@ -106,8 +184,45 @@ fn scenes() -> Vec<Scene> {
         scene("window-dark", (1440.0, 928.0), &[]),
         light(scene("window-light", (1440.0, 928.0), &[])),
         scene("loading-dark", WIDE, &[]),
-        scene("toast-dark", WIDE, &[Click(50.0, 368.0)]),
+        scene("toast-dark", WIDE, &[Click(171.0, 368.0)]),
     ]
+}
+
+/// 用環境變數指定一個場景，不必改程式就能操作任何地方：
+/// `SCENE="名稱 light codex en monthly 1440x900 click:100,200 press:tab type:文字 wait:500"`
+fn custom(text: &str) -> Scene {
+    let leak = |text: &str| -> &'static str { Box::leak(text.to_owned().into_boxed_str()) };
+    let mut parts = text.split_whitespace();
+    let mut made = Scene {
+        monthly: false,
+        ..scene(leak(parts.next().expect("SCENE 沒有名稱")), WIDE, &[])
+    };
+    let mut steps = Vec::new();
+    for part in parts {
+        let numbers = |text: &str| -> (f32, f32) {
+            let (a, b) = text.split_once([',', 'x']).expect("需要兩個數字");
+            (a.parse().unwrap(), b.parse().unwrap())
+        };
+        match part.split_once(':') {
+            Some(("click", at)) => steps.push(Click(numbers(at).0, numbers(at).1)),
+            Some(("hover", at)) => steps.push(Hover(numbers(at).0, numbers(at).1)),
+            Some(("press", keys)) => steps.push(Press(leak(keys))),
+            Some(("type", text)) => steps.push(Type(leak(text))),
+            Some(("scroll", by)) => steps.push(Scroll(by.parse().unwrap())),
+            Some(("pan", by)) => steps.push(Pan(by.parse().unwrap())),
+            Some(("wait", ms)) => steps.push(Wait(ms.parse().unwrap())),
+            Some(_) => panic!("不認得 {part}"),
+            None => match part {
+                "light" => made.dark = false,
+                "monthly" => made.monthly = true,
+                "zh-TW" | "zh-CN" | "en" | "ja" | "ko" => made.language = leak(part),
+                _ if part.starts_with(|c: char| c.is_ascii_digit()) => made.size = numbers(part),
+                _ => made.agent = leak(part),
+            },
+        }
+    }
+    made.steps = Vec::leak(steps);
+    made
 }
 
 fn main() {
@@ -115,8 +230,16 @@ fn main() {
     let (database, out) = (variable("DB"), variable("SHOTS"));
     let only = std::env::var("ONLY").unwrap_or_default();
     std::fs::create_dir_all(&out).unwrap();
-    for scene in scenes() {
-        if !only.split(',').any(|part| scene.name.contains(part)) {
+    // `NOW` 可以改成別的時間，用來看其他資料庫的某一天。
+    set_clock(|| {
+        let now = std::env::var("NOW").unwrap_or("2026-12-24T15:40:00Z".into());
+        now.parse().expect("NOW 的格式不正確")
+    });
+    let custom = std::env::var("SCENE").ok().map(|text| custom(&text));
+    let is_custom = custom.is_some();
+    let listed = scenes().into_iter().chain(days()).filter(|_| !is_custom);
+    for scene in custom.into_iter().chain(listed) {
+        if !is_custom && !only.split(',').any(|part| scene.name.contains(part)) {
             continue;
         }
         let mut cx = HeadlessAppContext::with_platform(
@@ -126,6 +249,7 @@ fn main() {
         );
         let settings = Settings {
             dark: scene.dark,
+            monthly: scene.monthly,
             language: Some(scene.language.into()),
             agent: scene.agent.into(),
             ..Settings::default()
@@ -163,16 +287,30 @@ fn main() {
             settle(any, 1600, &mut cx);
             print!("載入 {loaded:.1?} ");
         }
+        let mut mouse = point(px(0.0), px(0.0));
         for step in scene.steps {
             let toast = scene.name.starts_with("toast");
             cx.update_window(any, |_, window, cx| match *step {
-                Hover(x, y) => hover(x, y, window, cx),
+                Hover(x, y) => {
+                    mouse = point(px(x), px(y));
+                    hover(x, y, window, cx);
+                }
+                Pan(by) => {
+                    let event = ScrollEvent {
+                        position: mouse,
+                        delta: ScrollDelta::Pixels(point(px(-by), px(0.0))),
+                        ..Default::default()
+                    };
+                    window.dispatch_event(PlatformInput::Scroll(event), cx);
+                }
                 Click(x, y) => {
                     hover(x, y, window, cx);
                     window.render_frame(cx);
                     click(x, y, window, cx);
                 }
                 Press(keys) => window.press(keys, cx),
+                Type(text) => window.input(text, cx),
+                Wait(_) => {}
                 Scroll(by) => {
                     hover(900.0, 500.0, window, cx);
                     window.render_frame(cx);
@@ -185,7 +323,15 @@ fn main() {
                 }
             })
             .unwrap();
-            settle(any, if toast { 700 } else { 1600 }, &mut cx);
+            let pause = match *step {
+                Wait(ms) => ms,
+                _ if toast => 700,
+                _ => 1600,
+            };
+            settle(any, pause, &mut cx);
+            while cx.update(|cx| panel.read(cx).is_loading()) {
+                settle(any, 1600, &mut cx);
+            }
         }
         let started = Instant::now();
         for _ in 0..50 {

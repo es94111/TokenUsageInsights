@@ -21,8 +21,8 @@ pub fn init(settings: &Settings, cx: &mut App) {
     let keys = [
         bind("secondary-q", Quit, None, cx),
         bind("secondary-r", panel::Reload, page, cx),
-        bind("secondary-[", panel::OlderMonth, page, cx),
-        bind("secondary-]", panel::NewerMonth, page, cx),
+        bind("secondary-[", panel::Older, page, cx),
+        bind("secondary-]", panel::Newer, page, cx),
         bind("secondary-b", panel::ToggleSidebar, page, cx),
         bind("secondary-k", panel::Search, page, cx),
         bind("up", popup::Previous, list, cx),
@@ -33,6 +33,7 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("space", popup::Confirm, list, cx),
         bind("escape", popup::Close, list, cx),
         bind("tab", popup::Close, list, cx),
+        bind("escape", popup::Close, Some(popup::DATES), cx),
     ];
     // 選單建立時就會讀取快捷鍵，所以要先綁定。
     cx.bind_keys(keys);

@@ -1,13 +1,14 @@
 //! 重現原版 Chart.js 圖表的版面、顏色與互動。座標以圖表左上角為原點，單位是 px。
 
 mod frame;
+pub mod kline;
 mod legend;
 mod pointer;
 pub mod stacked;
 mod tip;
 pub mod trend;
 
-use crate::{assets, i18n};
+use crate::{assets, i18n, theme::MONO};
 use gpui_kit::{
     App, Bounds, FontWeight, Hsla, Pixels, Point, SharedString, TextRun, TransformationMatrix,
     Window, actions, point, px, radians, size,
@@ -18,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-actions!(chart, [Earlier, Later, Reset]);
+actions!(chart, [Earlier, Later, First, Last, Reset]);
 
 const CONTEXT: &str = "Chart";
 /// Chart.js 的預設字型。只有圖例使用網頁的字型。
@@ -27,14 +28,14 @@ const FONT: &str = if cfg!(target_os = "macos") {
 } else {
     "Arial"
 };
-/// 畫布的 `middle` 對齊：基線在中線下方這麼多個 em。
-const MIDDLE: f32 = 0.36;
 
 pub fn init(cx: &mut App) {
     let context = Some(CONTEXT);
     cx.bind_keys([
         gpui_kit::KeyBinding::new("left", Earlier, context),
         gpui_kit::KeyBinding::new("right", Later, context),
+        gpui_kit::KeyBinding::new("home", First, context),
+        gpui_kit::KeyBinding::new("end", Last, context),
         gpui_kit::KeyBinding::new("escape", Reset, context),
     ]);
 }
@@ -42,7 +43,7 @@ pub fn init(cx: &mut App) {
 /// 第一次畫 SVG 文字要掃描系統字型，約需數百毫秒。先在背景做完，畫面才不會停頓。
 pub fn warm_up(cx: &App) {
     let renderer = cx.svg_renderer();
-    let text = turned_svg("0", 11.0, 10.0, cx);
+    let text = Type::new(11.0, Hsla::default()).svg("0", 10.0, 0.0, cx);
     cx.background_executor()
         .spawn(async move {
             let _ = renderer.parse_svg(text.as_bytes());
@@ -64,35 +65,62 @@ pub enum Align {
 
 #[derive(Clone, Copy)]
 pub struct Type {
+    family: &'static str,
+    weight: FontWeight,
     pub size: f32,
-    pub bold: bool,
     pub color: Hsla,
 }
 
 impl Type {
-    fn run(self, len: usize, cx: &App) -> TextRun {
-        let weight = if self.bold {
-            FontWeight::BOLD
-        } else {
-            FontWeight::NORMAL
-        };
-        TextRun {
-            len,
-            font: i18n::font(FONT, weight, cx),
+    pub fn new(size: f32, color: Hsla) -> Self {
+        Self {
+            family: FONT,
+            weight: FontWeight::NORMAL,
+            size,
+            color,
+        }
+    }
+
+    pub fn mono(size: f32, weight: FontWeight, color: Hsla) -> Self {
+        Self {
+            family: MONO,
+            weight,
+            size,
+            color,
+        }
+    }
+
+    pub fn bold(self) -> Self {
+        let weight = FontWeight::BOLD;
+        Self { weight, ..self }
+    }
+
+    pub fn color(self, color: Hsla) -> Self {
+        Self { color, ..self }
+    }
+
+    /// 畫布的 `middle` 對齊：基線在中線下方這麼多。
+    fn middle(self) -> f32 {
+        self.size * if self.family == MONO { 0.375 } else { 0.36 }
+    }
+
+    fn line(self, text: &str, window: &Window, cx: &App) -> gpui_kit::ShapedLine {
+        let run = TextRun {
+            len: text.len(),
+            font: i18n::font(self.family, self.weight, cx),
             color: self.color,
             background_color: None,
             underline: None,
             strikethrough: None,
-        }
+        };
+        let text = SharedString::from(text.to_owned());
+        window
+            .text_system()
+            .shape_line(text, px(self.size), &[run], None)
     }
 
     pub fn width(self, text: &str, window: &Window, cx: &App) -> f32 {
-        let run = self.run(text.len(), cx);
-        let text = SharedString::from(text.to_owned());
-        let line = window
-            .text_system()
-            .shape_line(text, px(self.size), &[run], None);
-        line.width.into()
+        self.line(text, window, cx).width.into()
     }
 
     /// `at.y` 是文字的中線。
@@ -104,17 +132,13 @@ impl Type {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let run = self.run(text.len(), cx);
-        let text = SharedString::from(text.to_owned());
-        let line = window
-            .text_system()
-            .shape_line(text, px(self.size), &[run], None);
+        let line = self.line(text, window, cx);
         let shift = match align {
             Align::Left => px(0.0),
             Align::Center => line.width / 2.0,
             Align::Right => line.width,
         };
-        let baseline = at + point(-shift, px(self.size * MIDDLE));
+        let baseline = at + point(-shift, px(self.middle()));
         window.paint_layer(|window| {
             for run in &line.runs {
                 for glyph in run.glyphs.iter() {
@@ -131,7 +155,6 @@ impl Type {
     }
 
     /// 旋轉的文字。GPUI 的文字只能水平，所以畫成向量圖再轉。
-    /// 圖形以文字與大小快取，調整視窗時角度一直變也不必重畫。
     pub fn paint_turned(
         self,
         text: &str,
@@ -140,16 +163,40 @@ impl Type {
         window: &mut Window,
         cx: &mut App,
     ) {
+        self.paint_svg(text, center, turn, 0.0, window, cx);
+    }
+
+    /// 文字外圍 `edge / 2` 寬的描邊，疊在圖上的字才看得清楚。
+    pub fn paint_halo(
+        self,
+        text: &str,
+        center: Point<Pixels>,
+        turn: f32,
+        edge: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.paint_svg(text, center, turn, edge, window, cx);
+    }
+
+    /// 圖形以文字與大小快取，調整視窗時角度一直變也不必重畫。
+    fn paint_svg(
+        self,
+        text: &str,
+        center: Point<Pixels>,
+        turn: f32,
+        edge: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
         let width = self.width(text, window, cx);
-        let area = size(px((width + 4.0).ceil()), px((self.size * 1.6).ceil()));
-        let bounds = Bounds {
-            origin: center - point(area.width / 2.0, area.height / 2.0),
-            size: area,
-        };
+        let area = self.area(width, edge);
+        let area = size(px(area.0), px(area.1));
+        let corner = center - point(area.width / 2.0, area.height / 2.0);
         let scale = window.scale_factor();
         // GPUI 會先把外框對齊到像素，要繞著對齊後的中心轉。
         let snap = |v: Pixels| px((f32::from(v) * scale).round() / scale);
-        let origin = point(snap(bounds.origin.x), snap(bounds.origin.y));
+        let origin = point(snap(corner.x), snap(corner.y));
         let middle = origin + point(area.width / 2.0, area.height / 2.0);
         let shift = (center - middle).scale(scale);
         let pivot = middle.scale(scale);
@@ -157,10 +204,11 @@ impl Type {
             .translate(pivot + shift)
             .rotate(radians(turn))
             .translate(point(-pivot.x, -pivot.y));
-        let data = turned_svg(text, self.size, width, cx);
+        let data = self.svg(text, width, edge, cx);
         let key = format!(
-            "{}text/{}/{}/{text}",
+            "{}text/{}/{}/{edge}/{}/{text}",
             assets::PREFIX,
+            self.family,
             self.size,
             i18n::lang(cx).tag()
         );
@@ -174,21 +222,27 @@ impl Type {
             cx,
         );
     }
-}
 
-fn turned_svg(text: &str, size: f32, width: f32, cx: &App) -> String {
-    let (w, h) = ((width + 4.0).ceil(), (size * 1.6).ceil());
-    let (x, y) = ((w - width) / 2.0, h / 2.0 + size * MIDDLE);
-    let han = i18n::han_font(cx);
-    // 系統畫小字時會加粗一點，向量圖不會，補上才會和旁邊的文字一樣重。
-    let edge = 0.3;
-    let text = text
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" font-family="'{FONT}', '{han}', sans-serif" font-size="{size}" stroke="black" stroke-width="{edge}">{text}</text></svg>"#
-    )
+    fn area(self, width: f32, edge: f32) -> (f32, f32) {
+        let height = self.size * 1.6 + edge;
+        ((width + 4.0 + edge).ceil(), height.ceil())
+    }
+
+    fn svg(self, text: &str, width: f32, edge: f32, cx: &App) -> String {
+        let (w, h) = self.area(width, edge);
+        let (x, y) = ((w - width) / 2.0, h / 2.0 + self.middle());
+        let (family, size, weight) = (self.family, self.size, self.weight.0);
+        let han = i18n::han_font(cx);
+        // 系統畫小字時會加粗一點，向量圖不會，補上才會和旁邊的文字一樣重。
+        let edge = if edge > 0.0 { edge } else { 0.3 };
+        let text = text
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;");
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="{edge}" stroke-linejoin="round">{text}</text></svg>"#
+        )
+    }
 }
 
 /// Chart.js 預設的 `easeOutQuart`。

@@ -16,12 +16,16 @@ const LINE: f32 = 1.2;
 pub struct Row {
     pub fill: Hsla,
     pub stroke: Hsla,
+    /// 色塊的框線寬度。
+    pub edge: f32,
     pub text: String,
 }
 
 pub struct Tip {
     pub title: SharedString,
     pub rows: Vec<Row>,
+    /// 接在後面、沒有色塊的說明。
+    pub notes: Vec<String>,
     pub total: Option<String>,
     pub title_size: f32,
     pub size: f32,
@@ -86,25 +90,34 @@ fn place(at: Point<f32>, (w, h): (f32, f32), radius: f32, frame: &Frame) -> (f32
 }
 
 impl Tip {
+    /// 每日與每個項目的圖表共用的大小。
+    pub fn new(title: SharedString, rows: Vec<Row>, at: Point<f32>) -> Self {
+        Self {
+            title,
+            rows,
+            notes: Vec::new(),
+            total: None,
+            title_size: 12.0,
+            size: 12.0,
+            radius: 6.0,
+            at,
+        }
+    }
+
+    /// 給螢幕報讀軟體的一句話，內容和畫面相同。
+    pub fn spoken(&self) -> SharedString {
+        let rows = self.rows.iter().map(|row| &row.text);
+        let parts = rows.chain(&self.notes).chain(&self.total);
+        let parts: Vec<_> = parts.map(String::as_str).collect();
+        format!("{} · {}", self.title, parts.join(" · ")).into()
+    }
+
     fn fonts(&self, colors: &Palette, fade: f32) -> (Type, Type, Type) {
-        let title = Type {
-            size: self.title_size,
-            bold: true,
-            color: color(0x2fb8c5, fade),
-        };
-        let body = Type {
-            size: self.size,
-            bold: false,
-            color: colors.chart_text.opacity(fade),
-        };
+        let title = Type::new(self.title_size, color(0x2fb8c5, fade)).bold();
+        let body = Type::new(self.size, colors.chart_text.opacity(fade));
         // 原版的合計固定用白字，淺色主題是白底，看不到。
-        let total = Type {
-            bold: true,
-            color: colors
-                .is(color(0xffffff, 1.0), colors.chart_text)
-                .opacity(fade),
-            ..body
-        };
+        let white = colors.is(color(0xffffff, 1.0), colors.chart_text);
+        let total = body.bold().color(white.opacity(fade));
         (title, body, total)
     }
 
@@ -114,10 +127,13 @@ impl Tip {
         for row in &self.rows {
             width = width.max(body.width(&row.text, window, cx) + self.size + 2.0);
         }
+        for text in &self.notes {
+            width = width.max(body.width(text, window, cx));
+        }
         if let Some(text) = &self.total {
             width = width.max(total.width(text, window, cx));
         }
-        let rows = self.rows.len() as f32;
+        let rows = (self.rows.len() + self.notes.len()) as f32;
         let mut height = PADDING * 2.0 + self.title_size * LINE + 6.0;
         height += rows * self.size * LINE + (rows - 1.0).max(0.0) * 2.0;
         if self.total.is_some() {
@@ -179,25 +195,30 @@ impl Tip {
                 start
             };
             line(title, &self.title, 0.0, 6.0, window);
-            for (ix, row) in self.rows.iter().enumerate() {
-                let last = ix + 1 == self.rows.len();
-                let gap = if last { 0.0 } else { 2.0 };
-                let start = line(body, &row.text, self.size + 2.0, gap, window);
-                let side = self.size + 1.0;
+            for row in &self.rows {
+                let start = line(body, &row.text, self.size + 2.0, 2.0, window);
+                let side = self.size + row.edge;
                 let area = Bounds {
-                    origin: at(left - 0.5, start + (self.size * LINE - side) / 2.0),
+                    origin: at(
+                        left - row.edge / 2.0,
+                        start + (self.size * LINE - side) / 2.0,
+                    ),
                     size: size(px(side), px(side)),
                 };
                 window.paint_quad(quad(
                     area,
                     px(0.0),
                     faded(color(0xffffff, 1.0)),
-                    px(1.0),
+                    px(row.edge),
                     faded(row.stroke),
                     BorderStyle::Solid,
                 ));
                 // 框線和填色之間會露出半個像素的白底。
-                window.paint_quad(fill(area.inset(px(1.5)), faded(row.fill)));
+                let inner = area.inset(px(1.0 + row.edge / 2.0));
+                window.paint_quad(fill(inner, faded(row.fill)));
+            }
+            for text in &self.notes {
+                line(body, text, 0.0, 2.0, window);
             }
             if let Some(text) = &self.total {
                 let height = self.size * LINE;

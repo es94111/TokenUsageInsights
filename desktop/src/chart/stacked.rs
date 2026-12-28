@@ -2,7 +2,7 @@
 
 use super::{
     CONTEXT, Drawn, Earlier, Later, OnPick, Reset, Tween, ease_out_quart,
-    frame::{Fonts, Frame, Scale, Side},
+    frame::{Fonts, Frame, Room, Scale, Side},
     hover_color,
     legend::{Item, legend},
     pointer::{Pointer, Pose},
@@ -147,9 +147,7 @@ impl Stacked {
             return "".into();
         };
         let tip = self.data.tip(&self.shown(), day, point(0.0, 0.0), cx);
-        let rows: Vec<_> = tip.rows.into_iter().map(|row| row.text).collect();
-        let total = tip.total.unwrap_or_default();
-        format!("{} · {} · {total}", tip.title, rows.join(" · ")).into()
+        tip.spoken()
     }
 
     fn shown(&self) -> Vec<usize> {
@@ -182,10 +180,12 @@ impl Data {
                     Row {
                         fill: agent.color.alpha(0.72),
                         stroke: agent.color,
+                        edge: 1.0,
                         text: format!("{}: {}", agent.name, self.metric.text(value)),
                     }
                 })
                 .collect(),
+            notes: Vec::new(),
             total: Some(format!(
                 "{}: {}",
                 t(k::AGENT_SHARE_TOTAL_ROW, cx),
@@ -212,12 +212,17 @@ struct Painting {
 
 impl Painting {
     fn frame(&self, area: Bounds<Pixels>, top: f32, window: &Window, cx: &App) -> Frame {
-        let size = (area.size.width.into(), area.size.height.into(), top);
+        let room = Room {
+            width: area.size.width.into(),
+            height: area.size.height.into(),
+            top,
+            right: 0.0,
+        };
         let fonts = Fonts {
             value: 11.0,
             date: 11.0,
         };
-        Frame::new(size, fonts, &self.side, None, &self.data.labels, window, cx)
+        Frame::new(room, fonts, &self.side, None, &self.data.labels, window, cx)
     }
 
     fn paint(&self, origin: Point<Pixels>, frame: &Frame, window: &mut Window, cx: &mut App) {
@@ -332,6 +337,7 @@ impl Render for Stacked {
                 name: agent.name.clone(),
                 fill: agent.color.alpha(0.72),
                 stroke: agent.color,
+                edge: 1.0,
                 shown: !hidden,
             })
             .collect();
@@ -340,15 +346,7 @@ impl Render for Stacked {
             view.update(cx, |this, cx| this.toggle(ix, cx)).ok();
         };
         let height = self.legend.clone();
-        let legend = legend(
-            "agent",
-            items,
-            (12.0, 1.0),
-            height,
-            Rc::new(toggle),
-            window,
-            cx,
-        );
+        let legend = legend("agent", items, 12.0, height, Rc::new(toggle), window, cx);
         let painting = Painting {
             data,
             shown,

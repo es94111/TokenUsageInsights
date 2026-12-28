@@ -53,6 +53,16 @@ pub struct Palette {
     pub chart_grid: Hsla,
     pub tip: Hsla,
     pub tip_border: Hsla,
+    /// 圖上的費用文字，以及文字外圍與坡度標籤的底色。
+    pub chart_cost: Hsla,
+    pub tag: Hsla,
+    /// K 線：比前一根多、少、相同，以及沒有用量的區間。
+    pub up: Hsla,
+    pub down: Hsla,
+    pub flat: Hsla,
+    pub vacant: Hsla,
+    /// 移動平均線。
+    pub average: Hsla,
 }
 
 impl Global for Palette {}
@@ -109,6 +119,13 @@ impl Palette {
             chart_grid: pick((0xffffff, 0.05), (0x0f172a, 0.05)),
             tip: pick((0x0f121d, 0.95), (0xffffff, 0.95)),
             tip_border: pick((0xffffff, 0.1), (0x0f172a, 0.1)),
+            chart_cost: solid(0xf6be4f, 0xa75808),
+            tag: pick((0x0d1118, 0.94), (0xffffff, 0.94)),
+            up: solid(0x31d0aa, 0x07845f),
+            down: solid(0xff5c8a, 0xd93666),
+            flat: solid(0x94a3b8, 0x64748b),
+            vacant: pick((0x94a3b8, 0.52), (0x475569, 0.58)),
+            average: solid(0x2d8cff, 0x2d8cff),
         }
     }
 

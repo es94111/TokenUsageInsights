@@ -40,8 +40,8 @@ impl Panel {
         let agent = &self.wanted.agent;
         let title: SharedString = self
             .wanted
-            .month
-            .clone()
+            .period
+            .text()
             .unwrap_or_else(|| t(k::SELECT_DATE_PROMPT, cx).into())
             .into();
         let description = t_agent(k::HEADER_DESCRIPTION, agent, cx);
@@ -82,7 +82,7 @@ impl Panel {
                     .gap(px(4.0))
                     .child(
                         ui::row()
-                            .id("month")
+                            .id("period")
                             .test_support()
                             .role(Role::Heading)
                             .aria_label(title.clone())

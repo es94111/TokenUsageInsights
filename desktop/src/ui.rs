@@ -326,18 +326,20 @@ impl Hot {
 
     /// 鍵盤焦點：元件外 2px 處的 2px 主色線。
     pub fn ring(&self, radius: f32, cx: &App) -> Option<Div> {
-        self.focused.then(|| {
-            div()
-                .absolute()
-                .top(px(-4.0))
-                .left(px(-4.0))
-                .right(px(-4.0))
-                .bottom(px(-4.0))
-                .rounded(px(radius + 4.0))
-                .border_2()
-                .border_color(palette(cx).accent)
-        })
+        self.focused.then(|| ring(radius, cx))
     }
+}
+
+pub fn ring(radius: f32, cx: &App) -> Div {
+    div()
+        .absolute()
+        .top(px(-4.0))
+        .left(px(-4.0))
+        .right(px(-4.0))
+        .bottom(px(-4.0))
+        .rounded(px(radius + 4.0))
+        .border_2()
+        .border_color(palette(cx).accent)
 }
 
 /// 記住父元件畫在視窗的哪裡，下拉清單要貼著它。

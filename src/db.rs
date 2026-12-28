@@ -95,7 +95,7 @@ fn find_jsonl_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct TokenStats {
     pub input: u64,
     pub output: u64,
