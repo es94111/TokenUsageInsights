@@ -389,7 +389,7 @@ Pi Coding Agent 會把 Session 以樹狀目錄結構自動保存為本機 JSONL 
 3. 在左側選擇 Pi Coding Agent。
 4. 按右上角同步按鈕，或等待背景同步。
 
-Pi Coding Agent 的成本一律直接讀取 Session 每個 turn 自行回報的 `usage.cost` 與相關 usage 資料，不會像 Grok Build 那樣回退到 context snapshot 估算；因為 Pi 原生就會提供權威的 token 與成本資訊。
+Pi Coding Agent 會記錄每次呼叫的 token 數，費用以 Session 記錄的 `usage.cost` 為準；回報為 `0` 代表它不知道價格，改以呼叫當時的官方價格計算。`/fork` 與 `/clone` 照抄到新 Session 的紀錄不會重複計算。
 
 * * *
 
@@ -410,7 +410,7 @@ OMP 是 Pi Coding Agent 的開源分支（<https://github.com/can1357/oh-my-pi>�
 3. 在左側選擇 OMP。
 4. 按右上角同步按鈕，或等待背景同步。
 
-OMP 的成本一律直接讀取 Session 每個 turn 自行回報的 `usage.cost` 與相關 usage 資料，不會像 Grok Build 那樣回退到 context snapshot 估算；因為 OMP 原生就會提供權威的 token 與成本資訊。
+OMP 會記錄每次呼叫的 token 數，費用以 Session 記錄的 `usage.cost` 為準；回報為 `0` 代表它不知道價格，改以呼叫當時的官方價格計算。`/fork` 與 `/clone` 照抄到新 Session 的紀錄不會重複計算。
 
 * * *
 

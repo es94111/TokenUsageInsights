@@ -114,7 +114,7 @@ export function parseTableProvider(md, heading) {
       const find = (re, not) => headers.findIndex((h) => re.test(h) && !(not && not.test(h)));
       cols = {
         input: find(/input/i, /cache|write|audio/i),
-        cached: find(/cache hits|cached input/i),
+        cached: find(/cache hits|cached input|prompt caching read/i),
         output: find(/output/i),
       };
       i++; // 略過分隔列

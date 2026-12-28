@@ -7,6 +7,7 @@
 //! Format reference:
 //! <https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/session-format.md>
 use crate::db::{CostStats, TokenStats, UsageEntry};
+use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
@@ -193,6 +194,32 @@ fn read_session_header(path: &Path) -> SessionHeaderInfo {
     SessionHeaderInfo {
         session_id: fallback_id,
         cwd: None,
+    }
+}
+
+/// `/fork` 與 `/clone` 會把原本對話的紀錄照抄到新的檔案。
+pub(crate) struct Fork {
+    /// 原本對話的檔案。
+    pub parent: String,
+    /// 分出來的時間；更早的紀錄都是抄來的。
+    pub at: DateTime<Utc>,
+}
+
+pub(crate) fn fork_of(path: &Path) -> Option<Fork> {
+    let lines = BufReader::new(File::open(path).ok()?).lines().take(10);
+    let header = lines
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str::<Value>(&line).ok())
+        .find(|entry| entry["type"] == "session")?;
+    Some(Fork {
+        parent: header["parentSession"].as_str()?.to_string(),
+        at: header["timestamp"].as_str()?.parse().ok()?,
+    })
+}
+
+impl Fork {
+    pub fn copied(&self, entry: &UsageEntry) -> bool {
+        (entry.timestamp.parse::<DateTime<Utc>>()).is_ok_and(|time| time <= self.at)
     }
 }
 
