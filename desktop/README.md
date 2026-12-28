@@ -21,6 +21,14 @@ cargo run --release
 
 用另一個資料夾的資料庫測試：`INSIGHTS_DIR=<資料夾> cargo run --release`
 
+## 包成 App
+
+```bash
+scripts/package-macos.sh
+```
+
+會在 `dist/` 建立可以雙擊開啟的「Token 戰情室.app」，並讓 `token-usage-insights://` 網址用它開啟。預設是本機簽章，只能在建立它的電腦使用。給別台 Mac 安裝時，要用自己的 Developer ID 憑證簽章與公證，做法寫在腳本開頭。Windows 與 Linux 還沒有安裝檔。
+
 ## 用網址開啟報表
 
 格式和網頁相同，兩邊複製的網址可以互相開啟：
@@ -29,7 +37,7 @@ cargo run --release
 cargo run --release -- 'http://localhost:3003/?agent=claude&tab=daily&date=2026-12-23&dir=~/work&chart=trend'
 ```
 
-也可以在「更多」選單複製目前報表的網址（⌘⇧C），或開啟剪貼簿裡的網址（⌘⇧O）。只接受這台電腦的看板網址，不會連線。打包成 App 後，`token-usage-insights://` 開頭的網址也能直接開啟。
+也可以在「更多」選單複製目前報表的網址（⌘⇧C），或開啟剪貼簿裡的網址（⌘⇧O）。只接受這台電腦的看板網址，不會連線。包成 App 後，`token-usage-insights://` 開頭的網址也能直接開啟。
 
 ## 測試
 
