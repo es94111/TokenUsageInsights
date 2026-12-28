@@ -3306,7 +3306,7 @@ function renderDashboard(data) {
   document.getElementById('mini-sessions').textContent = summary.total_sessions;
   document.getElementById('mini-tokens').textContent = formatToken(summary.total_tokens);
   document.getElementById('mini-cache').textContent = `${t('cache_read_label')}: ${formatToken(summary.total_cache_read_tokens)}`;
-  document.getElementById('mini-cost').textContent = formatCost(summary.total_cost_usd || 0);
+  document.getElementById('mini-cost').innerHTML = costMarkup(summary.total_cost_usd, summary.unpriced_tokens, summary.estimated_cost_usd);
   document.getElementById('mini-duration').textContent = formatDuration(summary.total_duration_ms);
   document.getElementById('mini-requests').textContent = summary.total_requests;
 
@@ -3959,7 +3959,7 @@ function drawMovingAverageSlopeTag(chart, colors) {
   ctx.fillText(label, left + horizontalPadding, top + labelHeight / 2);
 }
 
-function updateDailyChartMarketSummary(candles, trendMetrics) {
+function updateDailyChartMarketSummary(candles, trendMetrics, day) {
   const summary = document.getElementById('daily-chart-market-summary');
   if (!summary) return;
   const activeCount = candles.filter(candle => candle.total > 0).length;
@@ -3982,7 +3982,7 @@ function updateDailyChartMarketSummary(candles, trendMetrics) {
     <span class="market-divider" aria-hidden="true"></span>
     <span>${t('chart_day_total')} <span class="market-value">${formatToken(totalTokens)}</span></span>
     <span class="market-divider" aria-hidden="true"></span>
-    <span>${t('estimated_cost_label')} <span class="market-value market-cost">${formatCost(totalCost)}</span></span>
+    <span>${t('estimated_cost_label')} <span class="market-value market-cost">${costMarkup(totalCost, day?.unpriced_tokens, day?.estimated_cost_usd)}</span></span>
     ${hasSlope ? `
       <span class="market-divider" aria-hidden="true"></span>
       <span>MA${trendMetrics.windowSize} ${t('chart_slope_label')} <span class="market-value market-slope">${formatTokenRate(trendMetrics.slopeTokensPerHour)}</span></span>
@@ -4072,7 +4072,7 @@ function renderTokenCandlestickChart(data) {
     },
   ];
 
-  updateDailyChartMarketSummary(candles, trendMetrics);
+  updateDailyChartMarketSummary(candles, trendMetrics, data.summary);
   const totalTokens = candles.length > 0 ? candles[candles.length - 1].close : 0;
   canvas.setAttribute(
     'aria-label',
@@ -4604,6 +4604,7 @@ function summarizeDailySessions(sessions) {
     total_duration_ms: sum('duration_ms'),
     total_requests: sum('total_requests'),
     total_cost_usd: sum('cost_usd'),
+    estimated_cost_usd: sum('estimated_cost_usd'),
     unpriced_tokens: sum('unpriced_tokens'),
   };
 }
@@ -5428,7 +5429,6 @@ function updateSessionChatSummary(session, metadata) {
     cache: formatToken(metadata?.total_cache_read_tokens || session.total_cache_read_tokens || 0),
     tokens: formatToken(metadata?.total_tokens || session.total_tokens || 0),
     compaction: metadata ? formatNumber(metadata.compaction_count ?? 0) : '-',
-    cost: unpricedState(session.cost_usd, session.unpriced_tokens) === 'all' ? t('unpriced') : formatCost(session.cost_usd),
   };
 
   for (const [key, value] of Object.entries(values)) {
@@ -5436,6 +5436,10 @@ function updateSessionChatSummary(session, metadata) {
     element.textContent = value;
     element.title = value === '-' ? '' : value;
   }
+  // 從搜尋開啟時不知道費用。
+  document.getElementById('meta-cost').innerHTML = session.cost_usd === undefined
+    ? '-'
+    : costMarkup(session.cost_usd, session.unpriced_tokens, session.estimated_cost_usd);
   document.getElementById('meta-effort').hidden = !values.effort;
   for (const key of ['nickname', 'role']) {
     document.getElementById(`drawer-meta-${key}-container`).hidden = !values[key];
