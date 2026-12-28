@@ -818,7 +818,11 @@ impl Panel {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .child(icon("close", 16.8, colors.secondary))
+            .child(icon(
+                "close",
+                16.8,
+                mix(colors.secondary, colors.red, hot.t),
+            ))
             .children(hot.ring(8.0, cx));
         let name = title(&chat.target);
         let room = inner - gutter * 2.0 - 12.0 - 40.0;
@@ -938,7 +942,8 @@ impl Panel {
         let field = Input::new(&chat.search)
             .id("chat-search")
             .aria_label(t(k::DRAWER_SEARCH, cx))
-            .disabled(!can_search)
+            // 停用會讓提示文字變淡，和網頁不同，所以用唯讀。
+            .readonly(!can_search)
             .appearance(false)
             .focus_bordered(false)
             .px(px(0.0))
@@ -1173,10 +1178,11 @@ impl Panel {
                 cx.notify();
             }
         };
+        let tint = summary_tint(&Hot::new("chat-details", 0, window, cx), cx);
         let summary = summary("chat-details", name, open, window, cx)
             .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx)))
             .w(px(room))
-            .children([label(name, 12.8, ui::SEMIBOLD, colors.secondary).height(19.1875)]);
+            .children([label(name, 12.8, ui::SEMIBOLD, tint).height(19.1875)]);
         ui::column()
             .border_b_1()
             .border_color(colors.border)
@@ -1359,8 +1365,9 @@ impl Panel {
             }
             Content::Detail(name, body) => {
                 let name = t(detail_name(*name), cx);
+                let tint = summary_tint(&Hot::new(("chat-fold", ix), 0, window, cx), cx);
                 let mut parts = vec![
-                    label(name, 12.8, ui::SEMIBOLD, colors.secondary)
+                    label(name, 12.8, ui::SEMIBOLD, tint)
                         .height(19.1875)
                         .into_any_element(),
                 ];
@@ -1487,7 +1494,9 @@ impl Panel {
                                 ))
                                 .children(self.chat_time(entry, 12.0, ui::REGULAR, false, cx)),
                         )
-                        .children(self.chat_counts(ix, entry, cx)),
+                        .children(
+                            (self.chat_counts(ix, entry, cx)).map(|counts| counts.mt(px(4.0))),
+                        ),
                 )
                 .into_any_element(),
         }
@@ -1566,7 +1575,7 @@ impl Panel {
                     .border_color(colors.border)
                     .bg(colors.surface_1)
                     .child(summary)
-                    .children(badges)
+                    .children(badges.filter(|_| open).map(|badges| badges.mt(px(8.0))))
                     .children(inside.map(|parts| {
                         ui::column()
                             .w_full()
@@ -1769,11 +1778,13 @@ impl Panel {
         );
         if let Some(reasoning) = self.reasoning(message) {
             let name = t(k::DRAWER_REASONING_TEXT, cx);
-            let head = summary(("chat-reasoning", ix), name, opened.detail, window, cx)
+            let id = ("chat-reasoning", ix);
+            let tint = summary_tint(&Hot::new(id, 0, window, cx), cx);
+            let head = summary(id, name, opened.detail, window, cx)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_opened(ix, |open, _| open.detail = !open.detail, cx);
                 }))
-                .child(label(name, 12.8, ui::SEMIBOLD, colors.secondary).height(19.1875));
+                .child(label(name, 12.8, ui::SEMIBOLD, tint).height(19.1875));
             let body = opened.detail.then(|| {
                 let part = Part::Reasoning;
                 let output = self.boxed(ix, part, reasoning, room - 24.0, window, cx);
@@ -2256,7 +2267,7 @@ fn summary(
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<Div>> {
     let colors = palette(cx);
     let hot = Hot::new(id, 0, window, cx);
-    let tint = mix(colors.secondary, colors.text, hot.t);
+    let tint = summary_tint(&hot, cx);
     hot.bind(ui::row())
         .role(Role::Button)
         .aria_label(name.to_string())
@@ -2268,6 +2279,12 @@ fn summary(
         .bg(colors.surface_hover.opacity(hot.t))
         .children(hot.ring(6.0, cx))
         .child(ui::triangle(open, 19.1875, tint))
+}
+
+/// 滑鼠停在標題列上時，三角形與文字一起變亮。
+fn summary_tint(hot: &Hot, cx: &App) -> Hsla {
+    let colors = palette(cx);
+    mix(colors.secondary, colors.text, hot.t)
 }
 
 /// 參數、輸出與推理文字的外框。放不下時在裡面捲動，右側留給捲軸。

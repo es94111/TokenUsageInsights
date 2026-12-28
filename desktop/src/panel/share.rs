@@ -191,7 +191,11 @@ impl Panel {
         });
         let mut body = vec![table::tall_head(tall, heads, cx)];
         let top = table::top(tall);
+        let inner = columns.width(7) - PAD * 2.0 + 0.5;
+        // 金額下方有兩行標示時，那一列要高一點，文字才不會碰到格線。
+        let mut lower = 0.0;
         for (ix, (id, usage, numbers, cost)) in lines.iter().enumerate() {
+            let extra = 8.0 * (cost.note_lines(inner, window, cx) - 1) as f32;
             let id = SharedString::from((*id).clone());
             let hot = Hot::row(("share", ix), 160, &id, window, cx);
             let open = id.clone();
@@ -218,7 +222,6 @@ impl Panel {
                 all.total_tokens as f64,
                 cx,
             )));
-            let inner = columns.width(7) - PAD * 2.0 + 0.5;
             let cost_cell = cost.within(("share-cost", ix), inner, window, cx);
             cells.push(place(7).child(cost_cell));
             cells.push(place(8).child(meter(&id, usage.total_cost_usd, all.total_cost_usd, cx)));
@@ -238,7 +241,7 @@ impl Panel {
                     }))
                     .relative()
                     .top(px(-hot.jump()))
-                    .h(px(slot(top, 41.406, ix)))
+                    .h(px(slot(top + lower, 41.406, ix) + extra))
                     .flex()
                     .pt(px(1.0))
                     .border_b_1()
@@ -262,6 +265,7 @@ impl Panel {
                     }))
                     .into_any_element(),
             );
+            lower += extra;
         }
         let mut cells = vec![
             place(0).child(

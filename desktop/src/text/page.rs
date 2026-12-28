@@ -268,7 +268,9 @@ impl<'a> Maker<'a> {
             Block::Text(line) => self.text(line, BODY, (x, y), indent, room, None),
             Block::Heading(line) => {
                 let mut line = line.clone();
-                line.looks.iter_mut().for_each(|(_, look)| look.bold = true);
+                // 標題裡的程式碼維持一般粗細。
+                let words = line.looks.iter_mut().filter(|(_, look)| !look.code);
+                words.for_each(|(_, look)| look.bold = true);
                 self.text(&line, HEADING, (x, y), indent, room, None)
             }
             Block::Code(code) => self.code(code, spot),

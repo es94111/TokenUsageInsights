@@ -117,7 +117,7 @@ impl Selection {
 #[derive(Clone, Copy)]
 pub struct Ink {
     pub text: Hsla,
-    /// 行內程式碼與粗體。
+    /// 行內程式碼。
     pub strong: Hsla,
 }
 
@@ -430,12 +430,14 @@ impl View {
         } else {
             Type::sans(piece.size, weight(piece), self.ink.text)
         };
-        kind.paint_slanted(&piece.line.text, base, piece.width, window, cx);
+        kind.paint_slanted(&piece.line, base, window, cx);
     }
 
     fn paint_piece(&self, piece: &Piece, top: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let base = top + point(px(piece.x), px(piece.baseline));
-        let ink = if piece.look.code || piece.look.bold {
+        let ink = if piece.look.found {
+            palette(cx).text
+        } else if piece.look.code {
             self.ink.strong
         } else {
             self.ink.text
@@ -689,7 +691,9 @@ fn paint_shape(shape: Shape, at: Bounds<Pixels>, ink: Ink, window: &mut Window, 
         Shape::Square => window.paint_quad(solid(at, ink.text)),
         Shape::Tick(done) => {
             let (ground, edge) = if done {
-                (colors.accent, colors.accent)
+                // 不能按的勾選框，瀏覽器畫成灰色。
+                let gray = colors.is(color(0x6e6e6e, 1.0), color(0xb7b7b7, 1.0));
+                (gray, gray)
             } else {
                 (
                     colors.is(color(0x3b3b3b, 1.0), color(0xffffff, 1.0)),

@@ -25,6 +25,8 @@ pub struct Look {
     pub marked: bool,
     /// 搜尋結果裡符合的文字：半粗，左右有留白。
     pub found: bool,
+    /// 上標是 1，下標是 -1。
+    pub script: i8,
     /// 第幾個連結。
     pub link: Option<usize>,
 }
@@ -217,6 +219,9 @@ fn pad(look: Look, style: Style) -> f32 {
 fn size_of(look: Look, style: Style) -> f32 {
     if look.code {
         style.size * style.code.0
+    } else if look.script != 0 {
+        // 瀏覽器的 `smaller`。
+        style.size / 1.2
     } else {
         style.size
     }
@@ -261,7 +266,7 @@ impl Ruler {
             for (from, text) in tabs(&inline.text[part.clone()]) {
                 let from = part.start + from;
                 if text == "\t" {
-                    x = next_stop(x, style, window, cx);
+                    x = next_stop(x, look, style, window, cx);
                     marks.push((from + 1, x));
                     continue;
                 }
@@ -390,8 +395,8 @@ fn cuts(
 }
 
 /// Tab 對齊到 8 個空白的倍數。
-fn next_stop(x: f32, style: Style, window: &Window, cx: &App) -> f32 {
-    let space = shape(" ", Look::default(), style.size, window, cx).width;
+fn next_stop(x: f32, look: Look, style: Style, window: &Window, cx: &App) -> f32 {
+    let space = shape(" ", look, size_of(look, style), window, cx).width;
     let stop = f32::from(space) * 8.0;
     ((x / stop).floor() + 1.0) * stop
 }
@@ -525,7 +530,7 @@ fn row(
         }
         for (from, text) in cuts(&inline.text, part.clone(), range.start, look) {
             if text == "\t" {
-                x = next_stop(x, style, window, cx);
+                x = next_stop(x, look, style, window, cx);
                 continue;
             }
             let first = text.chars().next().unwrap_or_default();
@@ -541,7 +546,13 @@ fn row(
                 x,
                 width: wide,
                 pad: pad(look, style),
-                baseline,
+                // 上標提高三分之一個字，下標降低五分之一個字。
+                baseline: baseline
+                    - match look.script {
+                        0 => 0.0,
+                        1 => (style.size / 3.0).round(),
+                        _ => -(style.size / 5.0).round(),
+                    },
                 range: from..from + text.len(),
             };
             width = x + if solid.len() == text.len() || piece.is_mixed() {

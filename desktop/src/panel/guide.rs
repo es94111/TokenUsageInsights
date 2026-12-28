@@ -55,6 +55,7 @@ const MONO: Look = Look {
     mono: true,
     marked: false,
     found: false,
+    script: 0,
     link: None,
 };
 
@@ -63,6 +64,8 @@ enum Part {
     /// 編號與標題，標題前面的編號是原版就有的。
     Title(Option<usize>, String),
     Text(String),
+    /// 縮排的小步驟：說明與指令。
+    Try(String, String),
     /// 程式碼與複製按鈕上的文字；沒有按鈕的是範例輸出。
     Code(String, Option<Key>),
 }
@@ -177,10 +180,8 @@ fn copilot(info: &SetupInfoResponse, cx: &App) -> Vec<Step> {
             text(k::COPILOT_SETUP_STEP_5_DESC),
             Part::Code(sample.into(), None),
             Part::Text(format!("**{}**", t(k::SETUP_TROUBLESHOOTING, cx))),
-            text(k::SETUP_TROUBLESHOOT_A),
-            copy(try_script),
-            text(k::SETUP_TROUBLESHOOT_B),
-            copy(check_file),
+            Part::Try(t(k::SETUP_TROUBLESHOOT_A, cx).into(), try_script),
+            Part::Try(t(k::SETUP_TROUBLESHOOT_B, cx).into(), check_file),
         ],
     ]
 }
@@ -324,7 +325,10 @@ impl Panel {
         };
         let intro = marked_up(intro);
         let intro = sheet.text(0, &intro, TEXT, room, colors.secondary, window, cx);
-        let body = ui::column().p(px(SIDE)).gap(px(20.0)).child(intro);
+        let body = ui::column()
+            .p(px(SIDE))
+            .gap(px(20.0))
+            .child(div().mb(px(4.0)).child(intro));
         let home = self.home_dir();
         let body = match &guide.info {
             None => body.child(label(
@@ -480,7 +484,11 @@ impl Panel {
                     .w(px(name))
                     .gap(px(14.0))
                     .child(framed_logo(agent, 18, cx))
-                    .child(label(agents::name(agent), 16.0, ui::SEMIBOLD, colors.text).cut()),
+                    .child(
+                        label(agents::name(agent), 16.0, ui::SEMIBOLD, colors.text)
+                            .natural()
+                            .cut(),
+                    ),
             )
             .child(
                 ui::column()
@@ -564,6 +572,21 @@ impl Panel {
                 }
                 Part::Code(code, copy) => {
                     self.guide_code(sheet, guide, ix, code, *copy, inner, window, cx)
+                }
+                Part::Try(text, code) => {
+                    *next += 1;
+                    let line = marked_up(text);
+                    let room = inner - 12.0;
+                    let text = sheet.text(ix, &line, TEXT, room, colors.secondary, window, cx);
+                    let copy = Some(k::BTN_COPY_CMD);
+                    let code = self.guide_code(sheet, guide, ix + 1, code, copy, room, window, cx);
+                    // 上一段的下方已經有間距，兩個小步驟之間靠得比較近。
+                    ui::column()
+                        .mt(px(-8.0))
+                        .pl(px(12.0))
+                        .child(text)
+                        .child(div().mt(px(-6.0)).child(code))
+                        .into_any_element()
                 }
             }
         });

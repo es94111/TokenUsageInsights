@@ -189,32 +189,44 @@ impl Type {
         self.paint_svg(text, center, turn, edge, window, cx);
     }
 
-    /// 往右推斜的一段文字，`base` 是基線的左端。
+    /// 往右推斜的一段文字，`base` 是基線的左端。中文與英文用不同的字型，要各自放在排好的位置。
     pub fn paint_slanted(
         self,
-        text: &str,
+        line: &gpui_kit::ShapedLine,
         base: Point<Pixels>,
-        width: f32,
         window: &mut Window,
         cx: &mut App,
     ) {
+        let width = f32::from(line.width);
         let (above, below) = (self.size * 1.2, self.size * 0.5);
         // 推斜後右上角會超出原本的寬度。
         let extra = (above * SLANT).ceil();
         let (w, h) = ((width + extra * 2.0).ceil(), (above + below).ceil());
         let (family, size, weight) = (self.family, self.size, self.weight.0);
         let han = i18n::han_font(cx);
-        let shift = -SLANT * above;
+        let x = extra + SLANT * above;
+        let mut parts = String::new();
+        for (from, part) in scripts(&line.text) {
+            let left = f32::from(line.x_for_index(from));
+            let wide = f32::from(line.x_for_index(from + part.len())) - left;
+            // 只有空白時沒有東西可以畫。
+            if part.trim().is_empty() || wide <= 0.0 {
+                continue;
+            }
+            parts.push_str(&format!(
+                r#"<text x="{left}" y="{above}" textLength="{wide}" lengthAdjust="spacingAndGlyphs">{}</text>"#,
+                by_script(part, &han)
+            ));
+        }
+        let slant = -SLANT;
         let data = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><g transform="matrix(1 0 {slant} 1 {x} 0)"><text x="0" y="{above}" textLength="{width}" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="0.3" stroke-linejoin="round">{text}</text></g></svg>"#,
-            slant = -SLANT,
-            x = extra - shift,
-            text = by_script(text, &han),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><g transform="matrix(1 0 {slant} 1 {x} 0)" xml:space="preserve" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="0.3" stroke-linejoin="round">{parts}</g></svg>"#,
         );
         let key = format!(
-            "{}slant/{family}/{size}/{weight}/{width}/{}/{text}",
+            "{}slant/{family}/{size}/{weight}/{width}/{}/{}",
             assets::PREFIX,
-            i18n::lang(cx).tag()
+            i18n::lang(cx).tag(),
+            line.text
         );
         let bounds = Bounds {
             origin: base - point(px(extra), px(above)),
@@ -294,13 +306,40 @@ impl Type {
     }
 }
 
+/// 諺文、注音、假名、漢字與全形標點。內附的字型沒有這些字。
+fn is_wide(c: char) -> bool {
+    matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}')
+}
+
+/// 在換字型的地方切開，附上每一段的位置。
+fn scripts(text: &str) -> Vec<(usize, &str)> {
+    let mut parts = Vec::new();
+    let (mut start, mut before) = (0, None);
+    for (ix, c) in text.char_indices() {
+        // 空白跟著前面的字。
+        let wide = if c == ' ' {
+            before.unwrap_or(false)
+        } else {
+            is_wide(c)
+        };
+        if before.is_some_and(|before| before != wide) {
+            parts.push((start, &text[start..ix]));
+            start = ix;
+        }
+        before = Some(wide);
+    }
+    if start < text.len() {
+        parts.push((start, &text[start..]));
+    }
+    parts
+}
+
 /// 沒有的字，向量圖會隨便找一個字型，寬度就和畫面上的不同，所以直接指定。
 fn by_script(text: &str, han: &str) -> String {
     let mut out = String::new();
     let mut inside = false;
     for c in text.chars() {
-        // 諺文、注音、假名、漢字與全形標點。
-        let wide = matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}');
+        let wide = is_wide(c);
         if wide != inside {
             if wide {
                 out.push_str(&format!("<tspan font-family=\"'{han}'\">"));
@@ -379,6 +418,16 @@ mod tests {
             by_script("합계", "H"),
             r#"<tspan font-family="'H'">합계</tspan>"#
         );
+    }
+
+    #[test]
+    fn mixed_text_is_split_where_the_font_changes() {
+        assert_eq!(
+            scripts("斜體 with 中文 end"),
+            [(0, "斜體 "), (7, "with "), (12, "中文 "), (19, "end")]
+        );
+        assert_eq!(scripts("only"), [(0, "only")]);
+        assert_eq!(scripts(""), []);
     }
 
     #[test]

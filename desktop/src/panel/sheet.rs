@@ -11,7 +11,7 @@ use crate::{
         page::Page,
         view::{Ink, Selection, Shared, View},
     },
-    theme::{color, palette},
+    theme::{color, mix, palette},
     ui::{self, Hot, icon, label},
 };
 use gpui_kit::{
@@ -290,8 +290,8 @@ impl Panel {
     ) -> AnyElement {
         let colors = palette(cx);
         let screen = window.viewport_size().map(f32::from);
-        let close = Hot::new("sheet-close", 0, window, cx);
-        let close = close
+        let hot = Hot::new("sheet-close", 0, window, cx);
+        let close = hot
             .bind(div())
             .role(Role::Button)
             .aria_label(t(k::CLOSE, cx))
@@ -303,8 +303,12 @@ impl Panel {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .child(icon("close", 16.8, colors.secondary))
-            .children(close.ring(8.0, cx));
+            .child(icon(
+                "close",
+                16.8,
+                mix(colors.secondary, colors.red, hot.t),
+            ))
+            .children(hot.ring(8.0, cx));
         let focused = sheet.title.is_focused(window) && ui::by_keyboard(window);
         let heading = div()
             .id("sheet-title")

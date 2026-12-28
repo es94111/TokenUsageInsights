@@ -334,13 +334,7 @@ impl Cost {
     }
 
     /// 金額與標示放在同一行，金額太長時先縮短標示。
-    pub fn line(
-        &self,
-        id: &'static str,
-        text: Label,
-        size: f32,
-        cx: &App,
-    ) -> impl IntoElement + use<> {
+    pub fn line(&self, id: impl Into<ElementId>, text: Label, size: f32, cx: &App) -> AnyElement {
         let colors = palette(cx);
         let mark = |text: String, tint| label(text, size, ui::SEMIBOLD, tint).cut();
         let guess = self.guess.map(|text| mark(text.into(), colors.muted));
@@ -356,6 +350,7 @@ impl Cost {
             .child(text)
             .children(guess)
             .children(note)
+            .into_any_element()
     }
 
     pub fn text(&self) -> String {
@@ -387,6 +382,16 @@ impl Cost {
     /// 只看金額的寬度。表格要和沒有標示時一樣寬，標示改用 [`Cost::within`] 排。
     pub fn plain_width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
         self.labels(cx).0.width(window, cx)
+    }
+
+    /// 標示在 `room` 裡要排成幾行。
+    pub fn note_lines(&self, room: f32, window: &Window, cx: &App) -> usize {
+        let (_, notes) = self.labels(cx);
+        if notes_width(&notes, window, cx) > room {
+            notes.len()
+        } else {
+            1
+        }
     }
 
     /// 欄位不夠寬時，兩個標示排成兩行。
@@ -501,10 +506,14 @@ pub(super) fn plain_row(
 }
 
 pub(super) fn placeholder(text: &'static str, cx: &App) -> AnyElement {
+    placeholder_in(text, palette(cx).muted, cx)
+}
+
+pub(super) fn placeholder_in(text: &'static str, tint: Hsla, _: &App) -> AnyElement {
     ui::row()
         .h(px(64.0))
         .justify_center()
-        .child(label(text, 13.12, ui::REGULAR, palette(cx).muted))
+        .child(label(text, 13.12, ui::REGULAR, tint))
         .into_any_element()
 }
 

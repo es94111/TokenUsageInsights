@@ -442,8 +442,18 @@ impl Panel {
             let below = f32::from(origin.y + place.size.height) + 4.0;
             let strip = self.strip(window);
             if dates {
-                // 高度固定，下方放不下時往上移。
-                let top = below.min(room - 330.0).max(strip);
+                // 五週的月份高 251，六週的高 283。下方放得下五週就放下方；放不下時放到欄位
+                // 上方，不蓋住欄位。上下都放不下才靠著視窗下緣。
+                const USUAL: f32 = 251.0;
+                const TALLEST: f32 = 283.0;
+                let above = f32::from(origin.y) - 4.0 - TALLEST;
+                let top = if below + USUAL <= room {
+                    below.min(room - USUAL)
+                } else if above >= strip {
+                    above
+                } else {
+                    (room - TALLEST).max(strip)
+                };
                 // 全域搜尋的日期欄比較窄。
                 let width = place.size.width.max(px(251.0));
                 let most = window.viewport_size().width - width - px(12.0);

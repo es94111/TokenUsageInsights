@@ -517,7 +517,8 @@ impl Panel {
         let mut rows: Vec<_> = usage.iter().collect();
         rows.sort_by_key(|device| std::cmp::Reverse(device.total_tokens));
         rows.into_iter()
-            .map(|usage| {
+            .enumerate()
+            .map(|(ix, usage)| {
                 let known = devices.iter().find(|device| match &usage.device_id {
                     Some(id) => device.id == *id,
                     None => device.is_local,
@@ -530,13 +531,14 @@ impl Panel {
                 let sessions = m::device_sessions(i18n::lang(cx), usage.total_sessions as u64);
                 let (cost, estimated) = (usage.cost_usd, usage.estimated_cost_usd);
                 let cost = super::table::Cost::new(cost, estimated, usage.unpriced_tokens, cx);
-                let cost = cost.spoken();
                 let tokens = format::token(usage.total_tokens as f64);
                 let stale = known
                     .and_then(|device| device.published_at.as_deref())
                     .and_then(|time| stale_since(time, cx));
+                let faint = |text: String| label(text, 11.0, ui::REGULAR, colors.muted);
+                let (id, amount) = (("device-cost", ix), faint(cost.text()));
                 ui::column()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(
                         ui::row()
                             .justify_between()
@@ -554,13 +556,10 @@ impl Panel {
                         ),
                     )
                     .child(
-                        label(
-                            format!("{cost} · {sessions}"),
-                            11.0,
-                            ui::REGULAR,
-                            colors.muted,
-                        )
-                        .cut(),
+                        ui::row()
+                            .gap(px(3.0))
+                            .child(cost.line(id, amount, 12.48, cx))
+                            .child(faint(format!("· {sessions}")).cut()),
                     )
                     .children(stale.map(|text| label(text, 11.0, ui::REGULAR, colors.red).cut()))
             })
@@ -691,7 +690,7 @@ impl Panel {
             .flex_1()
             .tooltip(ui::hint(names[0].into()))
             .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx)))
-            .child(icon("chevron-left", 16.8, tint));
+            .child(icon("chevron-left", 16.0, tint));
         let (now, tint) = side_button("now", names[1], locked, window, cx);
         // 原版是 1 : 2 : 1，但各自先扣掉 7 的內距。
         let now = now
@@ -703,10 +702,10 @@ impl Panel {
             .flex_1()
             .tooltip(ui::hint(names[2].into()))
             .on_click(cx.listener(|this, _, _, cx| this.step(1, cx)))
-            .child(icon("chevron-right", 16.8, tint));
+            .child(icon("chevron-right", 16.0, tint));
 
         let hot = Hot::new("reload", 180, window, cx);
-        let glyph = icon("refresh", 16.8, mix(colors.secondary, colors.accent, hot.t));
+        let glyph = icon("refresh", 16.0, mix(colors.secondary, colors.accent, hot.t));
         let busy = self.is_busy() && self.quiet;
         let reload = hot
             .bind(div())

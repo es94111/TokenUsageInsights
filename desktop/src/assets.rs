@@ -46,11 +46,40 @@ impl AssetSource for Assets {
     }
 }
 
+/// 停用字型的附標定位（`mark`），只改記憶體裡的內容，內附的檔案維持原樣。
+///
+/// IBM Plex 把反引號與 `´`、`¨` 也當成可以疊在字母上的符號，macOS 照做之後 `day` 會變成 daỳ。
+/// Chrome 不會。`é` 這類字有自己的字形，不受影響。
+fn without_marks(font: &[u8]) -> Vec<u8> {
+    let mut font = font.to_vec();
+    for at in mark_features(&font).unwrap_or_default() {
+        font[at..at + 4].copy_from_slice(b"none");
+    }
+    font
+}
+
+/// `GPOS` 表的功能清單裡，每一個 `mark` 名稱的位置。
+fn mark_features(font: &[u8]) -> Option<Vec<usize>> {
+    let short = |at: usize| Some(u16::from_be_bytes(font.get(at..at + 2)?.try_into().ok()?));
+    let long = |at: usize| Some(u32::from_be_bytes(font.get(at..at + 4)?.try_into().ok()?));
+    let count = short(4)? as usize;
+    let mut tables = (0..count).map(|ix| 12 + ix * 16);
+    let table = tables.find(|at| font.get(*at..at + 4) == Some(b"GPOS"))?;
+    let table = long(table + 8)? as usize;
+    let list = table + short(table + 6)? as usize;
+    let names = (0..short(list)? as usize).map(|ix| list + 2 + ix * 6);
+    Some(
+        names
+            .filter(|at| font.get(*at..at + 4) == Some(b"mark"))
+            .collect(),
+    )
+}
+
 pub fn load_fonts(cx: &App) {
     let fonts = FILES
         .iter()
         .filter(|file| file.0.starts_with("fonts/"))
-        .map(|file| Cow::Borrowed(file.1))
+        .map(|file| Cow::Owned(without_marks(file.1)))
         .collect();
     cx.text_system()
         .add_fonts(fonts)
@@ -60,6 +89,21 @@ pub fn load_fonts(cx: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_mark_feature_is_turned_off() {
+        let fonts = FILES.iter().filter(|file| file.0.starts_with("fonts/"));
+        for (name, font) in fonts {
+            let changed = without_marks(font);
+            let places = mark_features(font).unwrap();
+            assert!(!places.is_empty() || name.contains("Mono"), "{name}");
+            assert_eq!(mark_features(&changed), Some(Vec::new()), "{name}");
+            let differs = (0..font.len()).filter(|ix| font[*ix] != changed[*ix]);
+            let inside = |ix: usize| places.iter().any(|at| (*at..at + 4).contains(&ix));
+            assert!(differs.into_iter().all(inside), "{name}");
+        }
+        assert_eq!(without_marks(b"not a font"), b"not a font");
+    }
 
     #[test]
     fn every_embedded_file_can_be_found() {

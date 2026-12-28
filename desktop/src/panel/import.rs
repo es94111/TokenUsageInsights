@@ -606,16 +606,15 @@ impl Panel {
                 .aria_label(format!("{}: {value}", t(name, cx)))
                 .tooltip(ui::hint(value.clone()))
                 .w(px(half))
-                .h(px(71.0))
                 .px(px(16.0))
-                .pt(px(14.0))
+                .py(px(14.0))
                 .gap(px(6.0))
                 .rounded(px(12.0))
                 .border_1()
                 .border_color(colors.border)
                 .bg(colors.surface_1)
-                .child(label(t(name, cx), 12.0, ui::SEMIBOLD, colors.secondary))
-                .child(label(value, 14.0, ui::BOLD, colors.text).cut())
+                .child(label(t(name, cx), 12.0, ui::SEMIBOLD, colors.secondary).natural())
+                .child(label(value, 14.0, ui::BOLD, colors.text).natural().cut())
         });
         let facts = ui::row().flex_wrap().gap(px(12.0)).children(facts);
         let (text, ground, edge, tint) = match import.check() {
@@ -661,11 +660,10 @@ impl Panel {
             .bg(ground)
             .child(result);
         let ready = import.is_ready();
-        let cancel = big_button("import-cancel", t(k::CANCEL, cx), false, window, cx)
+        let cancel = big_button("import-cancel", t(k::CANCEL, cx), false, true, window, cx)
             .on_click(cx.listener(|this, _, window, cx| this.close_sheet(window, cx)));
         let confirm = t(k::IMPORT_CONFIRM_BUTTON, cx);
-        let confirm = big_button("import-confirm", confirm, true, window, cx)
-            .when(!ready, |button| button.opacity(0.6).cursor_not_allowed())
+        let confirm = big_button("import-confirm", confirm, true, ready, window, cx)
             .on_click(cx.listener(|this, _, window, cx| this.run_import(window, cx)));
         let body = ui::column()
             .p(px(SIDE))
@@ -727,7 +725,7 @@ impl Panel {
             .border_color(edge)
             .bg(mix(colors.select, colors.select_hover, hot.t))
             .child(label(shown, 16.0, ui::MEDIUM, colors.text))
-            .child(icon("chevron-down", 16.0, colors.text))
+            .child(icon("select-chevron", 16.0, colors.text))
             .child(ui::remember(self.boxes[Which::Target as usize].clone()))
             .children(hot.outer_ring(8.0, cx))
     }

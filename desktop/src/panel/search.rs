@@ -881,6 +881,7 @@ impl Panel {
             .bg(colors.surface_hover.opacity(clear.t))
             .child(icon("close", 17.6, mix(colors.muted, colors.text, clear.t)))
             .children(clear.ring(8.0, cx));
+        let red = mix(colors.secondary, colors.red, close.t);
         let close = close
             .bind(div())
             .role(Role::Button)
@@ -893,7 +894,7 @@ impl Panel {
             .items_center()
             .justify_center()
             .rounded(px(8.0))
-            .child(icon("close", 16.8, colors.secondary))
+            .child(icon("close", 16.8, red))
             .children(close.ring(8.0, cx));
         let escape = ui::row()
             .flex_none()
@@ -1010,7 +1011,7 @@ impl Panel {
             .border_color(edge)
             .bg(mix(colors.select, colors.select_hover, hot.t))
             .child(text(shown))
-            .child(icon("chevron-down", 12.0, colors.text))
+            .child(icon("select-chevron", 12.0, colors.text))
             .child(ui::remember(self.boxes[kind as usize].clone()))
             .children(hot.outer_ring(8.0, cx));
         (field.into_any_element(), width)

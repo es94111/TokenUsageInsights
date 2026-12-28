@@ -16,8 +16,8 @@ use crate::{
         flow::{self, Inline, Style},
         markdown::visible,
     },
-    theme::{mix, palette},
-    ui::{self, Hot, Label, mono},
+    theme::{color, mix, palette},
+    ui::{self, Hot, Label, icon, mono},
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, Context, Div, Entity, FontWeight, Hsla,
@@ -275,6 +275,8 @@ impl Panel {
         let colors = palette(cx);
         let input = prices.search.read(cx).presentation();
         let focused = input.focus_handle().is_focused(window);
+        let empty = prices.search.read(cx).value().is_empty();
+        let clear = Hot::new("prices-search-clear", 0, window, cx);
         let field = Input::new(&prices.search)
             .id("prices-search")
             .aria_label(t(k::PRICING_SEARCH, cx))
@@ -296,7 +298,39 @@ impl Panel {
             .border_color(colors.border)
             .bg(colors.surface_2)
             .child(div().flex_1().min_w_0().child(field))
+            .when(!empty, |field| {
+                field.child(
+                    clear
+                        .bind(ui::row())
+                        .role(Role::Button)
+                        .aria_label(t(k::DRAWER_SEARCH_CLEAR, cx))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Some(search) = this.price_search() {
+                                search.update(cx, |search, cx| {
+                                    search.clean(window, cx);
+                                    search.focus(window, cx);
+                                });
+                            }
+                        }))
+                        .relative()
+                        .size(px(16.0))
+                        .justify_center()
+                        .child(icon(
+                            "clear",
+                            12.0,
+                            colors.is(color(0xffffff, 1.0), color(0x4a79bd, 1.0)),
+                        ))
+                        .children(clear.ring(4.0, cx)),
+                )
+            })
             .when(focused, |field| field.child(ui::ring(6.0, cx).m(px(-1.0))))
+    }
+
+    fn price_search(&self) -> Option<Entity<InputState>> {
+        match &self.sheet.as_ref()?.kind {
+            super::sheet::Kind::Prices(prices) => Some(prices.search.clone()),
+            _ => None,
+        }
     }
 
     fn prices_table(
@@ -329,7 +363,7 @@ impl Panel {
             } else {
                 k::PRICING_NO_MATCH
             };
-            table::placeholder(t(text, cx), cx)
+            table::placeholder_in(t(text, cx), palette(cx).text, cx)
         });
         let panel = cx.entity();
         let rows = list(prices.list.clone(), move |ix, window, cx| {

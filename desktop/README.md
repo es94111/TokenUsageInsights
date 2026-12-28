@@ -68,7 +68,7 @@ SCENE="demo light 1440x900 click:140,455 press:left" DB=<資料庫> SHOTS=<輸�
 
 ## 字型與標誌
 
-`assets/` 內附 IBM Plex Sans 與 IBM Plex Mono（SIL OFL 1.1，未修改），授權文字在 `assets/licenses/`。各工具的標誌屬於各公司的商標，只用來標示資料來源。
+`assets/` 內附 IBM Plex Sans 與 IBM Plex Mono（SIL OFL 1.1，檔案未修改；載入時只在記憶體裡停用附標定位，反引號才不會疊到字母上），授權文字在 `assets/licenses/`。各工具的標誌屬於各公司的商標，只用來標示資料來源。
 
 ## 已知問題
 

@@ -366,8 +366,18 @@ impl Reader {
             "b" | "strong" | "summary" => "b",
             "i" | "em" => "i",
             "del" | "s" | "strike" => "s",
-            "p" | "div" | "span" | "details" | "sub" | "sup" | "kbd" | "small" | "u" | "ins"
-            | "center" => return true,
+            "sup" | "sub" => {
+                let up = name[..end].eq_ignore_ascii_case("sup");
+                self.look.script = match (closing, up) {
+                    (true, _) => 0,
+                    (false, true) => 1,
+                    (false, false) => -1,
+                };
+                return true;
+            }
+            "p" | "div" | "span" | "details" | "kbd" | "small" | "u" | "ins" | "center" => {
+                return true;
+            }
             _ => return false,
         };
         let known = self.tags.iter().rposition(|open| *open == kind);
