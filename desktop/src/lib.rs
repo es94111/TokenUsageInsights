@@ -10,6 +10,7 @@ pub mod lane;
 pub mod link;
 pub mod panel;
 pub mod report;
+pub mod select;
 pub mod settings;
 pub mod text;
 pub mod theme;

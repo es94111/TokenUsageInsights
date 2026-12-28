@@ -4,6 +4,7 @@ use super::{Click, GUTTER, Panel, is_narrow, margin, popup::Which, spin};
 use crate::{
     agents,
     i18n::{k, t, t_agent},
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, icon, label},
 };
@@ -89,6 +90,7 @@ impl Panel {
             .border_color(colors.border)
             .bg(colors.header)
             .occlude()
+            .child(self.grounds[2].enter(&Default::default()))
             .child(
                 ui::column()
                     .flex_1()
@@ -136,6 +138,7 @@ impl Panel {
                         cx,
                     )),
             )
+            .child(select::leave())
     }
 }
 

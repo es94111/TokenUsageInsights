@@ -1,7 +1,7 @@
 //! 各頁共用的小元件：單行文字、圖示、標誌，以及滑過與鍵盤焦點的狀態。
 
 use crate::{
-    agents, assets, i18n,
+    agents, assets, i18n, select,
     theme::{MONO, SANS, color, palette},
 };
 use gpui_kit::{
@@ -144,6 +144,7 @@ impl Label {
     }
 
     fn shape(&self, text: SharedString, window: &Window, cx: &App) -> Shaped {
+        let shown = text.clone();
         let run = TextRun {
             len: text.len(),
             font: i18n::font(self.family, self.weight, cx),
@@ -159,6 +160,7 @@ impl Label {
         let width = f32::from(line.width) + self.spacing * glyphs as f32;
         let (height, baseline) = self.line(i18n::lang(cx));
         Shaped {
+            text: shown,
             line,
             width,
             height,
@@ -203,10 +205,35 @@ impl Label {
 }
 
 pub struct Shaped {
+    /// 實際畫出來的文字，太長時已經縮短。
+    text: SharedString,
     line: gpui_kit::ShapedLine,
     width: f32,
     height: f32,
     baseline: f32,
+}
+
+impl Shaped {
+    /// 每個字的起點離左緣多遠。縮短過的文字，看不到的部分都算在「…」的位置。
+    fn stops(&self, whole: SharedString, spacing: f32) -> select::Stops {
+        let (line, width) = (self.line.clone(), self.width);
+        let cut = (self.text != whole).then(|| self.text.trim_end_matches('…').len());
+        Rc::new(move || {
+            let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+            let mut stops: Vec<_> = glyphs
+                .enumerate()
+                .map(|(ix, glyph)| {
+                    let x = f32::from(glyph.position.x) + spacing * ix as f32;
+                    (glyph.index, x)
+                })
+                .filter(|stop| cut.is_none_or(|end| stop.0 <= end))
+                .collect();
+            stops.sort_by_key(|stop| stop.0);
+            stops.dedup_by_key(|stop| stop.0);
+            stops.push((whole.len(), width));
+            stops
+        })
+    }
 }
 
 impl Element for Label {
@@ -272,8 +299,16 @@ impl Element for Label {
         shaped: &mut Shaped,
         _: &mut (),
         window: &mut Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
+        let place = Bounds {
+            origin: bounds.origin,
+            size: size(px(shaped.width), px(shaped.height)),
+        };
+        // 縮短的文字也要能複製完整的內容。
+        let whole = &self.text;
+        let stops = || shaped.stops(whole.clone(), self.spacing);
+        select::note(whole, place, false, stops, window, cx);
         self.paint_at(shaped, bounds, window);
     }
 }
@@ -453,7 +488,13 @@ impl Hot {
         }
     }
 
+    /// 按鈕：可以點、可以用鍵盤移到，裡面的文字不能選取。
     pub fn bind(&self, element: Div) -> ObservedElement<Stateful<Div>> {
+        self.bind_row(element.child(select::solid()))
+    }
+
+    /// 整列都能點的表格列，文字仍可以選取。
+    pub fn bind_row(&self, element: Div) -> ObservedElement<Stateful<Div>> {
         self.watch(element.children(self.holds.then(|| reveal(&self.focus))))
             .track_focus(&self.focus)
             .tab_index(0)

@@ -13,6 +13,7 @@ use crate::{
         format, time,
     },
     i18n::{self, k, m, t},
+    select,
     theme::{Palette, color, mix, palette},
     ui::{self, Hot, Place, label, mono},
 };
@@ -356,6 +357,7 @@ impl Kline {
             .on_action(cx.listener(|this, _: &Later, _, cx| this.pan_by(1, cx)))
             .on_action(cx.listener(|this, _: &First, _, cx| this.pan_to(0, cx)))
             .on_action(cx.listener(|this, _: &Last, _, cx| this.to_latest(cx)))
+            .child(select::solid())
             .child(ui::remember(self.track.clone()))
             .child(
                 div()
@@ -857,6 +859,7 @@ impl Render for Kline {
             .relative()
             .h(px(HEIGHT))
             .rounded(px(6.0))
+            .child(select::solid())
             .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.drag.is_none() {

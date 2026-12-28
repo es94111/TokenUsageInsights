@@ -6,6 +6,7 @@ use crate::{
     calc::{format, time},
     i18n::{self, Key, k, m, t},
     report::{self, Body, Period, is_all},
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, Label, Place, icon, label, logo, mono},
 };
@@ -93,15 +94,18 @@ impl Panel {
                                     .child(ui::enter(ui::Area::Page(self.side_scroll.clone(), 0.0)))
                                     .child(
                                         ui::column()
+                                            .relative()
                                             .w(px(INNER + 16.0))
                                             .pl(px(16.0))
                                             .gap(px(20.0))
+                                            .child(self.grounds[1].enter(&self.side_scroll))
                                             .child(self.brand(cx))
                                             .child(self.agent_picker(window, cx))
                                             .child(self.period(window, cx))
                                             .children(self.device_picker(window, cx))
                                             .child(self.when_picker(window, cx))
-                                            .children(self.summary(cx)),
+                                            .children(self.summary(cx))
+                                            .child(select::leave()),
                                     )
                                     .child(ui::leave()),
                             )

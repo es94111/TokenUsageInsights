@@ -7,6 +7,7 @@ use crate::{
     calc::time,
     lane::{Lane, Pending},
     report::{Period, Query},
+    select,
 };
 use chrono::NaiveDate;
 use gpui_kit::{App, Context, Task};
@@ -83,7 +84,9 @@ impl Panel {
 
     /// 自動刷新開著時由它負責更新。
     fn can_refresh(&self) -> bool {
-        !self.is_loading() && self.popup.is_none() && !self.live.is_on()
+        // 正在拖曳選取文字時，內容不可以跳動。
+        let selecting = self.grounds.iter().any(select::Ground::is_busy);
+        !self.is_loading() && self.popup.is_none() && !self.live.is_on() && !selecting
     }
 
     fn check_version(&self) -> Pending<Found> {

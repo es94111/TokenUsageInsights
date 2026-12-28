@@ -5,13 +5,15 @@ use crate::{
     agents,
     i18n::{self, k, m, t, t_agent},
     report::{Page, Period, is_all},
+    select,
     theme::{MONO, SANS, mix, palette},
     ui::{self, Hot, icon, label, logo},
 };
 use gpui_kit::{
     AnyElement, App, Context, Div, FontWeight, InteractiveElement as _, IntoElement as _,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    StyledText, TestSupportExt as _, TextRun, Window, div, prelude::FluentBuilder as _, px,
+    StyledText, TestSupportExt as _, TextLayout, TextRun, Window, canvas, div,
+    prelude::FluentBuilder as _, px,
 };
 
 impl Panel {
@@ -141,7 +143,7 @@ fn whole_name(agent: &str, cx: &App) -> String {
 }
 
 /// 可以換行的文字，`` ` `` 之間是等寬字。
-pub(super) fn prose(text: &str, color: gpui_kit::Hsla, cx: &App) -> StyledText {
+pub(super) fn prose(text: &str, color: gpui_kit::Hsla, cx: &App) -> Div {
     let mut runs = Vec::new();
     for (ix, part) in text.split('`').enumerate() {
         if !part.is_empty() {
@@ -156,7 +158,57 @@ pub(super) fn prose(text: &str, color: gpui_kit::Hsla, cx: &App) -> StyledText {
             });
         }
     }
-    StyledText::new(text.replace('`', "")).with_runs(runs)
+    let text = SharedString::from(text.replace('`', ""));
+    let shown = StyledText::new(text.clone()).with_runs(runs);
+    let layout = shown.layout().clone();
+    let marks = canvas(
+        |_, _, _| {},
+        move |_, _, window, cx| note_lines(&text, &layout, window, cx),
+    );
+    let marks = marks.absolute().inset_0();
+    div().relative().child(marks).child(shown)
+}
+
+/// 把折好的每一行交給選取。
+fn note_lines(text: &SharedString, layout: &TextLayout, window: &mut Window, cx: &App) {
+    let height = layout.line_height();
+    let ends = text.char_indices().map(|(ix, _)| ix).chain([text.len()]);
+    let mut rows: Vec<Vec<(usize, gpui_kit::Point<gpui_kit::Pixels>)>> = Vec::new();
+    for ix in ends {
+        let Some(at) = layout.position_for_index(ix) else {
+            continue;
+        };
+        match rows.last_mut().filter(|row| row[0].1.y == at.y) {
+            Some(row) => row.push((ix, at)),
+            None => rows.push(vec![(ix, at)]),
+        }
+    }
+    let count = rows.len();
+    for (row, stops) in rows.iter().enumerate() {
+        let (start, origin) = stops[0];
+        let end = rows.get(row + 1).map_or(text.len(), |next| next[0].0);
+        let mut stops: Vec<_> = (stops.iter())
+            .map(|(ix, at)| (ix - start, f32::from(at.x - origin.x)))
+            .collect();
+        let width = stops.last().map_or(0.0, |stop| stop.1);
+        // 折行的地方，最後一個字的右緣看不出來，用半個字高估計。
+        let last = row + 1 == count;
+        let width = if last {
+            width
+        } else {
+            width + f32::from(height) * 0.6
+        };
+        if !last {
+            stops.push((end - start, width));
+        }
+        let place = gpui_kit::Bounds {
+            origin,
+            size: gpui_kit::size(px(width), height),
+        };
+        let part = SharedString::from(text[start..end].to_string());
+        let stops = move || -> select::Stops { std::rc::Rc::new(move || stops.clone()) };
+        select::note(&part, place, !last, stops, window, cx);
+    }
 }
 
 pub(super) fn big_button(

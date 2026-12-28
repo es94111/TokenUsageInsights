@@ -20,6 +20,7 @@ use crate::{
     },
     i18n::{Key, k, t},
     report::{Page, is_all},
+    select,
     theme::{Palette, color, mix, palette},
     ui::{self, Hot, icon, label, mono},
 };
@@ -856,7 +857,11 @@ impl Panel {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_session(at, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !select::was_dragged(window) {
+                    this.open_session(at, window, cx);
+                }
+            }))
             .children(cells)
             .into_any_element()
     }
@@ -881,13 +886,15 @@ impl Panel {
         let text = title(session);
         let full = SharedString::from(text.clone());
         let name = hot
-            .bind(div())
+            .bind_row(div())
             .role(Role::Button)
             .aria_label(format!("{}: {text}", t(k::OPEN_SESSION, cx)))
             .tooltip(ui::hint(full))
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.open_session(at, window, cx);
+                if !select::was_dragged(window) {
+                    this.open_session(at, window, cx);
+                }
             }))
             .relative()
             .flex()

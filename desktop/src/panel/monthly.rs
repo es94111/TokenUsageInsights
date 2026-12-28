@@ -14,6 +14,7 @@ use crate::{
     chart::stacked::Metric,
     i18n::{self, Key, k, m, t},
     report::{Overview, Page, Part, is_all},
+    select,
     theme::{mix, palette},
     ui::{self, Hot, label, mono, slot},
 };
@@ -362,7 +363,11 @@ impl Panel {
                     .join(" · "),
             )
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_part(&date, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !select::was_dragged(window) {
+                    this.open_part(&date, cx);
+                }
+            }))
             .children(cells)
             .child(
                 columns

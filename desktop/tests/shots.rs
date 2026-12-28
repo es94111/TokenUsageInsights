@@ -27,6 +27,8 @@ use token_panel::{
 enum Do {
     Hover(f32, f32),
     Click(f32, f32),
+    /// 從一點拖曳到另一點，選取文字。
+    Drag((f32, f32), (f32, f32)),
     Press(&'static str),
     Scroll(f32),
     /// 在滑鼠所在的地方左右捲動。
@@ -250,6 +252,10 @@ fn custom(text: &str) -> Scene {
         };
         match part.split_once(':') {
             Some(("click", at)) => steps.push(Click(numbers(at).0, numbers(at).1)),
+            Some(("drag", path)) => {
+                let (from, to) = path.split_once('-').expect("drag:x,y-x,y");
+                steps.push(Drag(numbers(from), numbers(to)));
+            }
             Some(("hover", at)) => steps.push(Hover(numbers(at).0, numbers(at).1)),
             Some(("press", keys)) => steps.push(Press(leak(keys))),
             Some(("type", text)) => steps.push(Type(leak(text))),
@@ -367,6 +373,11 @@ fn main() {
                     window.render_frame(cx);
                     click(x, y, window, cx);
                 }
+                Drag(from, to) => {
+                    hover(from.0, from.1, window, cx);
+                    window.render_frame(cx);
+                    drag(from, to, window, cx);
+                }
                 Press(keys) => window.press(keys, cx),
                 Type(text) => window.input(text, cx),
                 Session(id) => panel.update(cx, |panel, cx| {
@@ -428,6 +439,31 @@ fn hover(x: f32, y: f32, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) 
         modifiers: Modifiers::default(),
     };
     window.dispatch_event(PlatformInput::MouseMove(event), cx);
+}
+
+fn drag(from: (f32, f32), to: (f32, f32), window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    let button = gpui_kit::MouseButton::Left;
+    let down = gpui_kit::MouseDownEvent {
+        button,
+        position: point(px(from.0), px(from.1)),
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    let position = point(px(to.0), px(to.1));
+    let moved = MouseMoveEvent {
+        position,
+        pressed_button: Some(button),
+        modifiers: Modifiers::default(),
+    };
+    window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+    let up = gpui_kit::MouseUpEvent {
+        button,
+        position,
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseUp(up), cx);
 }
 
 fn click(x: f32, y: f32, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {

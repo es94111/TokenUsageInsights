@@ -10,6 +10,7 @@ use crate::{
     agents,
     calc::format,
     i18n::{self, k, m, t},
+    select,
     theme::palette,
     ui::{self, Hot, framed_logo, label, mono, slot},
 };
@@ -222,7 +223,7 @@ impl Panel {
             cells.push(place(7).child(cost_cell));
             cells.push(place(8).child(meter(&id, usage.total_cost_usd, all.total_cost_usd, cx)));
             body.push(
-                hot.bind(div())
+                hot.bind_row(div())
                     .role(Role::Button)
                     .aria_label(format!(
                         "{} · {} · {}",
@@ -230,7 +231,11 @@ impl Panel {
                         numbers[4],
                         cost.spoken()
                     ))
-                    .on_click(cx.listener(move |this, _, _, cx| this.show_agent(&open, cx)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !select::was_dragged(window) {
+                            this.show_agent(&open, cx);
+                        }
+                    }))
                     .relative()
                     .top(px(-hot.jump()))
                     .h(px(slot(top, 41.406, ix)))

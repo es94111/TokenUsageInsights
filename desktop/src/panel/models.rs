@@ -14,6 +14,7 @@ use crate::{
     calc::{format, time},
     i18n::{self, k, m, t},
     report::{self, Page, Period, is_all},
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, framed_logo, label, mono, slot},
 };
@@ -573,13 +574,17 @@ impl Panel {
         let device = self.device_name(session.device_id.as_deref(), cx);
         let tokens = format::token(session.total_tokens as f64);
         let end = |width: f32| div().flex().flex_none().w(px(width)).justify_end();
-        hot.bind(ui::row())
+        hot.bind_row(ui::row())
             .role(Role::Button)
             .aria_label(format!(
                 "{}: {time} · {tokens} · {name}",
                 t(k::OPEN_SESSION, cx)
             ))
-            .on_click(cx.listener(move |this, _, window, cx| this.open_drilled(at, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !select::was_dragged(window) {
+                    this.open_drilled(at, window, cx);
+                }
+            }))
             .relative()
             .h(px(55.5))
             .px(px(12.0))

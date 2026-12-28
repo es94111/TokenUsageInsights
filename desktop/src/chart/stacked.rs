@@ -11,6 +11,7 @@ use super::{
 use crate::{
     calc::format,
     i18n::{k, t},
+    select,
     theme::{mix, palette},
     ui,
 };
@@ -416,6 +417,7 @@ impl Render for Stacked {
             .relative()
             .h(px(HEIGHT))
             .rounded(px(6.0))
+            .child(select::solid())
             .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .when(self.pointer.now().is_some(), |chart| chart.cursor_pointer())
             .on_mouse_move(

@@ -11,6 +11,7 @@ use super::{
 use crate::{
     calc::{format, labels},
     i18n::{k, t},
+    select,
     theme::{color, mix, palette},
     ui,
 };
@@ -657,6 +658,7 @@ impl Render for Trend {
             .relative()
             .h(px(kind.height()))
             .rounded(px(6.0))
+            .child(select::solid())
             .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .when(self.pointer.now().is_some(), |chart| chart.cursor_pointer())
             .on_mouse_move(

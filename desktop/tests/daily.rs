@@ -1291,3 +1291,114 @@ async fn the_guide_lists_every_source_and_copies_commands(cx: &mut TestAppContex
     test.click("guide-back");
     assert_eq!(test.label("sheet-title").unwrap(), list);
 }
+
+/// 在兩點之間按著滑鼠拖曳。
+fn drag(from: (f32, f32), to: (f32, f32), window: &mut Window, cx: &mut App) {
+    let spot = |(x, y): (f32, f32)| point(px(x), px(y));
+    let pressed_button = Some(gpui_kit::MouseButton::Left);
+    let down = gpui_kit::MouseDownEvent {
+        position: spot(from),
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseDown(down), cx);
+    for position in [
+        point(px((from.0 + to.0) / 2.0), px((from.1 + to.1) / 2.0)),
+        spot(to),
+    ] {
+        let moved = MouseMoveEvent {
+            position,
+            pressed_button,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        window.render_frame(cx);
+    }
+    let up = gpui_kit::MouseUpEvent {
+        position: spot(to),
+        click_count: 1,
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    window.render_frame(cx);
+}
+
+/// 報表上的文字可以拖曳選取並複製；拖曳不會開啟那一列，按鈕不能選。
+#[gpui_kit::test]
+async fn text_on_the_report_can_be_selected_and_copied(cx: &mut TestAppContext) {
+    let database = Database::new("select");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let copied = |test: &mut Test| {
+        test.cx
+            .write_to_clipboard(ClipboardItem::new_string("-".into()));
+        test.press("secondary-c");
+        let item = test.cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    };
+    let area = |test: &mut Test, id: gpui_kit::ElementId| {
+        test.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find(id).bounds();
+            let [left, top] = [bounds.left(), bounds.top()].map(f32::from);
+            let [right, bottom] = [bounds.right(), bounds.bottom()].map(f32::from);
+            (left, top, right, bottom)
+        })
+    };
+    // 兩列會話表：同一列的各欄用 Tab 隔開。
+    let first = area(&mut test, ("session-row", 0usize).into());
+    let second = area(&mut test, ("session-row", 1usize).into());
+    let names = test.sessions();
+    test.update(|window, cx| {
+        drag(
+            (first.0 + 2.0, first.1 + 3.0),
+            (second.2 - 2.0, second.3 - 3.0),
+            window,
+            cx,
+        );
+    });
+    let text = copied(&mut test);
+    assert!(
+        text.contains(&names[0]) && text.contains(&names[1]),
+        "{text}"
+    );
+    assert!(
+        text.lines().any(|line| line.matches('\t').count() >= 4),
+        "{text}"
+    );
+    test.chat_ready();
+    assert_eq!(test.label("chat-title"), None, "拖曳不可以開啟會話");
+
+    // 按一下會取消選取，並開啟會話。
+    test.click(("session-row", 0usize));
+    test.chat_ready();
+    assert!(test.label("chat-title").is_some());
+    test.press("escape");
+    assert_eq!(copied(&mut test), "-");
+
+    // 從可以點的列開始拖曳也能選，而且不會切換 Agent。
+    let share = area(&mut test, ("share", 0usize).into());
+    let next = area(&mut test, ("share", 1usize).into());
+    test.update(|window, cx| {
+        let (from, to) = ((share.0 + 1.0, share.1 + 2.0), (next.2 - 2.0, next.3 - 2.0));
+        drag(from, to, window, cx);
+    });
+    test.ready();
+    let text = copied(&mut test);
+    assert!(
+        text.contains("Codex") && text.contains("Claude Code"),
+        "{text}"
+    );
+    assert!(
+        test.label(("share", 0usize)).is_some(),
+        "拖曳不可以切換 Agent"
+    );
+
+    // 側欄的日期按鈕是按鈕，不能選。
+    let date = area(&mut test, "date-select".into());
+    test.update(|window, cx| {
+        let middle = (date.1 + date.3) / 2.0;
+        drag((date.0 + 4.0, middle), (date.2 - 4.0, middle), window, cx);
+    });
+    assert_eq!(copied(&mut test), "-");
+}

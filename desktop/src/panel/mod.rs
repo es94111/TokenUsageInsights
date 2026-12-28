@@ -32,6 +32,7 @@ use crate::{
     lane::Lane,
     link::{Link, Tab},
     report::{self, Body, Page, Period, Query, is_all},
+    select::{self, Ground},
     settings::{Settings, Store},
     theme::{self, palette},
     ui::{self, icon, label, mono, quart},
@@ -74,6 +75,7 @@ actions!(
         SpaceUp,
         CopyLink,
         OpenLink,
+        CopyText,
     ]
 );
 
@@ -160,6 +162,8 @@ pub struct Panel {
     /// 讀記錄檔可能很慢，所以有自己的執行緒。
     chats: Lane,
     finder: search::Finder,
+    /// 可以選取文字的地方：報表內容、側欄與頁首。
+    grounds: [Ground; 3],
     /// 正在收集新的用量。
     collecting: bool,
     /// 正在寫入資料庫或等待選擇檔案。
@@ -249,6 +253,7 @@ impl Panel {
             chat: None,
             chats,
             finder,
+            grounds: Default::default(),
             collecting: false,
             writing: false,
             sheet: None,
@@ -387,6 +392,14 @@ impl Panel {
         self.notify(Kind::Done, t(k::PANEL_LINK_COPIED, cx), cx);
     }
 
+    /// 複製報表上選取的文字。
+    fn copy_text(&mut self, cx: &mut Context<Self>) {
+        match self.grounds.iter().find_map(Ground::text) {
+            Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
+            None => cx.propagate(),
+        }
+    }
+
     /// 開啟剪貼簿裡的報表網址。
     fn paste_link(&mut self, cx: &mut Context<Self>) {
         let text = cx.read_from_clipboard().and_then(|item| item.text());
@@ -449,6 +462,8 @@ impl Panel {
         let quietly = self.followed(result.is_ok(), cx);
         match result {
             Ok(page) => {
+                // 報表的內容改變，原本選到的位置就不對了。
+                self.grounds.iter().for_each(Ground::clear);
                 let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
                 let same_day = (self.page.as_ref()).is_some_and(|old| {
                     old.query.period == page.query.period && old.query.agent == page.query.agent
@@ -1045,9 +1060,11 @@ impl Render for Panel {
                             .pl(px(margin))
                             .pr(px(margin + GUTTER))
                             .opacity(dim)
+                            .child(self.grounds[0].enter(&self.scroll))
                             .child(ui::enter(ui::Area::Page(self.scroll.clone(), head)))
                             .child(self.content(sidebar, window, cx))
-                            .child(ui::leave()),
+                            .child(ui::leave())
+                            .child(select::leave()),
                     ),
             )
             .child(self.header(head, window, cx))
@@ -1092,6 +1109,7 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &popup::Close, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &CopyLink, _, cx| this.copy_link(cx)))
             .on_action(cx.listener(|this, _: &OpenLink, _, cx| this.paste_link(cx)))
+            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy_text(cx)))
             .on_action(cx.listener(|this, _: &LineUp, window, cx| {
                 this.scroll_page(|at, _| at - 40.0, window, cx)
             }))
