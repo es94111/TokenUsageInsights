@@ -8185,7 +8185,7 @@ function renderPriceTable() {
 function costMarkup(cost, unpricedTokens, estimatedCost) {
   const state = unpricedState(cost, unpricedTokens);
   const guess = estimatedState(cost, estimatedCost);
-  const guessHint = guess === 'none' ? '' : escapeHtml(`${t('estimated_note').replace('{cost}', formatCost(estimatedCost))}。${t('cost_note_hint')}`);
+  const guessHint = guess === 'none' ? '' : escapeHtml(`${t('estimated_note').replace('{cost}', formatCost(estimatedCost))}\n${t('cost_note_hint')}`);
   const guessed = guess === 'none' ? '' : `<span class="estimated" title="${guessHint}"> ${escapeHtml(t(`estimated_${guess}`))}</span>`;
   if (state === 'none') return `${escapeHtml(formatCost(cost || 0))}${guessed}`;
   const hint = escapeHtml(t('unpriced_hint').replace('{tokens}', formatToken(unpricedTokens)));
