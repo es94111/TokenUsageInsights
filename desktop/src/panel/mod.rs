@@ -4,7 +4,9 @@ mod cards;
 pub mod chat;
 mod daily;
 mod follow;
+mod guide;
 mod header;
+mod import;
 mod live;
 mod models;
 mod monthly;
@@ -158,6 +160,10 @@ pub struct Panel {
     /// 讀記錄檔可能很慢，所以有自己的執行緒。
     chats: Lane,
     finder: search::Finder,
+    /// 正在收集新的用量。
+    collecting: bool,
+    /// 正在寫入資料庫或等待選擇檔案。
+    writing: bool,
     /// 開著的對話框。
     sheet: Option<sheet::Sheet>,
     toasts: Vec<Toast>,
@@ -243,6 +249,8 @@ impl Panel {
             chat: None,
             chats,
             finder,
+            collecting: false,
+            writing: false,
             sheet: None,
             toasts: Vec::new(),
             toast_count: 0,
@@ -732,10 +740,6 @@ impl Panel {
         let open = Self::opener(cx);
         self.stacked = data
             .map(|(labels, agents)| cx.new(|cx| Stacked::new(labels, agents, metric, open, cx)));
-    }
-
-    fn not_ready(&mut self, cx: &mut Context<Self>) {
-        self.notify(Kind::Info, t(k::PANEL_NOT_READY, cx), cx);
     }
 
     fn notify(&mut self, kind: Kind, text: impl Into<SharedString>, cx: &mut Context<Self>) {

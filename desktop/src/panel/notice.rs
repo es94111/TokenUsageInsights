@@ -93,7 +93,7 @@ impl Panel {
         let colors = palette(cx);
         let guide = guide.map(|name| {
             big_button("guide", name, true, window, cx)
-                .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
+                .on_click(cx.listener(|this, _, window, cx| this.open_guide(window, cx)))
         });
         let again = big_button("again", t(k::BTN_EMPTY_REFRESH, cx), false, window, cx)
             .on_click(cx.listener(|this, _, _, cx| this.fetch(cx)));
@@ -159,7 +159,7 @@ pub(super) fn prose(text: &str, color: gpui_kit::Hsla, cx: &App) -> StyledText {
     StyledText::new(text.replace('`', "")).with_runs(runs)
 }
 
-fn big_button(
+pub(super) fn big_button(
     id: &'static str,
     name: &'static str,
     primary: bool,

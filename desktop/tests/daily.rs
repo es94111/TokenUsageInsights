@@ -183,6 +183,21 @@ impl<'a> Test<'a> {
         });
     }
 
+    /// 等匯入、撤銷或匯出做完。
+    fn written(&mut self) {
+        self.until(|test| !test.view.read_with(test.cx, |view, _| view.is_writing()));
+        self.ready();
+    }
+
+    /// 開啟「更多」選單的第幾項。
+    fn menu(&mut self, ix: usize) {
+        self.click("more");
+        for _ in 0..=ix {
+            self.press("down");
+        }
+        self.press("enter");
+    }
+
     /// 停止輸入後才會開始搜尋。
     fn search_ready(&mut self) {
         self.cx.executor().advance_clock(Duration::from_millis(300));
@@ -1150,4 +1165,129 @@ async fn the_price_list_can_be_searched_and_opened(cx: &mut TestAppContext) {
     assert!(test.label(("price-row", 5usize)).is_some());
     test.press("escape");
     assert_eq!(test.label("sheet-title"), None);
+}
+
+/// 匯出的檔案可以匯入，撤銷後只刪掉那一次新增的。
+#[gpui_kit::test]
+async fn exported_usage_can_be_imported_and_undone(cx: &mut TestAppContext) {
+    let database = Database::new("import");
+    let folder = std::env::temp_dir().join(format!("token-panel-import-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let file = folder.join("usage.json");
+    let setup = |settings: &mut Settings| settings.agent = "codex".into();
+    let mut test = Test::sized(&database, (1440.0, 900.0), setup, cx).await;
+    let count = |database: &Database| -> (i64, i64) {
+        let conn = Connection::open(&database.0).unwrap();
+        let query = "SELECT count(*), count(import_batch_id) FROM usage_entries";
+        conn.query_row(query, [], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+    };
+    let before = count(&database);
+
+    // 按了取消就什麼都不做。
+    test.menu(1);
+    test.until(|test| test.cx.did_prompt_for_new_path());
+    test.cx.simulate_new_path_selection(|_| None);
+    test.written();
+    assert!(!file.exists());
+    test.menu(1);
+    test.until(|test| test.cx.did_prompt_for_new_path());
+    let chosen = file.clone();
+    test.cx.simulate_new_path_selection(move |_| Some(chosen));
+    test.written();
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1, "留下暫存檔");
+    let text = std::fs::read_to_string(&file).unwrap();
+    let mut whole: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        (&whole["assistant"], &whole["date"]),
+        (&"codex".into(), &"2026-12-02".into())
+    );
+    let records = whole["records"].as_array().unwrap().len();
+    assert_eq!(records, 3);
+
+    // 換成別的會話，才不會全部都是重複的。
+    for record in whole["records"].as_array_mut().unwrap() {
+        record["session_id"] = format!("new-{}", record["session_id"].as_str().unwrap()).into();
+        record["parent_session_id"] = serde_json::Value::Null;
+        record["import_source_id"] = serde_json::Value::Null;
+    }
+    std::fs::write(&file, whole.to_string()).unwrap();
+    let choose = |test: &mut Test, path: &std::path::Path| {
+        test.menu(2);
+        let path = path.to_path_buf();
+        test.cx
+            .simulate_path_prompt_response(move |_| Some(vec![path]));
+        test.written();
+    };
+    choose(&mut test, &file);
+    assert_eq!(
+        test.label("sheet-title").as_deref(),
+        Some("Confirm import target")
+    );
+    // 沒有選擇目標，或目標和來源不同時不能匯入。
+    test.click("import-confirm");
+    test.written();
+    assert_eq!(count(&database), before);
+    test.click("import-target");
+    test.click(("choice", 1usize));
+    assert!(
+        test.label("import-check")
+            .unwrap()
+            .contains("cannot be imported")
+    );
+    test.click("import-confirm");
+    test.written();
+    assert_eq!(count(&database), before);
+    test.click("import-target");
+    test.click(("choice", 3usize));
+    test.click("import-confirm");
+    test.written();
+    assert_eq!(test.label("sheet-title"), None);
+    assert_eq!(count(&database), (before.0 + 3, 3));
+
+    // 再匯入一次，全部都是重複的。
+    choose(&mut test, &file);
+    test.click("import-target");
+    test.click(("choice", 3usize));
+    test.click("import-confirm");
+    test.written();
+    assert_eq!(count(&database), (before.0 + 3, 3));
+
+    // 第一次按只會要求確認。沒有新增資料的那一次不能撤銷。
+    test.menu(3);
+    test.until(|test| test.label(("import-batch", 1usize)).is_some());
+    assert_eq!(test.label(("import-undo", 0usize)), None);
+    test.click(("import-undo", 1usize));
+    test.written();
+    assert_eq!(count(&database), (before.0 + 3, 3));
+    test.click(("import-undo", 1usize));
+    test.written();
+    assert_eq!(count(&database), before);
+    test.until(|test| test.label(("import-undo", 1usize)).is_none());
+    test.press("escape");
+    assert_eq!(test.label("sheet-title"), None);
+
+    // 內容有問題的檔案不會開啟確認視窗。
+    std::fs::write(&file, "{ not json").unwrap();
+    choose(&mut test, &file);
+    assert_eq!(test.label("sheet-title"), None);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// 從資料來源清單進入某個 Agent 的教學，再返回。
+#[gpui_kit::test]
+async fn the_guide_lists_every_source_and_copies_commands(cx: &mut TestAppContext) {
+    let database = Database::new("guide");
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    test.menu(5);
+    test.until(|test| test.label(("source", 9usize)).is_some());
+    assert_eq!(test.label(("source-guide", 8usize)), None);
+    let list = test.label("sheet-title").unwrap();
+    test.click(("source-guide", 1usize));
+    assert!(test.label("sheet-title").unwrap().contains("Copilot"));
+    test.click(("guide-copy", 3usize));
+    let copied = test.cx.read_from_clipboard().and_then(|item| item.text());
+    assert!(copied.unwrap().starts_with("git clone https://github.com/"));
+    test.click("guide-back");
+    assert_eq!(test.label("sheet-title").unwrap(), list);
 }

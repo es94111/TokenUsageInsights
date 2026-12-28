@@ -2,7 +2,7 @@
 //!
 //! 費用標準、匯入、匯入紀錄與設定教學共用這個外框，內容各自放在自己的檔案。
 
-use super::{Panel, prices, scrollbar};
+use super::{Panel, guide, import, prices, scrollbar};
 use crate::{
     i18n::{k, t},
     text::{
@@ -47,6 +47,9 @@ pub(super) const TEXT: Style = Style {
 /// 開著哪一個對話框，以及它的狀態。
 pub(super) enum Kind {
     Prices(prices::Prices),
+    Import(import::Import),
+    History(import::History),
+    Guide(guide::Guide),
 }
 
 pub(super) struct Sheet {
@@ -61,7 +64,11 @@ pub(super) struct Sheet {
     selection: Shared,
     /// 排好的文字，寬度改變時才重排。
     pages: RefCell<HashMap<usize, (f32, Rc<Page>)>>,
+    /// 太長的程式碼向左捲了多少。
+    slid: RefCell<HashMap<usize, Slid>>,
 }
+
+type Slid = Rc<RefCell<Vec<f32>>>;
 
 impl Sheet {
     pub fn focus(&self) -> FocusHandle {
@@ -72,9 +79,46 @@ impl Sheet {
     pub fn relabel(&self) {
         self.pages.borrow_mut().clear();
         self.selection.borrow_mut().clear();
-        match &self.kind {
-            Kind::Prices(prices) => prices.relabel(),
+        if let Kind::Prices(prices) = &self.kind {
+            prices.relabel();
         }
+    }
+
+    /// 換成另一頁內容：回到最上面，焦點回到標題。
+    pub fn restart(&self, window: &mut Window, cx: &mut App) {
+        self.relabel();
+        self.slid.borrow_mut().clear();
+        self.scroll.set_offset(Default::default());
+        self.title.focus(window, cx);
+    }
+
+    fn page(&self, ix: usize, room: f32, make: impl FnOnce() -> Page) -> Rc<Page> {
+        let mut pages = self.pages.borrow_mut();
+        if let Some((width, page)) = pages.get(&ix)
+            && *width == room
+        {
+            return page.clone();
+        }
+        let page = Rc::new(make());
+        pages.insert(ix, (room, page.clone()));
+        page
+    }
+
+    /// 不換行的程式碼，太長時可以左右捲動。
+    #[allow(clippy::too_many_arguments)]
+    pub fn wide(
+        &self,
+        ix: usize,
+        line: &Inline,
+        style: Style,
+        room: f32,
+        tint: Hsla,
+        window: &Window,
+        cx: &App,
+    ) -> View {
+        let page = self.page(ix, room, || Page::wide(line, style, room, window, cx));
+        let slid = self.slid.borrow_mut().entry(ix).or_default().clone();
+        View::new(page, ix, self.selection.clone(), slid, Ink::new(tint))
     }
 
     /// 一段可以選取的文字。`ix` 是它在對話框裡的先後。
@@ -89,16 +133,7 @@ impl Sheet {
         window: &Window,
         cx: &App,
     ) -> View {
-        let mut pages = self.pages.borrow_mut();
-        let known = pages.get(&ix).filter(|known| known.0 == room);
-        let page = match known {
-            Some((_, page)) => page.clone(),
-            None => {
-                let page = Rc::new(Page::plain(line, style, room, window, cx));
-                pages.insert(ix, (room, page.clone()));
-                page
-            }
-        };
+        let page = self.page(ix, room, || Page::plain(line, style, room, window, cx));
         let ink = Ink {
             text: tint,
             strong: palette(cx).text,
@@ -143,6 +178,7 @@ impl Panel {
             scroll: ScrollHandle::new(),
             selection: Rc::new(RefCell::new(Selection::default())),
             pages: RefCell::default(),
+            slid: RefCell::default(),
         };
         sheet.title.focus(window, cx);
         self.sheet = Some(sheet);
@@ -167,8 +203,14 @@ impl Panel {
     /// 用鍵盤捲動內容；`to` 收到目前的位置與一頁的高度。
     fn scroll_sheet(&self, to: impl Fn(f32, f32) -> f32, cx: &mut Context<Self>) {
         let Some(sheet) = &self.sheet else { return };
-        match &sheet.kind {
-            Kind::Prices(prices) => prices.scroll(to),
+        if let Kind::Prices(prices) = &sheet.kind {
+            prices.scroll(to);
+        } else {
+            let page = f32::from(sheet.scroll.bounds().size.height);
+            let most = f32::from(sheet.scroll.max_offset().y);
+            let mut offset = sheet.scroll.offset();
+            offset.y = px(-to(-f32::from(offset.y), page).clamp(0.0, most.max(0.0)));
+            sheet.scroll.set_offset(offset);
         }
         cx.notify();
     }
@@ -181,6 +223,9 @@ impl Panel {
         let sheet = self.sheet.as_ref()?;
         let content = match &sheet.kind {
             Kind::Prices(prices) => self.prices_sheet(sheet, prices, window, cx),
+            Kind::Import(import) => self.import_sheet(sheet, import, window, cx),
+            Kind::History(history) => self.history_sheet(sheet, history, window, cx),
+            Kind::Guide(guide) => self.guide_sheet(sheet, guide, window, cx),
         };
         let born = window.use_keyed_state("sheet-born", cx, |_, _| false);
         let shown = *born.read(cx);
@@ -301,7 +346,10 @@ impl Panel {
             )
             .w(px(width.min(screen.width * 0.9)))
             .when_some(height, |frame, height| frame.h(px(height)))
-            .max_h(px(screen.height * 0.85))
+            .max_h(px(match &sheet.kind {
+                Kind::Guide(_) => screen.height * 0.9,
+                _ => tallest(window),
+            }))
             .rounded(px(10.0))
             .border_1()
             .border_color(colors.border)
@@ -356,7 +404,7 @@ impl Panel {
     }
 }
 
-/// 每一格最多多高。
+/// 對話框最多多高。
 pub(super) fn tallest(window: &Window) -> f32 {
     f32::from(window.viewport_size().height) * 0.85
 }

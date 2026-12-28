@@ -1,6 +1,6 @@
 //! 更多選單、月曆，以及月份、電腦、語言等下拉清單。
 
-use super::{GUTTER, Panel, header, margin, scrollbar, search::When};
+use super::{GUTTER, Panel, header, margin, scrollbar, search::When, spin};
 use crate::{
     agents,
     i18n::{self, Key, Lang, k, t},
@@ -58,10 +58,12 @@ pub(super) enum Which {
     When,
     From,
     To,
+    /// 匯入檔案的目標 Agent。
+    Target,
 }
 
 impl Which {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
 
     pub fn is_calendar(self) -> bool {
         matches!(
@@ -146,7 +148,8 @@ impl Panel {
     fn items(&self) -> Vec<Item> {
         let mut items = vec![Item::Sync];
         if self.wanted.agent != agents::ALL {
-            items.extend([Item::Export, Item::Import, Item::History]);
+            items.extend(self.can_export().then_some(Item::Export));
+            items.extend([Item::Import, Item::History]);
         }
         items.extend([Item::CopyLink, Item::OpenLink]);
         items.extend([Item::Theme, Item::Prices, Item::Setup, Item::Repository]);
@@ -211,6 +214,14 @@ impl Panel {
                     .chain(agents::ids().map(|id| (agents::name(id).into(), chosen == id)))
                     .collect()
             }
+            Which::Target => {
+                let import = self.import();
+                let chosen = import.and_then(|import| import.target.as_deref());
+                let none = t(k::IMPORT_TARGET_PLACEHOLDER, cx).into();
+                std::iter::once((none, chosen.is_none()))
+                    .chain(agents::ids().map(|id| (agents::name(id).into(), chosen == Some(id))))
+                    .collect()
+            }
             Which::When => When::ALL
                 .map(|when| (t(when.name(), cx).into(), when == self.finder.when))
                 .into(),
@@ -264,9 +275,13 @@ impl Panel {
                     Some(Item::Theme) => self.toggle_theme(cx),
                     Some(Item::CopyLink) => self.copy_link(cx),
                     Some(Item::OpenLink) => self.paste_link(cx),
+                    Some(Item::Sync) => self.collect_now(cx),
+                    Some(Item::Export) => self.export(window, cx),
+                    Some(Item::Import) => self.choose_import(window, cx),
+                    Some(Item::History) => self.open_history(window, cx),
+                    Some(Item::Setup) => self.open_guide(window, cx),
                     Some(Item::Prices) => self.open_prices(window, cx),
                     Some(Item::Repository) => cx.open_url(REPOSITORY),
-                    Some(_) => self.not_ready(cx),
                     None => {}
                 }
             }
@@ -288,6 +303,11 @@ impl Panel {
                 let agent = ix.checked_sub(1).and_then(|ix| agents::ids().nth(ix));
                 self.finder.agent = agent.unwrap_or(agents::ALL).into();
                 self.search_again(cx);
+            }
+            Which::Target => {
+                self.close(window, cx);
+                let agent = ix.checked_sub(1).and_then(|ix| agents::ids().nth(ix));
+                self.set_import_target(agent, cx);
             }
             Which::When => {
                 self.close(window, cx);
@@ -612,24 +632,28 @@ impl Panel {
     ) -> impl IntoElement + use<> {
         let colors = palette(cx);
         let hot = Hot::new(("menu-item", ix), 140, window, cx);
+        // 正在同步或開著選擇檔案的視窗時，這幾項要等做完才能再按。
+        let writes = matches!(item, Item::Sync | Item::Export | Item::Import);
+        let busy = writes && self.is_writing();
+        let turning = item == Item::Sync && self.is_collecting();
         let lit = hot.t.max(if lit { 1.0 } else { 0.0 });
         let (glyph, side, name) = item.look(colors.dark);
         let name = t(name, cx);
         hot.watch(ui::row())
             .role(Role::MenuItem)
             .aria_label(name)
-            .cursor_pointer()
+            .when(busy, |row| row.opacity(0.5).cursor_not_allowed())
+            .when(!busy, |row| row.cursor_pointer())
             .on_click(cx.listener(move |this, _, window, cx| this.choose(ix, window, cx)))
             .h(px(36.0))
             .px(px(10.0))
             .gap(px(10.0))
             .rounded(px(6.0))
             .bg(colors.surface_hover.opacity(lit))
-            .child(glyph_box(icon(
-                glyph,
-                side,
-                mix(colors.secondary, colors.accent, lit),
-            )))
+            .child(glyph_box({
+                let glyph = icon(glyph, side, mix(colors.secondary, colors.accent, lit));
+                if turning { spin(glyph, 900) } else { glyph }
+            }))
             .child(
                 label(
                     name,

@@ -233,6 +233,18 @@ pub async fn get_setup_info(Path(assistant): Path<String>) -> impl IntoResponse 
             .into_response();
     }
 
+    match setup_info() {
+        Ok(info) => Json(info).into_response(),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        )
+            .into_response(),
+    }
+}
+
+/// 每個工具的資料放在哪裡、找不找得到。
+pub fn setup_info() -> Result<SetupInfoResponse, String> {
     let workspace_dir = match std::env::current_dir() {
         Ok(dir) => dir.to_string_lossy().into_owned(),
         Err(_) => "".to_string(),
@@ -247,16 +259,7 @@ pub async fn get_setup_info(Path(assistant): Path<String>) -> impl IntoResponse 
     };
 
     use crate::config::{Harness, SourceConfig};
-    let config = match SourceConfig::load() {
-        Ok(config) => config,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": error })),
-            )
-                .into_response()
-        }
-    };
+    let config = SourceConfig::load()?;
     let source_root = |harness: Harness, children: &[&str]| {
         let roots = config.roots(harness);
         roots
@@ -323,7 +326,7 @@ pub async fn get_setup_info(Path(assistant): Path<String>) -> impl IntoResponse 
     let mcode_dir = source_root(Harness::Mcode, &["sessions"]);
     let mcode_exists = mcode_dir.join("sessions").exists();
 
-    Json(SetupInfoResponse {
+    Ok(SetupInfoResponse {
         platform: std::env::consts::OS.to_string(),
         workspace_dir,
         home_dir,
@@ -458,7 +461,6 @@ pub async fn get_setup_info(Path(assistant): Path<String>) -> impl IntoResponse 
             statusline_command: "".to_string(),
         },
     })
-    .into_response()
 }
 
 /// API 3: 獲取指定日期的 Token 使用詳情與會話列表

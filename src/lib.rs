@@ -8,6 +8,7 @@ pub mod antigravity_metadata;
 pub mod blob_export;
 pub mod browser;
 pub mod cli;
+pub mod collect;
 pub mod config;
 pub mod copilot;
 pub mod db;

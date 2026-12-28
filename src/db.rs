@@ -876,13 +876,33 @@ pub fn get_db_conn() -> Result<Connection, String> {
         }
     }
 
-    let conn = Connection::open(&db_path).map_err(|e| format!("無法開啟資料庫: {}", e))?;
+    open_database(&db_path)
+}
+
+/// 可以寫入的連線。其他程式正在寫入時會等一段時間。
+pub fn open_database(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| format!("無法開啟資料庫: {}", e))?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(15000));
     let _ = conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA temp_store = MEMORY;",
     );
+    Ok(conn)
+}
+
+/// 桌面程式匯入與撤銷用的連線。
+///
+/// 已經有資料時不更新結構：正在執行的看板可能是舊版，升級由看板或收集時處理。
+pub fn open_existing(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = open_database(path)?;
+    let known = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'import_batches')";
+    let known = conn
+        .query_row(known, [], |row| row.get::<_, bool>(0))
+        .map_err(|error| format!("無法讀取資料庫: {error}"))?;
+    if !known {
+        init_db(&conn)?;
+    }
     Ok(conn)
 }
 
@@ -9577,7 +9597,7 @@ pub fn import_usage_day_entries(
     let mut skipped_conflicts = 0usize;
 
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("建立匯入交易失敗: {}", e))?;
     tx.execute(
         "INSERT INTO import_batches (
@@ -9963,7 +9983,7 @@ pub fn rollback_usage_import_batch(
     batch_id: &str,
 ) -> Result<UsageImportRollbackSummary, String> {
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("建立撤銷交易失敗: {e}"))?;
     let rolled_back_at = match tx.query_row(
         "SELECT rolled_back_at

@@ -172,6 +172,28 @@ impl Page {
         let height = maker.text(&line, style, (0.0, 0.0), 0.0, room, None);
         maker.finish(height, room)
     }
+
+    /// 不換行的文字，寬度固定是 `room`；放不下時可以左右捲動。
+    pub fn wide(inline: &Inline, style: Style, room: f32, window: &Window, cx: &App) -> Self {
+        let mut maker = Maker::new(window, cx);
+        let tall = maker.text(inline, style, (0.0, 0.0), 0.0, f32::INFINITY, Some(0));
+        let wide = (maker.page.texts.last()).map_or(0.0, |text| text.flow.width);
+        let bar = if wide > room + 0.02 { BAR } else { 0.0 };
+        let view = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: room,
+            h: tall + bar,
+        };
+        maker.page.areas.push(Area {
+            view,
+            width: wide,
+            fills: true,
+        });
+        maker.page.width = room;
+        maker.page.height = view.h;
+        maker.page
+    }
 }
 
 impl<'a> Maker<'a> {

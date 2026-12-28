@@ -34,6 +34,8 @@ enum Do {
     Type(&'static str),
     /// 開啟這個編號的會話。
     Session(&'static str),
+    /// 選擇這個檔案匯入。
+    Import(&'static str),
     Wait(u64),
 }
 use Do::*;
@@ -252,6 +254,7 @@ fn custom(text: &str) -> Scene {
             Some(("press", keys)) => steps.push(Press(leak(keys))),
             Some(("type", text)) => steps.push(Type(leak(text))),
             Some(("session", id)) => steps.push(Session(leak(id))),
+            Some(("import", path)) => steps.push(Import(leak(path))),
             Some(("scroll", by)) => steps.push(Scroll(by.parse().unwrap())),
             Some(("pan", by)) => steps.push(Pan(by.parse().unwrap())),
             Some(("wait", ms)) => steps.push(Wait(ms.parse().unwrap())),
@@ -369,6 +372,9 @@ fn main() {
                 Session(id) => panel.update(cx, |panel, cx| {
                     panel.open_session_named(id, window, cx);
                 }),
+                Import(path) => panel.update(cx, |panel, cx| {
+                    panel.open_import(path.as_ref(), window, cx);
+                }),
                 Wait(_) => {}
                 Scroll(by) => {
                     hover(900.0, 500.0, window, cx);
@@ -389,7 +395,12 @@ fn main() {
             };
             settle(any, pause, &mut cx);
             let busy = |panel: &Panel| {
-                panel.is_loading() || panel.is_chat_loading() || panel.is_searching()
+                {
+                    panel.is_loading()
+                        || panel.is_chat_loading()
+                        || panel.is_searching()
+                        || panel.is_writing()
+                }
             };
             while cx.update(|cx| busy(panel.read(cx))) {
                 settle(any, 1600, &mut cx);

@@ -212,6 +212,7 @@ impl Panel {
     fn prices(&mut self) -> Option<&mut Prices> {
         match &mut self.sheet.as_mut()?.kind {
             Open::Prices(prices) => Some(prices),
+            _ => None,
         }
     }
 

@@ -41,6 +41,10 @@ impl Lane {
         Self { jobs, database }
     }
 
+    pub fn database(&self) -> &std::path::Path {
+        &self.database
+    }
+
     /// 讀同一個資料庫的另一條執行緒，給很慢的工作用，不讓報表等它。
     pub fn beside(&self, name: &str) -> Self {
         Self::new(name, self.database.clone())
