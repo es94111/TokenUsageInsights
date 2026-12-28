@@ -270,6 +270,24 @@ async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
     assert!(store().load().collapsed);
 }
 
+/// 兩個視窗都用鍵盤操作過時，曾經互相蓋掉對方的焦點，永遠重畫不完。
+#[gpui_kit::test]
+async fn two_windows_keep_their_own_keyboard_focus(cx: &mut TestAppContext) {
+    let (first, second) = (Database::new("first"), Database::new("second"));
+    let load = Arc::new(report::load);
+    let (one, _) = open(first.0.clone(), first.store(), load.clone(), cx).await;
+    press(one, "tab", cx);
+    press(one, "tab", cx);
+    let (two, view) = open(second.0.clone(), second.store(), load, cx).await;
+    press(two, "tab", cx);
+    press(two, "tab", cx);
+    cx.update(|cx| cx.refresh_windows());
+    settle(cx, |cx| is_ready(&view, cx));
+    for window in [one, two] {
+        assert_eq!(label(window, "period", cx), "2026-12");
+    }
+}
+
 #[gpui_kit::test]
 async fn an_older_answer_never_replaces_a_newer_one(cx: &mut TestAppContext) {
     let database = Database::new("stale");

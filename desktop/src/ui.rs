@@ -9,7 +9,7 @@ use gpui_kit::{
     GlobalElementId, Hsla, Img, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
     ListState, ParentElement as _, Pixels, ScrollHandle, SharedString, Stateful,
     StatefulInteractiveElement as _, Style, Styled as _, StyledImage as _, Svg,
-    TestSupportExt as _, TextRun, WeakFocusHandle, Window,
+    TestSupportExt as _, TextRun, WeakFocusHandle, Window, WindowId,
     base::{ObservedElement, Transition, animation::cubic_bezier, transition},
     canvas,
     component::tooltip::Tooltip,
@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     time::Duration,
 };
@@ -404,7 +405,8 @@ pub enum Area {
 struct Track {
     /// 目前正在排版的元件在哪些區域裡，由外到內。
     areas: Vec<Area>,
-    last: Option<WeakFocusHandle>,
+    /// 每個視窗上次捲到的焦點。共用一份的話，兩個視窗會互相蓋掉，永遠重畫不完。
+    last: HashMap<WindowId, WeakFocusHandle>,
 }
 
 thread_local! {
@@ -435,11 +437,12 @@ fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
     let focus = focus.clone();
     canvas(
         move |bounds, window, cx| {
+            let id = window.window_handle().window_id();
             let areas = TRACK.with_borrow_mut(|track| {
-                if track.last.as_ref().is_some_and(|last| *last == focus) {
+                if track.last.get(&id).is_some_and(|last| *last == focus) {
                     return Vec::new();
                 }
-                track.last = Some(focus.downgrade());
+                track.last.insert(id, focus.downgrade());
                 if window.last_input_was_keyboard() {
                     track.areas.clone()
                 } else {
