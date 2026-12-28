@@ -83,8 +83,9 @@ pub(crate) fn aggregate_usage_details(
             .and_then(|c| c.total_premium_requests)
             .unwrap_or(0.0) as u64;
 
-        summary.total_duration_ms += session_duration;
-        summary.total_requests += session_requests;
+        // 記錄檔的數字可能大得不合理，不可以因此讀不到整份報表。
+        summary.total_duration_ms = summary.total_duration_ms.saturating_add(session_duration);
+        summary.total_requests = summary.total_requests.saturating_add(session_requests);
 
         summary.add_usage(&session_usage.usage);
 
