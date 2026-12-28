@@ -131,6 +131,23 @@ test('every listed price is checked against the official page', () => {
   }
 });
 
+test('a fast price for long prompts is only kept when it is announced', () => {
+  const usual = { input: 2, output: 10, cache_read: 0.1 };
+  const long = { min_prompt_tokens: 272_001, input: 4, output: 15, cache_read: 0.2 };
+  const fast = { mode: 'fast', input: 4, output: 20, cache_read: 0.2 };
+  const guessed = { mode: 'fast', min_prompt_tokens: 272_001, input: 8, output: 30, cache_read: 0.4 };
+  const { min_prompt_tokens: _, ...listedLong } = long;
+  const confirm = confirmer(official(2, 10, 0.1, { rates: [usual, { long: true, ...listedLong }, fast] }), {});
+  const feed = { 'openai/gpt-x': offer([usual, long, fast, guessed]) };
+  const start = book([{ rates: [usual] }]);
+  const added = update({ ...start, models: {} }, feed, confirm, NOW);
+  assert.deepEqual(added.report.added, ['openai/gpt-x']);
+  assert.deepEqual(added.book.models['openai/gpt-x'].periods[0].rates, [usual, long, fast]);
+  // 已經發布的那一列保持不變。
+  const known = book([{ rates: [usual, long, fast, guessed] }]);
+  assert.deepEqual(update(known, feed, confirm, NOW).book.models, known.models);
+});
+
 test('prices without a second source follow the base price or wait', () => {
   const rates = (input, output, write, long) => [
     { input, output, cache_write: { default: write } }, { min_prompt_tokens: 200_001, input: long, output: output * 2 },

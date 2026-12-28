@@ -3754,7 +3754,12 @@ mark.search-highlight {
   color: var(--neon-gold);
 }
 
-.unpriced {
+.estimated {
+  color: var(--text-muted);
+}
+
+.unpriced,
+.estimated {
   font-size: 0.78rem;
   font-weight: 600;
   white-space: nowrap;

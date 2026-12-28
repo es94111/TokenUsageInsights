@@ -348,6 +348,15 @@ const listedRates = (entry) => entry.rates ?? [{ input: entry.input?.now, output
 const isListed = (listed, rate) => !rate.weekday_hours_utc && listed.mode === rate.mode
   && Boolean(listed.long) === Boolean(rate.min_prompt_tokens);
 
+// 官方有列快速模式與長提示，卻沒有兩者合用的價格時，不收錄用倍率推算的那一列。
+// 已經發布的歷史不可以改寫，舊的由看板略過。
+function announced(rates, entry, current = []) {
+  const lists = (mode, long) => entry?.rates?.some((rate) => rate.mode === mode && Boolean(rate.long) === long);
+  const isFastLong = (rate) => rate.mode === 'fast' && rate.min_prompt_tokens > 0;
+  if (!lists('fast', false) || !lists(undefined, true) || lists('fast', true) || current.some(isFastLong)) return rates;
+  return rates.filter((rate) => !isFastLong(rate));
+}
+
 // 官方頁面列出的價格優先。models.dev 漏掉整列時，沿用目前的那一列再套上官方價格。
 function preferOfficial(rates, entry, current = []) {
   const next = structuredClone(rates);
@@ -419,7 +428,7 @@ export function update(book, feed, confirm, now, acceptAll = false, pending = {}
     const started = known?.periods.filter(isStarted) ?? [];
     const current = started.at(-1);
     const entry = confirm.entry?.(key);
-    const offered = ordered(offer.current);
+    const offered = announced(ordered(offer.current), entry, current?.rates);
     const rates = entry ? preferOfficial(offered, entry, current?.rates) : offered;
     if (!current || !isDeepStrictEqual(ordered(current.rates), rates)) {
       // 等待確認的期間，記住新價格是什麼時候出現的。途中又改成別的價格就重新計算。

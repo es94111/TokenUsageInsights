@@ -25,6 +25,8 @@ pub struct DeviceUsage {
     pub total_sessions: usize,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
 }
 
@@ -76,6 +78,7 @@ pub(crate) fn usage_by_device<'a>(
         device.total_sessions += 1;
         device.total_tokens += usage.total_tokens;
         device.cost_usd += usage.cost_usd;
+        device.estimated_cost_usd += usage.estimated_cost_usd;
         device.unpriced_tokens += usage.unpriced_tokens;
     }
     devices.into_values().collect()

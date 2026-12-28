@@ -198,7 +198,7 @@ impl PriceIndex {
             .get(&found.key)
             .ok_or(Unpriced::UnknownModel)?;
         let mut doubts = found.doubts;
-        let pico_usd = prices.charge(found.mode, usage, &mut doubts)?;
+        let pico_usd = prices.charge(&found.key, found.mode, usage, &mut doubts)?;
         doubts.sort_unstable();
         doubts.dedup();
         Ok(Charge {

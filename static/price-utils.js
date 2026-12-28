@@ -38,6 +38,13 @@ export function formatUnitPrice(value) {
   return `$${whole}.${digits.padEnd(2, '0')}`;
 }
 
+/** 費用有多少只能推估：`none`、`some` 或 `all`。 */
+export function estimatedState(cost, estimatedCost) {
+  // 加總會有極小的誤差，差不到 0.01% 就視為全部。
+  if (!(Number(estimatedCost) > 0)) return 'none';
+  return Number(estimatedCost) >= Number(cost) * 0.9999 ? 'all' : 'some';
+}
+
 /**
  * 沒有官方價格的用量不可以顯示成 $0。
  * `none`：全部都有價格；`some`：費用不含其中一部分；`all`：完全沒有價格。

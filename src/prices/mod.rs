@@ -123,7 +123,7 @@ pub struct PriceBook {
     pub models: BTreeMap<String, ModelPrices>,
     /// 完整名稱對應到 `models` 的鍵，不支援萬用字元。
     pub aliases: BTreeMap<String, String>,
-    /// 還沒確認的改價：改價前最後一次檢查，以及第一次看到新價格的時間。只給發布端使用。
+    /// 舊的發布端把還沒確認的改價記在這裡，現在另外存放。保留欄位才讀得懂舊檔案。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub pending: BTreeMap<String, (DateTime<Utc>, DateTime<Utc>)>,
 }
@@ -260,6 +260,8 @@ pub enum Doubt {
     NotModeled,
     /// 沒有對應的快取價格，以一般輸入計價。
     CachePrice,
+    /// Claude 的快取寫入比較貴，但工具沒有記錄寫入了多少。
+    CacheWrites,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -288,8 +290,21 @@ pub enum Unpriced {
     BeforeFirstPrice,
 }
 
+/// 官方沒有公告這些模型「快速模式＋長提示」的價格。價格檔曾用倍率推算這一列，已發布的
+/// 歷史不可以改寫，所以在這裡略過。
+const NO_FAST_LONG_PROMPTS: [&str; 2] = ["openai/gpt-5.4", "openai/gpt-5.5"];
+
+/// 這些工具會記錄快取寫入，沒有寫入就是真的沒有。
+const RECORDS_CACHE_WRITES: [&str; 3] = ["claude", "pi", "omp"];
+
 impl ModelPrices {
-    fn charge(&self, mode: Mode, usage: &Usage, doubts: &mut Vec<Doubt>) -> Result<u128, Unpriced> {
+    fn charge(
+        &self,
+        key: &str,
+        mode: Mode,
+        usage: &Usage,
+        doubts: &mut Vec<Doubt>,
+    ) -> Result<u128, Unpriced> {
         let period = self
             .periods
             .iter()
@@ -301,12 +316,26 @@ impl ModelPrices {
             .saturating_add(tokens.cache_read)
             .saturating_add(tokens.cache_write_short)
             .saturating_add(tokens.cache_write_long);
-        let rate = period
-            .rates
-            .iter()
-            .filter(|rate| rate.applies(mode, prompt, usage.at))
-            .max_by_key(|rate| (rate.min_prompt_tokens, !rate.weekday_hours_utc.is_empty()))
-            .ok_or(Unpriced::NoRate)?;
+        let listed = |mode: Mode| {
+            let announced = |rate: &&Rate| {
+                mode == Mode::Standard
+                    || rate.min_prompt_tokens == 0
+                    || !NO_FAST_LONG_PROMPTS.contains(&key)
+            };
+            period
+                .rates
+                .iter()
+                .filter(move |rate| rate.applies(mode, prompt, usage.at))
+                .filter(announced)
+                .max_by_key(|rate| (rate.min_prompt_tokens, !rate.weekday_hours_utc.is_empty()))
+        };
+        let rate = listed(mode).ok_or(Unpriced::NoRate)?;
+        // 長提示另有價格，但沒有公告快速模式的長提示價格時，不可以用短提示的價格代替。
+        if rate.min_prompt_tokens == 0
+            && listed(Mode::Standard).is_some_and(|usual| usual.min_prompt_tokens > 0)
+        {
+            return Err(Unpriced::NoRate);
+        }
 
         let mut uncertain = self.periods.iter().filter_map(|period| period.uncertain);
         if uncertain.any(|(start, end)| (start..end).contains(&usage.at)) {
@@ -317,6 +346,14 @@ impl ModelPrices {
         }
         if !self.not_modeled.is_empty() {
             doubts.push(Doubt::NotModeled);
+        }
+        let writes = tokens.cache_write_short + tokens.cache_write_long;
+        if !RECORDS_CACHE_WRITES.contains(&usage.agent)
+            && key.contains("/claude-")
+            && tokens.cache_read > 0
+            && writes == 0
+        {
+            doubts.push(Doubt::CacheWrites);
         }
 
         let mut cached = |price: Option<Price>, no_surcharge: bool, count: u64| {
