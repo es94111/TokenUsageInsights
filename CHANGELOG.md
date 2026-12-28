@@ -4,7 +4,11 @@
 
 ## [未發行]
 
-更新後第一次啟動會再更正一次過去的用量，GitHub Copilot 的總數可能明顯變少。這項更正會改寫資料庫，要退回舊版請先備份。
+## [1.14.1] - 2026-12-28
+
+更正 GitHub Copilot App 重複加總的用量，並補上 Pi 漏算的用量。
+
+更新後第一次啟動會再更正一次過去的用量，GitHub Copilot 的總數可能明顯變少。這項更正會改寫資料庫，要退回舊版請先備份 `~/.token-usage-insights/token_usage_insights.db`。
 
 ### 修正
 
@@ -1470,7 +1474,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.1...HEAD
+[1.14.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...v1.14.0
 [1.13.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.0...v1.13.1
 [1.13.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.12.0...v1.13.0
