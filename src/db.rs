@@ -2,6 +2,7 @@ use crate::sync::DeviceScope;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -358,6 +359,8 @@ const CLAUDE_SHARED_HISTORY_MIGRATION_KEY: &str = "migration:claude_shared_histo
 const COPILOT_SUBAGENT_TWIN_MIGRATION_KEY: &str = "migration:copilot_subagent_twins_v1";
 /// 重新讀取 Pi 與 OMP 的記錄檔，補上摘要、快取保溫的用量與 1 小時的快取寫入。
 const PI_ALL_SPENDING_MIGRATION_KEY: &str = "migration:pi_all_spending_v1";
+/// 重新讀取 Pi 與 OMP 的記錄檔，去掉分支對話照抄的用量。
+const PI_FORKED_HISTORY_MIGRATION_KEY: &str = "migration:pi_forked_history_v1";
 const CLAUDE_CACHE_WRITE_PRICING_MIGRATION_KEY: &str = "migration:claude_cache_write_pricing_v1";
 const SESSION_NAME_SELECTION_MIGRATION_KEY: &str = "migration:session_name_selection_v1";
 static IMPORT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1525,14 +1528,19 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
         COPILOT_SUBAGENT_TWIN_MIGRATION_KEY,
         remove_copilot_subagent_twins,
     )?;
-    run_once(conn, PI_ALL_SPENDING_MIGRATION_KEY, |conn| {
-        // 記錄檔已經不在的對話保留原本的用量。
-        conn.execute(
-            "DELETE FROM sync_state WHERE filename LIKE 'pi:%' OR filename LIKE 'omp:%'",
-            [],
-        )?;
-        Ok(0)
-    })?;
+    for key in [
+        PI_ALL_SPENDING_MIGRATION_KEY,
+        PI_FORKED_HISTORY_MIGRATION_KEY,
+    ] {
+        run_once(conn, key, |conn| {
+            // 記錄檔已經不在的對話保留原本的用量。
+            conn.execute(
+                "DELETE FROM sync_state WHERE filename LIKE 'pi:%' OR filename LIKE 'omp:%'",
+                [],
+            )?;
+            Ok(0)
+        })?;
+    }
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS search_indexed_files (
@@ -7926,6 +7934,10 @@ fn sync_pi_family_usage_logs(
         })
         .collect();
     files_with_meta.sort_by(|left, right| right.2.cmp(&left.2).then_with(|| right.0.cmp(&left.0)));
+    let collected: HashSet<OsString> = files_with_meta
+        .iter()
+        .filter_map(|(filepath, ..)| filepath.file_name().map(OsString::from))
+        .collect();
 
     for (filepath, current_size, _) in files_with_meta {
         if should_cancel() {
@@ -7965,7 +7977,7 @@ fn sync_pi_family_usage_logs(
             }
         }
 
-        let parsed_entries = match parse_file(&filepath) {
+        let mut parsed_entries = match parse_file(&filepath) {
             Ok(entries) => entries,
             Err(error) => {
                 eprintln!(
@@ -7975,6 +7987,15 @@ fn sync_pi_family_usage_logs(
                 continue;
             }
         };
+        if let Some(fork) = crate::pi::fork_of(&filepath) {
+            // 原本的對話也有收集到時，照抄的部分已經算過了。收集不到時，這裡是唯一的紀錄。
+            let is_listed = Path::new(&fork.parent)
+                .file_name()
+                .is_some_and(|name| collected.contains(name));
+            if is_listed || has_usage_from_transcript(conn, assistant_type, &fork.parent)? {
+                parsed_entries.retain(|entry| !fork.copied(entry));
+            }
+        }
 
         let transcript_path = filepath.to_string_lossy().into_owned();
         let tx = conn
@@ -8004,6 +8025,20 @@ fn sync_pi_family_usage_logs(
     }
 
     Ok(())
+}
+
+fn has_usage_from_transcript(
+    conn: &Connection,
+    assistant_type: &str,
+    transcript_path: &str,
+) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM usage_entries
+                        WHERE assistant_type = ?1 AND transcript_path = ?2)",
+        params![assistant_type, transcript_path],
+        |row| row.get(0),
+    )
+    .map_err(|error| format!("查詢原本的對話失敗: {error}"))
 }
 
 /// Clears the previously imported rows of one transcript so a re-parse rebuilds
@@ -27510,6 +27545,64 @@ mod tests {
             .unwrap();
         assert_eq!(count_after_resync, 1);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_forked_pi_session_counts_only_its_own_calls() {
+        let root = temp_jsonl_path("pi-fork");
+        let session_dir = root.join("agent").join("sessions").join("--tmp--p");
+        fs::create_dir_all(&session_dir).unwrap();
+        let call = |second: u32, input: u32| {
+            format!(
+                r#"{{"type":"message","id":"m{second}","timestamp":"2026-12-03T14:00:{second:02}.000Z","message":{{"role":"assistant","model":"m","usage":{{"input":{input},"output":1,"totalTokens":{}}}}}}}"#,
+                input + 1
+            )
+        };
+        let (parent, fork) = (session_dir.join("a.jsonl"), session_dir.join("b.jsonl"));
+        let header = r#"{"type":"session","version":3,"id":"a","timestamp":"2026-12-03T14:00:00.000Z","cwd":"/tmp/p"}"#;
+        let copied = [call(2, 10), call(3, 20)].join("\n");
+        fs::write(&parent, format!("{header}\n{copied}\n")).unwrap();
+        let header = serde_json::json!({
+            "type": "session", "version": 3, "id": "b", "timestamp": "2026-12-03T14:00:10.000Z",
+            "cwd": "/tmp/p", "parentSession": parent,
+        });
+        fs::write(&fork, format!("{header}\n{copied}\n{}\n", call(20, 40))).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let sync = |conn: &mut Connection| {
+            sync_pi_usage_logs(conn, &root).unwrap();
+            conn.prepare("SELECT session_id, turn_no, delta_input FROM usage_entries ORDER BY 1, 2")
+                .unwrap()
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+                .unwrap()
+                .collect::<Result<Vec<(String, u32, u64)>, _>>()
+                .unwrap()
+        };
+        let row = |session: &str, turn, input| (session.to_string(), turn, input);
+        // 編號仍照檔案裡的順序，對話內容才對得起來。
+        let expected = [row("a", 1, 10), row("a", 2, 20), row("b", 3, 40)];
+        assert_eq!(sync(&mut conn), expected);
+
+        // 舊版重複算過的會更正；原本的記錄檔後來刪除也一樣。
+        fs::remove_file(&parent).unwrap();
+        conn.execute_batch(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, transcript_path, turn_no, delta_input)
+             SELECT 'pi', timestamp, date, 'b', (SELECT transcript_path FROM usage_entries WHERE session_id = 'b'), turn_no, delta_input
+             FROM usage_entries WHERE session_id = 'a';
+             DELETE FROM sync_state WHERE filename = 'migration:pi_forked_history_v1';",
+        )
+        .unwrap();
+        init_db(&conn).unwrap();
+        assert_eq!(sync(&mut conn), expected);
+
+        // 從來沒有收集到原本的對話時，照抄的部分是唯一的紀錄。
+        conn.execute_batch(
+            "DELETE FROM usage_entries; DELETE FROM sync_state WHERE filename LIKE 'pi:%';",
+        )
+        .unwrap();
+        let alone = [row("b", 1, 10), row("b", 2, 20), row("b", 3, 40)];
+        assert_eq!(sync(&mut conn), alone);
         let _ = fs::remove_dir_all(root);
     }
 

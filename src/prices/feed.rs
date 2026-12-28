@@ -62,37 +62,39 @@ pub fn load_saved() {
     }
 }
 
-fn use_if_newer(book: PriceBook) -> Result<(), String> {
+/// 回傳這份檔案是不是至少和使用中的一樣新；較舊的不可以蓋掉磁碟上的檔案。
+fn use_if_newer(book: PriceBook) -> Result<bool, String> {
     let mut current = CURRENT.write().unwrap_or_else(PoisonError::into_inner);
     accept(current.book(), &book)?;
-    if book.revision > current.book().revision {
+    let using = current.book().revision;
+    let is_current = book.revision >= using;
+    if book.revision > using {
         *current = Arc::new(PriceIndex::new(book));
     }
-    Ok(())
+    Ok(is_current)
 }
 
 /// 已經生效的價格不可以被改寫或消失，否則過去的費用會跟著變。
+///
+/// 只有價格檔產生時就已生效的才算。之後才到期的是預告，供應商可能延後或取消，而且使用中的
+/// 檔案可能是幾個月前隨程式內附的，不知道後來有沒有成真。
 ///
 /// 發布端已經保證這件事；這裡再檢查一次，檔案被竄改或換回舊版時才不會套用。
 fn accept(current: &PriceBook, new: &PriceBook) -> Result<(), String> {
     if new.revision < current.revision {
         return Ok(()); // 剛更新程式，內附的價格比上次下載的新。
     }
-    let now = Utc::now();
     for (key, known) in &current.models {
         let Some(offered) = new.models.get(key) else {
             return Err(format!("新的價格檔缺少 {key}"));
         };
-        let started = |prices: &super::ModelPrices| {
-            let has_started = |period: &&super::Period| period.from.is_none_or(|from| from <= now);
-            prices
-                .periods
-                .iter()
-                .filter(has_started)
-                .map(|period| (period.from, period.rates.clone()))
-                .collect::<Vec<_>>()
+        let settled = (known.periods.iter())
+            .take_while(|period| period.from.is_none_or(|from| from <= current.generated_at));
+        let mut kept = offered.periods.iter();
+        let is_kept = |period: &super::Period| {
+            (kept.next()).is_some_and(|new| new.from == period.from && new.rates == period.rates)
         };
-        if !started(offered).starts_with(&started(known)) {
+        if !settled.into_iter().all(is_kept) {
             return Err(format!("新的價格檔改寫了 {key} 的歷史價格"));
         }
     }
@@ -146,9 +148,10 @@ fn save(dir: &Path, previous: FeedStatus, result: Result<Download, String>) -> F
     let saved = result.and_then(|download| match download {
         Download::NotModified => Ok(previous.etag.clone()),
         Download::New { content, etag } => {
-            use_if_newer(PriceBook::parse(&content)?)?;
-            fs::create_dir_all(dir).map_err(|error| error.to_string())?;
-            crate::sync::folder::write_atomically(&dir.join("v1.json"), &content)?;
+            if use_if_newer(PriceBook::parse(&content)?)? {
+                fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+                crate::sync::folder::write_atomically(&dir.join("v1.json"), &content)?;
+            }
             Ok(etag)
         }
     });
@@ -250,6 +253,23 @@ mod tests {
         assert!(accept(&current, &without).is_err());
     }
 
+    #[test]
+    fn an_announced_change_may_still_move_after_its_date() {
+        // 內附檔在 12/27 產生，預告 12/28 改價；供應商後來延到明年或取消。
+        let first = json!({"rates": [{"input": 1, "output": 10}]});
+        let planned = |from: &str| json!({"from": from, "rates": [{"input": 1, "output": 20}]});
+        let bundled = book(2, json!([first, planned("2026-12-28T08:00:00Z")]));
+        assert!(Utc::now() > bundled.models["openai/gpt-x"].periods[1].from.unwrap());
+        for periods in [
+            json!([first, planned("2027-02-01T08:00:00Z")]),
+            json!([first]),
+        ] {
+            assert_eq!(accept(&bundled, &book(3, periods)), Ok(()));
+        }
+        let rewritten = json!([{"rates": [{"input": 1, "output": 9}]}]);
+        assert!(accept(&bundled, &book(3, rewritten)).is_err());
+    }
+
     #[tokio::test]
     async fn downloads_are_conditional_limited_and_never_follow_redirects() {
         let app = axum::Router::new()
@@ -312,6 +332,16 @@ mod tests {
         assert_eq!(second.etag, first.etag);
         assert_eq!(fs::read(dir.join("v1.json")).unwrap(), content);
         assert!(load_status(&dir).error.is_some());
+
+        // 較舊的檔案不算失敗，但不可以蓋掉磁碟上的。
+        let mut older = PriceBook::bundled();
+        older.revision -= 1;
+        let older = Download::New {
+            content: serde_json::to_vec(&older).unwrap(),
+            etag: Some("\"c\"".to_string()),
+        };
+        assert!(save(&dir, second, Ok(older)).error.is_none());
+        assert_eq!(fs::read(dir.join("v1.json")).unwrap(), content);
         fs::remove_dir_all(dir).unwrap();
     }
 }

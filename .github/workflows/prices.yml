@@ -8,9 +8,9 @@ on:
   workflow_dispatch:
     inputs:
       accept_held:
-        description: 套用上次列為「需要確認」的改價
-        type: boolean
-        default: false
+        description: 要接受的改價，填通知裡的名稱，多個用逗號分隔，全部填 all
+        type: string
+        default: ''
   pull_request:
     paths:
       - '.github/workflows/prices.yml'
@@ -34,6 +34,7 @@ jobs:
     outputs:
       held: ${{ steps.prices.outputs.held }}
       revision: ${{ steps.prices.outputs.revision }}
+      base: ${{ steps.published.outputs.base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -44,37 +45,35 @@ jobs:
           package-manager-cache: false
       - run: node --test tests/prices.test.mjs
       - name: Start from the published file
+        id: published
         if: github.event_name != 'pull_request'
-        env:
-          URL: https://raw.githubusercontent.com/${{ github.repository }}/prices
         run: |
           set -euo pipefail
-          # 只有確定分支還不存在（404）時，才從 main 內附的檔案開始；其他錯誤必須停止，
-          # 否則會用較舊的檔案蓋掉已發布的歷史價格。
-          status="$(curl -sS --max-time 30 -o published.json -w '%{http_code}' "$URL/v1.json")"
-          case "$status" in
-            200) node -e '
-              const read = (path) => JSON.parse(require("fs").readFileSync(path, "utf8"));
-              if (read("published.json").revision >= read("prices/v1.json").revision) {
-                require("fs").copyFileSync("published.json", "prices/v1.json");
-              }' ;;
-            404) echo "第一次發布，使用 main 內附的價格檔。" ;;
-            *) echo "::error::無法讀取已發布的價格檔（HTTP $status）"; exit 1 ;;
-          esac
+          # 直接讀分支。raw 網址有 5 分鐘快取，短時間內執行兩次會讀到舊的歷史。
+          # 只有確定分支還不存在時（狀態 2），才從 main 內附的檔案開始；其他錯誤必須停止。
+          status=0
+          git ls-remote --exit-code --heads origin prices > /dev/null || status=$?
+          if [[ "$status" == 2 ]]; then
+            echo "第一次發布，使用 main 內附的價格檔。"
+            exit 0
+          elif [[ "$status" != 0 ]]; then
+            echo "::error::無法讀取 prices 分支"
+            exit 1
+          fi
+          git fetch -q --depth 1 origin prices
+          git show FETCH_HEAD:v1.json > published.json
           # 上次還沒確認的改價，用來記住新價格是哪一天出現的。
-          status="$(curl -sS --max-time 30 -o prices/pending.json -w '%{http_code}' "$URL/pending.json")"
-          case "$status" in
-            200) ;;
-            404) rm -f prices/pending.json ;;
-            *) echo "::error::無法讀取待確認的改價（HTTP $status）"; exit 1 ;;
-          esac
+          if git cat-file -e FETCH_HEAD:pending.json 2> /dev/null; then
+            git show FETCH_HEAD:pending.json > prices/pending.json
+          fi
+          echo "base=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
       - name: Compare with official prices
         id: prices
         env:
-          ACCEPT_HELD: ${{ inputs.accept_held }}
+          ACCEPT: ${{ inputs.accept_held }}
         run: |
-          args=(--write --report prices-report.md)
-          if [[ "$ACCEPT_HELD" == "true" ]]; then args+=(--accept-held); fi
+          args=(--write --report prices-report.md --accept "$ACCEPT")
+          if [[ -f published.json ]]; then args+=(--published published.json); fi
           node scripts/prices.mjs "${args[@]}"
           cat prices-report.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
@@ -104,6 +103,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REVISION: ${{ needs.check.outputs.revision }}
+          BASE: ${{ needs.check.outputs.base }}
         run: |
           set -euo pipefail
           remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
@@ -112,6 +112,11 @@ jobs:
             git fetch -q --depth 1 "$remote" prices && git checkout -q -b prices FETCH_HEAD
           else
             git checkout -q --orphan prices
+          fi
+          # 核對期間分支又被更新時，這份結果的歷史可能不完整，不可以蓋過去。
+          if [[ "$(git rev-parse -q --verify HEAD || true)" != "$BASE" ]]; then
+            echo "::error::prices 分支在核對期間被更新，請重新執行。"
+            exit 1
           fi
           cp ../artifact/prices/v1.json ../artifact/prices/pending.json .
           git add v1.json pending.json
@@ -132,5 +137,5 @@ jobs:
       - env:
           HELD: ${{ needs.check.outputs.held }}
         run: |
-          echo "::error::有 ${HELD} 筆改價需要確認。請看這次執行的摘要，確認無誤後以 accept_held 重新執行。"
+          echo "::error::有 ${HELD} 筆改價需要確認。請看這次執行的摘要，確認無誤後在 accept_held 填入名稱重新執行。"
           exit 1

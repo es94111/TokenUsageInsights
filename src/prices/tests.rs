@@ -337,8 +337,10 @@ fn only_exact_names_and_registered_aliases_are_priced() {
             .as_ref()
             .map(|charge| (charge.key.as_str(), charge.pico_usd as f64 / 1e9));
         assert_eq!(actual, expected, "{agent} {model}");
+        // 名稱可以確定；沒有記錄快取寫入是另一回事。
+        let doubts = charge.map_or(Vec::new(), |charge| charge.doubts);
         assert!(
-            charge.is_none_or(|charge| charge.doubts.is_empty()),
+            doubts.iter().all(|doubt| *doubt == Doubt::CacheWrites),
             "{model}"
         );
     }
@@ -440,26 +442,36 @@ fn fast_mode_without_a_long_prompt_price_is_not_guessed() {
 }
 
 #[test]
-fn claude_usage_without_recorded_cache_writes_is_an_estimate() {
+fn usage_without_recorded_cache_writes_is_an_estimate() {
     let index = PriceIndex::new(PriceBook::bundled());
     let doubts = |agent, model, cache_write_short| {
-        let tokens = Tokens {
-            input: 1_000,
-            cache_read: 1_000,
-            cache_write_short,
-            ..Tokens::default()
-        };
-        let charge = index.price(&usage(agent, model, "2026-12-27T00:00:00Z", tokens));
-        charge.unwrap().doubts
+        // 對話的第一次呼叫還沒有可以讀取的快取。
+        let [first, later] = [0, 1_000].map(|cache_read| {
+            let tokens = Tokens {
+                input: 1_000,
+                cache_read,
+                cache_write_short,
+                ..Tokens::default()
+            };
+            let charge = index.price(&usage(agent, model, "2026-12-27T00:00:00Z", tokens));
+            charge.unwrap().doubts
+        });
+        assert_eq!(first, later, "{agent} {model}");
+        first
     };
-    assert_eq!(
-        doubts("copilot", "claude-opus-5.6", 0),
-        [Doubt::CacheWrites]
-    );
-    assert_eq!(doubts("copilot", "claude-opus-5.6", 1), []);
+    for (agent, model) in [
+        ("copilot", "claude-opus-5.6"),
+        ("copilot", "gpt-6.2-sol"),
+        ("antigravity", "Claude Opus 5.6 (High)"),
+    ] {
+        assert_eq!(doubts(agent, model, 0), [Doubt::CacheWrites], "{model}");
+        assert_eq!(doubts(agent, model, 1), [], "{model}");
+    }
     assert_eq!(doubts("claude", "claude-opus-5-6", 0), []);
     assert_eq!(doubts("pi", "anthropic/claude-opus-5-6", 0), []);
-    assert_eq!(doubts("copilot", "gpt-6.2-sol", 0), []);
+    // Codex 會寫明是 0；這些模型的快取寫入不另外收費。
+    assert_eq!(doubts("codex", "gpt-6.2-sol", 0), []);
+    assert_eq!(doubts("copilot", "grok-4.7", 0), []);
 }
 
 #[test]
