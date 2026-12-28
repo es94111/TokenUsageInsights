@@ -11,7 +11,10 @@ use crate::{
 use chrono::NaiveDate;
 use gpui_kit::{App, Context, Task};
 use std::time::{Duration, Instant};
-use token_usage_insights::reports::{self, Version};
+use token_usage_insights::{
+    reports::{self, Version},
+    sync::auto::{AutoSyncStatus, saved_status},
+};
 
 const EVERY: Duration = Duration::from_secs(2);
 
@@ -30,8 +33,16 @@ pub(super) struct Follow {
     task: Option<Task<()>>,
 }
 
-/// 資料的版本、最近一個有資料的日期，以及檢查時看的報表。
-type Found = (Version, Option<NaiveDate>, Query);
+/// 一次檢查的結果。
+struct Found {
+    version: Version,
+    /// 最近一個有資料的日期。
+    latest: Option<NaiveDate>,
+    /// 檢查時看的報表。
+    query: Query,
+    /// 自動同步的結果，和報表內容無關。
+    sync: Option<AutoSyncStatus>,
+}
 
 impl Panel {
     /// 要在第一次讀取報表之前呼叫，之後的每個改變才不會漏掉。
@@ -41,7 +52,7 @@ impl Panel {
         self.follow.task = Some(cx.spawn(async move |this, cx| {
             let first = first.await;
             let kept = this.update(cx, |this, _| {
-                this.follow.seen = first.ok().map(|found| found.0);
+                this.follow.seen = first.ok().map(|found| found.version);
             });
             if kept.is_err() {
                 return;
@@ -87,11 +98,26 @@ impl Panel {
                 let known = reports::dates(conn, &query.agent, &query.device)?;
                 known.iter().find_map(|day| time::date(day))
             };
-            Ok((version, latest, query))
+            Ok(Found {
+                version,
+                latest,
+                query,
+                sync: saved_status(conn),
+            })
         })
     }
 
-    fn catch_up(&mut self, (version, latest, query): Found, cx: &mut Context<Self>) {
+    fn catch_up(&mut self, found: Found, cx: &mut Context<Self>) {
+        let Found {
+            version,
+            latest,
+            query,
+            sync,
+        } = found;
+        if let Some(page) = self.page.as_mut().filter(|page| page.sync != sync) {
+            page.sync = sync;
+            cx.notify();
+        }
         let same = (self.follow.seen.as_ref()).is_some_and(|seen| seen.is_same(&version));
         if same {
             self.follow.seen = Some(version);

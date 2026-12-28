@@ -18,7 +18,7 @@ use gpui_kit::{
 use std::f32::consts::PI;
 use token_usage_insights::{
     APP_BUILD_DATE, APP_VERSION,
-    sync::{DeviceScope, report::DeviceUsage},
+    sync::{DeviceScope, auto::AutoSyncStatus, report::DeviceUsage},
 };
 
 const INNER: f32 = 251.0;
@@ -440,11 +440,13 @@ impl Panel {
             .children(buttons)
     }
 
-    /// 有其他電腦的資料時才出現，樣式沿用月份選單。
+    /// 有其他電腦的資料，或開啟自動同步時才出現；樣式沿用月份選單。
     fn device_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         let page = self.page.as_ref()?;
+        let sync = self.sync_status(page.sync.as_ref(), cx);
         if page.devices.is_empty() {
-            return None;
+            let name = title(t(k::DEVICE_FILTER_TITLE, cx), cx);
+            return sync.map(|sync| ui::column().gap(px(12.0)).child(name).child(sync));
         }
         let shown = self
             .devices(cx)
@@ -471,8 +473,37 @@ impl Panel {
                 .gap(px(12.0))
                 .child(title(t(k::DEVICE_FILTER_TITLE, cx), cx))
                 .child(picker)
-                .children(self.device_usage(usage, cx)),
+                .children(self.device_usage(usage, cx))
+                .children(sync),
         )
+    }
+
+    /// 自動同步的結果。失敗時一定要看得到，否則會以為資料還在更新。
+    fn sync_status(&self, status: Option<&AutoSyncStatus>, cx: &App) -> Option<AnyElement> {
+        let status = status?;
+        let colors = palette(cx);
+        let language = i18n::lang(cx);
+        let (text, tint) = match (&status.error, &status.last_success) {
+            (Some(error), _) => {
+                let error = ui::one_line(super::reason(error, language));
+                (m::device_sync_failed(language, error), colors.red)
+            }
+            (None, Some(time)) => {
+                let time = sync_time(time).unwrap_or_default();
+                (m::device_sync_ok(language, time), colors.muted)
+            }
+            (None, None) => (t(k::DEVICE_SYNC_PENDING, cx).into(), colors.muted),
+        };
+        let line = div()
+            .id("sync-status")
+            .test_support()
+            .role(Role::Status)
+            .aria_label(text.clone())
+            .w_full()
+            .text_size(px(11.0))
+            .line_height(px(16.5))
+            .child(super::notice::prose(&text, tint, cx));
+        Some(line.into_any_element())
     }
 
     fn device_usage(&self, usage: &[DeviceUsage], cx: &App) -> Vec<Div> {
@@ -819,12 +850,24 @@ fn side_button(
     (face, tint)
 }
 
+/// 今天只寫時間，其他天加上日期。
+fn sync_time(at: &str) -> Option<String> {
+    let day = time::local(at, "%Y-%m-%d")?;
+    let today = time::local(&time::now().to_rfc3339(), "%Y-%m-%d")?;
+    let format = if day == today {
+        "%H:%M"
+    } else {
+        "%Y-%m-%d %H:%M"
+    };
+    time::local(at, format)
+}
+
 /// 太久沒收到某一台的資料時要標示，否則舊數字看起來和最新的一樣。
 fn stale_since(published: &str, cx: &App) -> Option<String> {
     let days = chrono::DateTime::parse_from_rfc3339(published)
-        .map(|time| (chrono::Utc::now() - time.to_utc()).num_days())
+        .map(|time| (time::now() - time.to_utc()).num_days())
         .ok()?;
-    let time = time::local(published, "%Y-%m-%d %H:%M")?;
+    let time = sync_time(published)?;
     (days >= 3).then(|| m::device_last_published(i18n::lang(cx), time))
 }
 

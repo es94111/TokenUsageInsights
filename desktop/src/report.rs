@@ -15,6 +15,7 @@ use token_usage_insights::{
     reports,
     sync::{
         DeviceScope,
+        auto::{AutoSyncStatus, saved_status},
         report::{DeviceInfo, DeviceUsage, list_devices},
     },
 };
@@ -198,6 +199,8 @@ pub struct Page {
     pub body: Option<Body>,
     /// 沒有其他電腦的資料時是空的。
     pub devices: Vec<DeviceInfo>,
+    /// 沒有開啟自動同步時是 `None`。
+    pub sync: Option<AutoSyncStatus>,
 }
 
 impl Page {
@@ -237,6 +240,7 @@ impl Page {
 pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
     let (agent, device) = (&query.agent, &query.device);
     let devices = list_devices(conn)?;
+    let sync = saved_status(conn);
     let (known, period, body) = match &query.period {
         Period::Day(day) => {
             let known = reports::dates(conn, agent, device)?;
@@ -284,6 +288,7 @@ pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
         known,
         body,
         devices,
+        sync,
     })
 }
 
