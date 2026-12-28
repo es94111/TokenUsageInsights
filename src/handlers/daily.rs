@@ -59,6 +59,7 @@ pub(crate) fn aggregate_usage_details(
                 ..row.record.entry.clone()
             },
             cost_usd: 0.0,
+            estimated_cost_usd: 0.0,
             unpriced_tokens: 0,
         })
         .collect::<Vec<_>>();
@@ -83,6 +84,7 @@ pub(crate) fn aggregate_usage_details(
                 let entry = &mut entries[rows[index]];
                 entry.entry.delta_tokens = Some(tokens.clone());
                 entry.cost_usd = usage.cost_usd;
+                entry.estimated_cost_usd = usage.estimated_cost_usd;
                 entry.unpriced_tokens = usage.unpriced_tokens;
             },
         );
@@ -893,6 +895,8 @@ mod tests {
             (summary.total_tokens, summary.unpriced_tokens)
         );
         assert!((cost - summary.total_cost_usd).abs() < 1e-9);
+        let estimated: f64 = entries.iter().map(|entry| entry.estimated_cost_usd).sum();
+        assert!((estimated - summary.estimated_cost_usd).abs() < 1e-9);
     }
 
     fn assert_daily_summary_matches_session_totals(

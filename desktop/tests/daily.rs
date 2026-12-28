@@ -1402,3 +1402,30 @@ async fn text_on_the_report_can_be_selected_and_copied(cx: &mut TestAppContext) 
     });
     assert_eq!(copied(&mut test), "-");
 }
+
+/// 只能推估與沒有價格的費用，在側欄、K 線摘要與對話內容也要標明。
+#[gpui_kit::test]
+async fn guessed_and_missing_costs_are_marked_everywhere(cx: &mut TestAppContext) {
+    let database = Database::new("marks");
+    Connection::open(&database.0)
+        .unwrap()
+        .execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, session_name,
+                turn_no, source_kind, model, cwd, delta_input, delta_output, delta_total)
+             VALUES ('copilot', '2026-12-02T02:50:00Z', '2026-12-02', 'guess', 'guess', 1,
+                'legacy', 'gpt-6.2-sol', '/work/c', 900000, 1000, 901000)",
+            (),
+        )
+        .unwrap();
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    for id in ["quick-cost", "market-cost"] {
+        let text = test.label(id).unwrap();
+        assert!(text.ends_with(" partly est. +Unpriced"), "{id}: {text}");
+    }
+    assert_eq!(test.sessions()[0], "guess");
+    test.click(("session-row", 0usize));
+    test.chat_ready();
+    test.click("chat-details");
+    let text = test.label("chat-cost").unwrap();
+    assert!(text.starts_with('$') && text.ends_with(" est."), "{text}");
+}

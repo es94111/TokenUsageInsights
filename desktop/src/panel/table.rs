@@ -3,6 +3,7 @@
 use super::{GUTTER, scrollbar};
 use crate::{
     calc::format,
+    chart::kline,
     i18n::{Key, k, m, t},
     theme::{color, mix, palette},
     ui::{self, Hot, Label, icon, label, mono, slot},
@@ -266,11 +267,10 @@ pub fn tinted(ground: Hsla, edge: Hsla) -> Div {
 
 /// 沒有官方價格的用量不可以看起來像免費。第二個值是跟在金額後面的標示。
 pub fn cost_text(cost: f64, unpriced: u64, cx: &App) -> (String, Option<String>) {
-    match (cost > 0.0, unpriced > 0) {
-        (false, true) => (t(k::UNPRICED, cx).to_string(), None),
-        (true, true) => (format::cost(cost), Some(format!("+{}", t(k::UNPRICED, cx)))),
-        _ => (format::cost(cost), None),
+    if cost <= 0.0 && unpriced > 0 {
+        return (t(k::UNPRICED, cx).to_string(), None);
     }
+    (format::cost(cost), kline::missing(cost, unpriced, cx))
 }
 
 /// 費用卡與說明裡的「推估 $1.23」。
@@ -283,6 +283,7 @@ pub fn estimated(cost: f64, cx: &App) -> String {
     m::estimated_note(crate::i18n::lang(cx), cost)
 }
 
+#[derive(Debug)]
 pub struct Cost {
     text: String,
     /// 跟在金額後面的「推估」或「含推估」。
@@ -298,18 +299,7 @@ pub struct Cost {
 impl Cost {
     pub fn new(cost: f64, estimate: f64, unpriced: u64, cx: &App) -> Self {
         let (text, note) = cost_text(cost, unpriced, cx);
-        // 加總會有極小的誤差，差不到 0.01% 就視為全部。
-        let guess = (estimate > 0.0).then(|| {
-            let all = estimate >= cost * 0.9999;
-            t(
-                if all {
-                    k::ESTIMATED_ALL
-                } else {
-                    k::ESTIMATED_SOME
-                },
-                cx,
-            )
-        });
+        let guess = kline::guess(cost, estimate, cx);
         let mut hints = Vec::new();
         if unpriced > 0 {
             let tokens = format::token(unpriced as f64);
@@ -333,6 +323,35 @@ impl Cost {
     /// 金額的顏色；「未計價」固定是金色。
     pub fn color(self, color: Hsla) -> Self {
         Self { color, ..self }
+    }
+
+    /// 金額與標示放在同一行，金額太長時先縮短標示。
+    pub fn line(
+        &self,
+        id: &'static str,
+        text: Label,
+        size: f32,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
+        let colors = palette(cx);
+        let mark = |text: String, tint| label(text, size, ui::SEMIBOLD, tint).cut();
+        let guess = self.guess.map(|text| mark(text.into(), colors.muted));
+        let note = self.note.clone().map(|text| mark(text, colors.gold));
+        ui::row()
+            .id(id)
+            .test_support()
+            .role(Role::Label)
+            .aria_label(self.spoken())
+            .min_w_0()
+            .gap(px(5.0))
+            .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
+            .child(text)
+            .children(guess)
+            .children(note)
+    }
+
+    pub fn text(&self) -> String {
+        self.text.clone()
     }
 
     /// 給螢幕報讀軟體的文字，和畫面相同。

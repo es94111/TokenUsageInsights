@@ -143,6 +143,7 @@ pub struct RawUsageEntry {
     pub entry: UsageEntry,
     /// 這一列依當時價格計算的費用。
     pub cost_usd: f64,
+    pub estimated_cost_usd: f64,
     pub unpriced_tokens: u64,
 }
 

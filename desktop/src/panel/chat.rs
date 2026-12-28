@@ -2,7 +2,7 @@
 //!
 //! 一段對話可能有數千則訊息，所以每一則是清單的一列，看得到時才排版。
 
-use super::{GUTTER, Kind as Note, Panel, prices::Line, scrollbar, table};
+use super::{GUTTER, Kind as Note, Panel, prices::Line, scrollbar, table::Cost};
 use crate::{
     agents,
     calc::{
@@ -129,7 +129,7 @@ pub struct Target {
     pub name: String,
     pub facts: Facts,
     /// 估算費用；從全域搜尋開啟時不知道。
-    pub cost: Option<String>,
+    pub cost: Option<Rc<Cost>>,
     /// 其他電腦的對話只能在那台電腦上看。
     pub device: Option<String>,
     /// 開啟後要跳到哪一個事件，以及要標示的文字。
@@ -138,10 +138,6 @@ pub struct Target {
 
 fn some(text: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| ui::one_line(text))
-}
-
-fn cost_text(cost: f64, unpriced: u64, cx: &App) -> String {
-    table::cost_text(cost, unpriced, cx).0
 }
 
 impl Target {
@@ -168,7 +164,12 @@ impl Target {
                 total: session.total_tokens,
                 ..Facts::default()
             },
-            cost: Some(cost_text(session.cost_usd, session.unpriced_tokens, cx)),
+            cost: Some(Rc::new(Cost::new(
+                session.cost_usd,
+                session.estimated_cost_usd,
+                session.unpriced_tokens,
+                cx,
+            ))),
             device,
             event: None,
         }
@@ -176,8 +177,9 @@ impl Target {
 
     /// 模型明細的列只有這個模型的用量，抽屜要顯示整段對話的。
     pub fn drilled(session: &ModelSessionDetail, device: Option<String>, cx: &App) -> Self {
-        let cost = cost_text(
+        let cost = Cost::new(
             session.session_cost_usd,
+            session.session_estimated_cost_usd,
             session.session_unpriced_tokens,
             cx,
         );
@@ -203,7 +205,7 @@ impl Target {
                 total: session.session_total_tokens,
                 ..Facts::default()
             },
-            cost: Some(cost),
+            cost: Some(Rc::new(cost)),
             device,
             event: None,
         }
@@ -1132,7 +1134,7 @@ impl Panel {
     fn chat_facts(
         &self,
         facts: &Facts,
-        cost: &Option<String>,
+        cost: &Option<Rc<Cost>>,
         room: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1206,7 +1208,7 @@ impl Panel {
             (k::DRAWER_TOTAL, tokens(facts.total), colors.gold),
             (
                 k::DRAWER_COST,
-                cost.clone().unwrap_or("-".into()),
+                cost.as_ref().map_or("-".into(), |cost| cost.text()),
                 colors.gold,
             ),
         ];
@@ -1215,11 +1217,16 @@ impl Panel {
         let count = (((whole + 16.0) / 92.8).floor() as usize).clamp(1, numbers.len());
         let each = (whole - 16.0 * (count - 1) as f32) / count as f32;
         let numbers = numbers.map(|(name, value, tint)| {
+            let shown = mono(value, 12.8, ui::SEMIBOLD, tint).height(18.56);
+            let cost = cost.as_ref().filter(|_| name == k::DRAWER_COST);
             ui::column()
                 .w(px(each))
                 .gap(px(4.0))
                 .child(small(name))
-                .child(mono(value, 12.8, ui::SEMIBOLD, tint).height(18.56).cut())
+                .child(match cost {
+                    Some(cost) => (cost.line("chat-cost", shown, 10.0, cx)).into_any_element(),
+                    None => shown.cut().into_any_element(),
+                })
         });
         ui::column()
             .child(

@@ -60,15 +60,32 @@ impl Data {
         self.candles.last().map_or(0, |candle| candle.close)
     }
 
-    /// 有用量的根數、費用與沒有價格的 Token。
-    pub fn sums(&self) -> (usize, f64, u64) {
+    /// 有用量的根數、費用、其中推估的部分，以及沒有價格的 Token。
+    pub fn sums(&self) -> (usize, f64, f64, u64) {
         let used = || self.candles.iter().map(|candle| candle.used);
         (
             used().filter(|used| used.total() > 0).count(),
             used().map(|used| used.cost).sum(),
+            used().map(|used| used.estimated).sum(),
             used().map(|used| used.unpriced).sum(),
         )
     }
+}
+
+/// 只能推估的費用標示「推估」，只有一部分時是「含推估」。
+pub fn guess(cost: f64, estimated: f64, cx: &App) -> Option<&'static str> {
+    // 加總會有極小的誤差，差不到 0.01% 就視為全部。
+    let name = if estimated >= cost * 0.9999 {
+        k::ESTIMATED_ALL
+    } else {
+        k::ESTIMATED_SOME
+    };
+    (estimated > 0.0).then(|| t(name, cx))
+}
+
+/// 只有一部分沒有價格時，金額後面加上「+未計價」。
+pub fn missing(cost: f64, unpriced: u64, cx: &App) -> Option<String> {
+    (cost > 0.0 && unpriced > 0).then(|| format!("+{}", t(k::UNPRICED, cx)))
 }
 
 /// 沒有官方價格的用量不可以看起來像免費。
@@ -780,8 +797,12 @@ fn describe(
         }
     };
     let mut cost = cost_label(used.cost, used.unpriced, cx);
-    if used.cost > 0.0 && used.unpriced > 0 {
-        cost = format!("{cost} +{}", t(k::UNPRICED, cx));
+    let guess = guess(used.cost, used.estimated, cx).map(str::to_string);
+    for mark in guess
+        .into_iter()
+        .chain(missing(used.cost, used.unpriced, cx))
+    {
+        cost = format!("{cost} {mark}");
     }
     let short = |value: u64| format::token(value as f64);
     let line = |name, value: String| format!("{}: {value}", t(name, cx));

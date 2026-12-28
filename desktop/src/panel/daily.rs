@@ -142,6 +142,7 @@ fn uses<'a>(entries: impl Iterator<Item = &'a RawUsageEntry>) -> Vec<Use> {
             let used = Use::split(minute, tokens.input, tokens.output, cache, tokens.total);
             (used.total() > 0).then_some(Use {
                 cost: entry.cost_usd,
+                estimated: entry.estimated_cost_usd,
                 unpriced: entry.unpriced_tokens,
                 ..used
             })
@@ -688,7 +689,7 @@ impl Panel {
         let colors = palette(cx);
         let kline = self.day.kline.read(cx);
         let data = kline.data();
-        let (active, cost, unpriced) = data.sums();
+        let (active, cost, estimated, unpriced) = data.sums();
         let plain = |text: String| mono(text, 11.52, ui::REGULAR, colors.secondary).natural();
         let strong = |text: String, tint| mono(text, 11.52, ui::BOLD, tint).natural();
         let pair = || ui::row().gap(px(SPACE));
@@ -699,15 +700,10 @@ impl Panel {
                 .flex_none()
                 .bg(colors.border_strong)
         };
-        let mut price = pair()
+        let price = super::table::Cost::new(cost, estimated, unpriced, cx).color(colors.gold);
+        let price = pair()
             .child(plain(t(k::ESTIMATED_COST_LABEL, cx).into()))
-            .child(strong(
-                super::table::cost_text(cost, unpriced, cx).0,
-                colors.gold,
-            ));
-        if cost > 0.0 && unpriced > 0 {
-            price = price.child(strong(format!("+{}", t(k::UNPRICED, cx)), colors.gold));
-        }
+            .child(price.line("market-cost", strong(price.text(), colors.gold), 11.52, cx));
         let mut parts = vec![
             plain(format!("{} K", kline::interval(data.minutes))).into_any_element(),
             line().into_any_element(),
@@ -840,11 +836,8 @@ impl Panel {
         let has = (self.page.as_ref()).is_some_and(|page| page.day().is_some());
         let sum = &self.day.shown.sum;
         let or = |text: String| if has { text } else { "-".into() };
-        let cost = super::table::cost_text(sum.total_cost_usd, sum.unpriced_tokens, cx);
-        let cost = match cost {
-            (cost, Some(note)) => format!("{cost} {note}"),
-            (cost, None) => cost,
-        };
+        let (cost, estimated) = (sum.total_cost_usd, sum.estimated_cost_usd);
+        let cost = super::table::Cost::new(cost, estimated, sum.unpriced_tokens, cx);
         let cache = or(format::token(sum.total_cache_read_tokens as f64));
         let cards = [
             (
@@ -859,7 +852,7 @@ impl Panel {
                 format::token(sum.total_tokens as f64),
                 Some(m::stat_cache_read(i18n::lang(cx), cache)),
             ),
-            ("quick-cost", k::ESTIMATED_COST_LABEL, cost, None),
+            ("quick-cost", k::ESTIMATED_COST_LABEL, cost.spoken(), None),
             (
                 "quick-duration",
                 k::STAT_API_DURATION,
@@ -877,6 +870,7 @@ impl Panel {
             .gap(px(12.0))
             .children(cards.map(|(id, name, value, note)| {
                 let (name, value) = (t(name, cx), or(value));
+                let shown = |text: String| label(text, 15.0, ui::BOLD, colors.text).height(19.0);
                 use gpui_kit::TestSupportExt as _;
                 ui::column()
                     .id(id)
@@ -890,7 +884,12 @@ impl Panel {
                     .border_color(colors.border)
                     .bg(colors.surface_1)
                     .child(label(name, 10.0, ui::REGULAR, colors.secondary))
-                    .child(label(value, 15.0, ui::BOLD, colors.text).height(19.0).cut())
+                    .child(if has && id == "quick-cost" {
+                        cost.line("quick-cost-value", shown(cost.text()), 10.0, cx)
+                            .into_any_element()
+                    } else {
+                        shown(value).cut().into_any_element()
+                    })
                     .children(note.map(|note| {
                         div()
                             .mt(px(2.0))

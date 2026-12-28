@@ -19,6 +19,8 @@ pub struct Use {
     pub output: u64,
     pub cache: u64,
     pub cost: f64,
+    /// `cost` 之中只能推估的部分。
+    pub estimated: f64,
     /// 沒有官方價格的 Token。
     pub unpriced: u64,
 }
@@ -92,6 +94,7 @@ pub fn candles(uses: &[Use], minutes: u32, day: NaiveDate, now: DateTime<Utc>) -
             candle.used.output += part.output;
             candle.used.cache += part.cache;
             candle.used.cost += part.cost;
+            candle.used.estimated += part.estimated;
             candle.used.unpriced += part.unpriced;
         }
     }
