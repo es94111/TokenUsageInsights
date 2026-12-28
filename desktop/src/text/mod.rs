@@ -7,4 +7,5 @@ mod breaks;
 pub mod flow;
 pub mod markdown;
 pub mod page;
+pub mod spans;
 pub mod view;

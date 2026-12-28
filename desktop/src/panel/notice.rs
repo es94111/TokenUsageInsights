@@ -6,6 +6,7 @@ use crate::{
     i18n::{self, k, m, t, t_agent},
     report::{Page, Period, is_all},
     select,
+    text::spans::Spans,
     theme::{MONO, SANS, mix, palette},
     ui::{self, Hot, icon, label, logo},
 };
@@ -216,7 +217,7 @@ fn note_lines(text: &SharedString, layout: &TextLayout, window: &mut Window, cx:
     for (row, stops) in rows.iter().enumerate() {
         let (start, origin) = stops[0];
         let end = rows.get(row + 1).map_or(text.len(), |next| next[0].0);
-        let mut stops: Vec<_> = (stops.iter())
+        let stops: Vec<_> = (stops.iter())
             .map(|(ix, at)| (ix - start, f32::from(at.x - origin.x)))
             .collect();
         let width = stops.last().map_or(0.0, |stop| stop.1);
@@ -227,16 +228,19 @@ fn note_lines(text: &SharedString, layout: &TextLayout, window: &mut Window, cx:
         } else {
             width + f32::from(height) * 0.6
         };
-        if !last {
-            stops.push((end - start, width));
-        }
         let place = gpui_kit::Bounds {
             origin,
             size: gpui_kit::size(px(width), height),
         };
         let part = SharedString::from(text[start..end].to_string());
-        let stops = move || -> select::Stops { std::rc::Rc::new(move || stops.clone()) };
-        select::note(&part, place, !last, stops, window, cx);
+        // 結尾那一個不是字，只用來量寬度。
+        let stops = stops.into_iter().filter(|stop| stop.0 < part.len());
+        let stops: Vec<_> = stops.collect();
+        let length = part.len();
+        let letters = move || -> select::Letters {
+            std::rc::Rc::new(move || Spans::forward(stops.clone(), width, length))
+        };
+        select::note(&part, place, !last, letters, window, cx);
     }
 }
 

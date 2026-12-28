@@ -70,6 +70,8 @@ pub(super) struct Shown {
     /// 目前目錄裡的會話，還沒套用搜尋。
     pub total: usize,
     pub rows: Vec<Row>,
+    /// 任何一列的內容或順序改變時會不同。
+    pub print: u64,
 }
 
 pub(super) struct Day {
@@ -300,6 +302,10 @@ impl Day {
             .map(|(ix, _)| ix)
             .collect();
         self.shown.rows = sessions::rows(&report.sessions, &shown, self.sort);
+        let rows = self.shown.rows.iter();
+        let rows = rows.map(|row| (&report.sessions[row.ix], row.depth));
+        let rows = serde_json::to_string(&rows.collect::<Vec<_>>());
+        self.shown.print = ui::print(&rows.unwrap_or_default());
         let is_same = |ix: &usize| Some(sessions::owned(&report.sessions[*ix])) == before;
         self.hovered = (self.shown.rows.iter())
             .find(|row| is_same(&row.ix))

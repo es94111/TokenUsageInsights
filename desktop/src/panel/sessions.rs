@@ -33,6 +33,8 @@ use gpui_kit::{
 use token_usage_insights::handlers::{SessionSummary, UsageDetailsResponse};
 
 const PAD: f32 = 10.0;
+/// 這個表格在選取裡的名稱。
+pub(super) const ROWS: &str = "sessions";
 /// 名稱最寬多少。
 const NAME: f32 = 250.0;
 /// 視窗夠寬時，這兩欄最先變寬，但不會超過這裡的寬度。
@@ -91,6 +93,7 @@ fn spread(widths: &mut [f32], heads: &[(By, Key, f32)], room: f32) {
 
 /// 名稱欄或 Model 欄裡的徽章。
 struct Chip {
+    text: SharedString,
     width: f32,
     height: f32,
     element: Div,
@@ -162,7 +165,8 @@ fn small(
         0xf43f5e => 0xfb7185,
         _ => hex,
     };
-    let text = label(text, 10.0, ui::MEDIUM, color(tint, 1.0)).height(12.0);
+    let name = SharedString::from(text);
+    let text = label(name.clone(), 10.0, ui::MEDIUM, color(tint, 1.0)).height(12.0);
     let width = text.width(window, cx) + 12.0;
     let element = ui::row()
         .h(px(16.0))
@@ -176,6 +180,7 @@ fn small(
         .child(text.cut());
     // 下方 3 的外距也算進高度。
     Chip {
+        text: name,
         width: width.min(room),
         height: 19.0,
         element: div().h(px(19.0)).child(element),
@@ -187,6 +192,7 @@ fn small(
 fn beside(source: &Source, window: &Window, cx: &App) -> Chip {
     let (width, element) = source.beside_name(window, cx);
     Chip {
+        text: source.name().to_string().into(),
         width: width.min(160.0),
         height: 23.75,
         element: element.max_w(px(160.0)),
@@ -489,8 +495,9 @@ impl Panel {
 
     fn model_chips(&self, session: &SessionSummary, room: f32, cx: &App) -> Vec<Chip> {
         let colors = palette(cx);
-        let model = ui::one_line(&session.model);
+        let model = SharedString::from(ui::one_line(&session.model));
         let mut chips = vec![Chip {
+            text: model.clone(),
             width: badge_width(&model).min(room),
             height: 23.75,
             element: tinted(color(0x9b51e0, 0.1), color(0x9b51e0, 0.2))
@@ -502,6 +509,7 @@ impl Panel {
             && let Some(source) = source_badge(&session.source_kind, &session.assistant_type, cx)
         {
             chips.push(Chip {
+                text: source.name().to_string().into(),
                 width: source.width(),
                 height: 23.75,
                 element: source.element(cx),
@@ -513,9 +521,10 @@ impl Panel {
             .as_deref()
             .filter(|text| !text.is_empty())
         {
-            let effort = ui::one_line(effort);
+            let effort = SharedString::from(ui::one_line(effort));
             let ground = color(0x7f8ea3, 0.15);
             chips.push(Chip {
+                text: effort.clone(),
                 width: badge_width(&effort),
                 height: 23.75,
                 element: tinted(ground, colors.border).child(mono(
@@ -733,10 +742,13 @@ impl Panel {
             |_, _, _, _| {},
         );
         let space = |height: f32| div().h(px(height)).flex_none();
+        let known = (crate::i18n::lang(cx), heads.len(), self.devices_print());
+        let print = ui::print(&(self.day.shown.print, &report.home_dir, known));
         let mut body = vec![
             space(tops[first])
                 .relative()
                 .child(mark.absolute().top_0().size(px(1.0)))
+                .child(select::rows(ROWS, rows.len(), print))
                 .into_any_element(),
         ];
         let root = self.day.hovered;
@@ -755,7 +767,8 @@ impl Panel {
             let home = &report.home_dir;
             body.push(self.session_cells(session, heads, columns, place, (cost, home), window, cx));
         }
-        body.push(space(tops[rows.len()] - tops[last + 1]).into_any_element());
+        let below = space(tops[rows.len()] - tops[last + 1]);
+        body.push(below.child(select::row(rows.len())).into_any_element());
         body
     }
 
@@ -807,8 +820,7 @@ impl Panel {
                     By::Cost => cell.child(cost.element(("session-cost", ix), cx)),
                     By::Duration => cell.child(text(colors.text)),
                     By::Cwd => {
-                        let path = ui::one_line(&short(&session.cwd, home));
-                        let path = if path.is_empty() { "-".into() } else { path };
+                        let path = folder(session, home);
                         let full = SharedString::from(path.clone());
                         cell.child(
                             div()
@@ -876,8 +888,47 @@ impl Panel {
                     this.open_session(at, window, cx);
                 }
             }))
+            .child(select::row(ix))
             .children(cells)
             .into_any_element()
+    }
+
+    /// 第 `ix` 列的文字，和畫面上相同。沒有畫出來的列也要能複製。
+    pub(super) fn session_text(&self, ix: usize, window: &Window, cx: &App) -> String {
+        let page = self.page.as_ref();
+        let Some((page, report)) = page.and_then(|page| Some((page, page.day()?))) else {
+            return String::new();
+        };
+        let session = &report.sessions[self.day.shown.rows[ix].ix];
+        let texts = |chips: Vec<Chip>| chips.into_iter().map(|chip| chip.text.to_string());
+        let mut cells = Vec::new();
+        for (by, ..) in HEADS {
+            cells.push(match by {
+                By::Name => {
+                    let mut parts: Vec<_> =
+                        texts(self.name_chips(session, NAME, window, cx)).collect();
+                    // 子代理的徽章在名稱上方，其他的在下方。
+                    let at = if is_child(session) { parts.len() } else { 0 };
+                    parts.insert(at, title(session));
+                    parts.push(ui::one_line(&session.session_id));
+                    parts.join(" ")
+                }
+                By::Agent if !is_all(&page.query.agent) => continue,
+                By::Agent => crate::agents::short_name(&session.assistant_type).to_string(),
+                By::Model => {
+                    let chips = self.model_chips(session, NAME, cx);
+                    texts(chips).collect::<Vec<_>>().join(" ")
+                }
+                By::Turns => session.max_turn_no.to_string(),
+                By::Cost => {
+                    let (cost, estimated) = (session.cost_usd, session.estimated_cost_usd);
+                    Cost::new(cost, estimated, session.unpriced_tokens, cx).spoken()
+                }
+                By::Cwd => folder(session, &report.home_dir),
+                _ => value(by, session),
+            });
+        }
+        cells.join("\t")
     }
 
     fn session_name(
@@ -986,6 +1037,12 @@ struct Place {
 
 fn is_child(session: &SessionSummary) -> bool {
     (session.parent_session_id.as_deref()).is_some_and(|parent| !parent.is_empty())
+}
+
+/// 工作目錄那一欄。
+fn folder(session: &SessionSummary, home: &str) -> String {
+    let path = ui::one_line(&short(&session.cwd, home));
+    if path.is_empty() { "-".into() } else { path }
 }
 
 /// 純文字的欄位。

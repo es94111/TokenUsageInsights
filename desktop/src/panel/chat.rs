@@ -653,7 +653,7 @@ impl Panel {
         let ended = if back {
             top.item_ix == 0 && top.offset_in_item <= px(0.0)
         } else {
-            list.is_scrolled_to_end().unwrap_or(true)
+            ui::is_at_end(&list)
         };
         if ended {
             return;
@@ -2139,7 +2139,7 @@ impl Chat {
         let below = f32::from(at.y - view.bottom()) + NEAR;
         let by = if above > 0.0 {
             -above.min(NEAR + MOST) / 2.0
-        } else if below > 0.0 && !self.list.is_scrolled_to_end().unwrap_or(true) {
+        } else if below > 0.0 && !ui::is_at_end(&self.list) {
             below.min(NEAR + MOST) / 2.0
         } else {
             return;

@@ -3,6 +3,7 @@
 use crate::{
     calc::format,
     i18n::{self, k, m, t},
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, icon, label},
 };
@@ -24,6 +25,7 @@ pub(super) fn card(cx: &App) -> Div {
         .border_1()
         .border_color(colors.border)
         .bg(colors.surface_1)
+        .child(select::block())
 }
 
 pub(super) fn heading(text: &'static str, cx: &App) -> ui::Label {
@@ -180,6 +182,7 @@ fn stat_card(
         .border_1()
         .border_color(edge)
         .bg(ground)
+        .child(select::block())
         .child(
             div()
                 .size(px(side))

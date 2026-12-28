@@ -28,6 +28,8 @@ use token_usage_insights::{handlers::ModelSessionDetail, reporting::MonthlyModel
 
 const PAD: f32 = 10.0;
 const MOST: f32 = 420.0;
+/// 展開的明細在選取裡的名稱。
+const DRILLED: &str = "drilled";
 
 type Chosen = (String, Option<String>);
 
@@ -56,6 +58,36 @@ struct Groups {
     sessions: Vec<ModelSessionDetail>,
     lines: Vec<Line>,
     dates: usize,
+    /// 內容改變時會不同。
+    print: u64,
+}
+
+/// 一筆會話顯示的文字。
+struct Detail {
+    name: String,
+    path: String,
+    time: String,
+    tokens: String,
+}
+
+impl Detail {
+    fn new(session: &ModelSessionDetail, cx: &App) -> Self {
+        let name = if session.session_name.is_empty() {
+            &session.session_id
+        } else {
+            &session.session_name
+        };
+        Self {
+            name: ui::one_line(name),
+            path: if session.cwd.is_empty() {
+                t(k::UNKNOWN_CWD, cx).to_string()
+            } else {
+                ui::one_line(&session.cwd)
+            },
+            time: time::local(&session.timestamp, "%H:%M:%S").unwrap_or("—".into()),
+            tokens: format::token(session.total_tokens as f64),
+        }
+    }
 }
 
 impl Groups {
@@ -79,11 +111,18 @@ impl Groups {
             );
         }
         let dates = days.len();
+        let print = ui::print(&serde_json::to_string(&sessions).unwrap_or_default());
         Self {
             sessions,
             lines,
             dates,
+            print,
         }
+    }
+
+    fn summary(&self, language: i18n::Lang) -> String {
+        let sessions = self.sessions.len() as u64;
+        m::model_sessions_summary(language, self.dates as u64, sessions)
     }
 
     fn height(&self) -> f32 {
@@ -288,7 +327,7 @@ impl Panel {
             );
             let edge = mix(color(0x9b51e0, 0.2), colors.accent.alpha(0.48), toggle.t);
             let button = toggle
-                .bind(ui::row())
+                .bind_row(ui::row())
                 .role(Role::Button)
                 .aria_label(format!(
                     "{name} · {sessions} · {tokens} · {} · {}",
@@ -296,14 +335,24 @@ impl Panel {
                     t(k::MODEL_DRILLDOWN_HINT, cx)
                 ))
                 .aria_expanded(is_open)
-                .on_click(cx.listener(move |this, _, _, cx| this.toggle_model(chosen.clone(), cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if !select::was_dragged(window) {
+                        this.toggle_model(chosen.clone(), cx);
+                    }
+                }))
                 .relative()
                 .min_w_0()
                 .gap(px(8.0))
                 .px(px(4.0))
                 .py(px(3.0))
                 .rounded(px(6.0))
-                .child(chevron(turn, mix(colors.muted, colors.accent, turn)))
+                // 箭頭是一個字，不要一起複製。
+                .child(
+                    div()
+                        .flex()
+                        .child(select::solid())
+                        .child(chevron(turn, mix(colors.muted, colors.accent, turn))),
+                )
                 .child(
                     tinted(color(0x9b51e0, 0.1), edge)
                         .flex_shrink_1()
@@ -432,6 +481,9 @@ impl Panel {
             }
             Sessions::Ready(groups, state) => {
                 let height = groups.height().min(MOST);
+                let count = groups.lines.len();
+                let known = (i18n::lang(cx), all, self.devices_print());
+                let print = ui::print(&(groups.print, known));
                 let panel = cx.entity();
                 let shown = groups.clone();
                 let lines = list(state.clone(), move |ix, window, cx| {
@@ -446,7 +498,9 @@ impl Panel {
                     .border_color(colors.border)
                     .bg(colors.surface_2)
                     .child(ui::enter(ui::Area::List(state.clone())))
+                    .child(select::rows(DRILLED, count, print))
                     .child(lines.size_full())
+                    .child(select::row(count))
                     .child(ui::leave())
                     .child(scrollbar("sessions-bar", state, true, cx))
                     .into_any_element()
@@ -475,17 +529,15 @@ impl Panel {
             .pl(px(16.0))
             .pr(px(24.0))
             .flex()
-            .flex_col();
+            .flex_col()
+            .child(select::row(ix));
         match line {
-            Line::Summary => {
-                let text = m::model_sessions_summary(
-                    language,
-                    groups.dates as u64,
-                    groups.sessions.len() as u64,
-                );
-                area.pt(px(12.0))
-                    .child(mono(text, 12.0, ui::BOLD, colors.secondary))
-            }
+            Line::Summary => area.pt(px(12.0)).child(mono(
+                groups.summary(language),
+                12.0,
+                ui::BOLD,
+                colors.secondary,
+            )),
             Line::Date(date, count, tokens, first) => {
                 let hot = Hot::new(("session-date", ix), 0, window, cx);
                 let known = date.is_some();
@@ -499,10 +551,14 @@ impl Panel {
                     .rounded(px(4.0))
                     .child(mono(text.clone(), 12.0, ui::BOLD, tint));
                 let button = if let Some(date) = date.clone() {
-                    hot.bind(button.relative().bg(colors.accent.alpha(0.1 * hot.t)))
+                    hot.bind_row(button.relative().bg(colors.accent.alpha(0.1 * hot.t)))
                         .role(Role::Button)
                         .aria_label(format!("{text} · {}", t(k::VIEW_DATE, cx)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_part(&date, cx)))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !select::was_dragged(window) {
+                                this.open_part(&date, cx);
+                            }
+                        }))
                         .children(hot.ring(4.0, cx))
                         .into_any_element()
                 } else {
@@ -527,6 +583,48 @@ impl Panel {
             }
         }
         .into_any_element()
+    }
+
+    /// 展開的明細第 `ix` 列的文字，和畫面上相同。沒有畫出來的列也要能複製。
+    pub(super) fn drilled_text(&self, ix: usize, cx: &App) -> String {
+        let Some((_, Sessions::Ready(groups, _))) = &self.models.open else {
+            return String::new();
+        };
+        let all = (self.page.as_ref()).is_some_and(|page| is_all(&page.query.agent));
+        let language = i18n::lang(cx);
+        match &groups.lines[ix] {
+            Line::Summary => groups.summary(language),
+            Line::Date(date, count, tokens, _) => {
+                let date = date.as_deref().unwrap_or(t(k::UNKNOWN_DATE, cx));
+                let tokens = format::token(*tokens as f64);
+                let count = m::model_sessions_count(language, *count);
+                format!(
+                    "{date}\t{count}\t{}",
+                    m::model_tokens_count(language, tokens)
+                )
+            }
+            Line::Session(at, _) => {
+                let shown = Detail::new(&groups.sessions[*at], cx);
+                let session = &groups.sessions[*at];
+                let source = source_badge(&session.source_kind, &session.assistant_type, cx);
+                let parts = [
+                    Some(shown.name),
+                    all.then(|| agents::short_name(&session.assistant_type).to_string()),
+                    source.map(|source| source.name().to_string()),
+                    self.device_name(session.device_id.as_deref(), cx),
+                    Some(shown.path),
+                ];
+                let name = parts.into_iter().flatten().collect::<Vec<_>>().join(" ");
+                format!("{name}\t{}\t{}", shown.time, shown.tokens)
+            }
+        }
+    }
+
+    /// 電腦改名時，表格裡的名稱也會改變。
+    pub(super) fn devices_print(&self) -> u64 {
+        let devices = self.page.iter().flat_map(|page| &page.devices);
+        let names = devices.map(|device| (&device.id, &device.name));
+        ui::print(&names.collect::<Vec<_>>())
     }
 
     /// 其他電腦的名稱；這台電腦的會話不標示。
@@ -561,22 +659,18 @@ impl Panel {
     ) -> AnyElement {
         let colors = palette(cx);
         let hot = Hot::new(("session", ix), 0, window, cx);
-        let name = if session.session_name.is_empty() {
-            &session.session_id
-        } else {
-            &session.session_name
-        };
-        let name = ui::one_line(name);
-        let path = if session.cwd.is_empty() {
-            t(k::UNKNOWN_CWD, cx).to_string()
-        } else {
-            ui::one_line(&session.cwd)
-        };
-        let time = time::local(&session.timestamp, "%H:%M:%S").unwrap_or("—".into());
+        let Detail {
+            name,
+            path,
+            time,
+            tokens,
+        } = Detail::new(session, cx);
         let agent = all.then(|| agent_badge(&session.assistant_type, cx));
         let device = self.device_name(session.device_id.as_deref(), cx);
-        let tokens = format::token(session.total_tokens as f64);
-        let end = |width: f32| div().flex().flex_none().w(px(width)).justify_end();
+        let end = |column, width: f32| {
+            let cell = div().flex().flex_none().w(px(width)).justify_end();
+            cell.child(select::cell(column))
+        };
         hot.bind_row(ui::row())
             .role(Role::Button)
             .aria_label(format!(
@@ -599,6 +693,7 @@ impl Panel {
                     .flex_1()
                     .min_w_0()
                     .gap(px(2.0))
+                    .child(select::cell(0))
                     .child(
                         ui::row()
                             .h(px(24.0))
@@ -623,8 +718,8 @@ impl Panel {
                             .child(mono(path, 10.72, ui::MEDIUM, colors.muted).cut()),
                     ),
             )
-            .child(end(74.0).child(mono(time, 11.2, ui::MEDIUM, colors.secondary)))
-            .child(end(72.0).child(mono(tokens, 11.2, ui::BOLD, colors.gold)))
+            .child(end(1, 74.0).child(mono(time, 11.2, ui::MEDIUM, colors.secondary)))
+            .child(end(2, 72.0).child(mono(tokens, 11.2, ui::BOLD, colors.gold)))
             .children(hot.ring(6.0, cx))
             .into_any_element()
     }
@@ -693,7 +788,7 @@ impl Source {
         }
     }
 
-    fn name(&self) -> &str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Plain(name) | Self::Known(name, _) => name,
             Self::Cursor { name, .. } => name,

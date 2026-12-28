@@ -396,8 +396,17 @@ impl Panel {
     }
 
     /// 複製報表上選取的文字。
-    fn copy_text(&mut self, cx: &mut Context<Self>) {
-        match self.grounds.iter().find_map(Ground::text) {
+    fn copy_text(&mut self, window: &Window, cx: &mut Context<Self>) {
+        // 搜尋蓋在報表上面，看不到的選取不要複製。
+        if self.finder.open {
+            return cx.propagate();
+        }
+        let row = |table: &'static str, ix| match table {
+            sessions::ROWS => self.session_text(ix, window, cx),
+            _ => self.drilled_text(ix, cx),
+        };
+        let text = self.grounds.iter().find_map(|ground| ground.text(row));
+        match text {
             Some(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             None => cx.propagate(),
         }
@@ -465,9 +474,11 @@ impl Panel {
         let quietly = self.followed(result.is_ok(), cx);
         match result {
             Ok(page) => {
-                // 報表的內容改變，原本選到的位置就不對了。
-                self.grounds.iter().for_each(Ground::clear);
                 let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
+                // 同一份報表重新讀取時，選到的文字真的改變才會取消選取。
+                if !same {
+                    self.grounds.iter().for_each(Ground::clear);
+                }
                 let same_day = (self.page.as_ref()).is_some_and(|old| {
                     old.query.period == page.query.period && old.query.agent == page.query.agent
                 });
@@ -628,6 +639,7 @@ impl Panel {
     }
 
     fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.grounds[1].clear();
         if is_narrow(window) {
             self.drawer = !self.drawer;
         } else {
@@ -1063,7 +1075,7 @@ impl Render for Panel {
                             .pl(px(margin))
                             .pr(px(margin + GUTTER))
                             .opacity(dim)
-                            .child(self.grounds[0].enter(&self.scroll))
+                            .child(self.grounds[0].enter(&self.scroll, head))
                             .child(ui::enter(ui::Area::Page(self.scroll.clone(), head)))
                             .child(self.content(sidebar, window, cx))
                             .child(ui::leave())
@@ -1112,7 +1124,7 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &popup::Close, window, cx| this.dismiss(window, cx)))
             .on_action(cx.listener(|this, _: &CopyLink, _, cx| this.copy_link(cx)))
             .on_action(cx.listener(|this, _: &OpenLink, _, cx| this.paste_link(cx)))
-            .on_action(cx.listener(|this, _: &CopyText, _, cx| this.copy_text(cx)))
+            .on_action(cx.listener(|this, _: &CopyText, window, cx| this.copy_text(window, cx)))
             .on_action(cx.listener(|this, _: &LineUp, window, cx| {
                 this.scroll_page(|at, _| at - 40.0, window, cx)
             }))
@@ -1142,6 +1154,7 @@ impl Render for Panel {
             .on_action(cx.listener(|this, _: &Search, window, cx| this.open_search(window, cx)))
             .text_color(colors.text)
             .child(ui::note_input())
+            .child(select::watch(&self.grounds))
             .child(backdrop(cx))
             .when(strip, |panel| {
                 let side = (sidebar - 1.0).max(0.0);

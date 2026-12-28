@@ -1403,6 +1403,150 @@ async fn text_on_the_report_can_be_selected_and_copied(cx: &mut TestAppContext) 
     assert_eq!(copied(&mut test), "-");
 }
 
+impl Test<'_> {
+    fn copied(&mut self) -> String {
+        let item = ClipboardItem::new_string("-".into());
+        self.cx.write_to_clipboard(item);
+        self.press("secondary-c");
+        let item = self.cx.read_from_clipboard();
+        item.and_then(|item| item.text()).unwrap_or_default()
+    }
+
+    /// 左、上、右、下。
+    fn area(&mut self, id: impl Into<gpui_kit::ElementId>) -> (f32, f32, f32, f32) {
+        let id = id.into();
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let bounds = window.find(id).bounds();
+            let [left, top] = [bounds.left(), bounds.top()].map(f32::from);
+            let [right, bottom] = [bounds.right(), bounds.bottom()].map(f32::from);
+            (left, top, right, bottom)
+        })
+    }
+
+    /// 在一塊範圍裡從左上拖到右下。
+    fn sweep(&mut self, (left, top, right, bottom): (f32, f32, f32, f32)) {
+        self.update(|window, cx| {
+            let (from, to) = ((left + 3.0, top + 3.0), (right - 3.0, bottom - 3.0));
+            drag(from, to, window, cx);
+        });
+    }
+}
+
+/// 滑過時上移的元件不會複製兩次；只選一張卡片時不會帶到旁邊的；拖曳後鍵盤仍然有用。
+#[gpui_kit::test]
+async fn a_selection_is_copied_once_and_stays_in_its_card(cx: &mut TestAppContext) {
+    let database = Database::new("once");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let card = test.area("card-total");
+    test.sweep(card);
+    let text = test.copied();
+    assert_eq!(text.lines().count(), 2, "{text}");
+    test.update(|window, cx| move_mouse(2.0, 2.0, window, cx));
+    test.pass(1);
+    assert_eq!(test.copied(), text, "滑鼠移開後相同");
+
+    let row = test.area(("share", 0usize));
+    test.sweep(row);
+    let text = test.copied();
+    let cells: Vec<_> = text.split('\t').collect();
+    assert_eq!((cells[0], cells.len()), ("Codex", 9), "{text}");
+    // 沒有再碰滑鼠，直接用鍵盤換到那個 Agent。
+    for _ in 0..80 {
+        let focused = |window: &mut Window, _: &mut App| {
+            let row = window.find(("share", 0usize));
+            row.focused() == Some(true)
+        };
+        if test.update(focused) {
+            break;
+        }
+        test.press("tab");
+    }
+    test.press("enter");
+    test.ready();
+    assert_eq!(test.label(("share", 0usize)), None);
+
+    // 模型名稱是按鈕，也可以選；拖曳不會展開它。
+    let model = test.area(("model-toggle", 0usize));
+    test.sweep(model);
+    let text = test.copied();
+    assert!(!text.is_empty() && !text.contains('›'), "{text}");
+    assert_eq!(test.label(("session", 2usize)), None);
+}
+
+/// 長表格只畫看得到的列，沒畫過的也要複製；背景更新沒有改變選到的文字時仍然選著。
+#[gpui_kit::test]
+async fn a_selection_covers_rows_that_were_not_drawn(cx: &mut TestAppContext) {
+    const COUNT: usize = 150;
+    let database = Database::new("rows");
+    let conn = Connection::open(&database.0).unwrap();
+    for ix in 0..COUNT {
+        conn.execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, session_name,
+                turn_no, source_kind, model, cwd, delta_input, delta_output, delta_total)
+             VALUES ('codex', ?1, '2026-12-02', 'id-' || ?2, ?2, 1, 'legacy', 'gpt-5.5', '/work/c', 900,
+                100, 1000)",
+            (
+                format!("2026-12-02T03:{:02}:{:02}Z", ix / 60, ix % 60),
+                format!("{ix:03}"),
+            ),
+        )
+        .unwrap();
+    }
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    while test.area(("session-row", 0usize)).1 > 500.0 {
+        test.press("pagedown");
+    }
+    // 從第一列拖到視窗下緣，停在那裡等它自己捲到底。
+    let first = test.area(("session-row", 0usize));
+    let (from, edge) = ((first.0 + 3.0, first.1 + 3.0), (first.2.min(1400.0), 896.0));
+    let spot = |(x, y): (f32, f32)| point(px(x), px(y));
+    test.update(|window, cx| {
+        let down = gpui_kit::MouseDownEvent {
+            position: spot(from),
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        let moved = MouseMoveEvent {
+            position: spot(edge),
+            pressed_button: Some(gpui_kit::MouseButton::Left),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        for _ in 0..1500 {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        }
+        let up = gpui_kit::MouseUpEvent {
+            position: spot(edge),
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+    let text = test.copied();
+    let missing: Vec<_> = (0..COUNT)
+        .filter(|ix| text.matches(&format!("id-{ix:03}")).count() != 1)
+        .collect();
+    assert!(missing.is_empty(), "少了或重複 {missing:?}\n{text}");
+    let shape = |line: &str| line.matches('\t').count();
+    let lines: Vec<_> = text.lines().filter(|line| line.contains("id-")).collect();
+    // 最後一列只選到滑鼠的位置。
+    let whole = &lines[..lines.len() - 1];
+    assert!(whole.iter().all(|line| shape(line) == shape(whole[0])));
+
+    // 另一天的新用量不影響，這一天的會取消選取。
+    let mut arrive = |at: &str, id: &str| {
+        test.insert(&database, at, id, "/work/d");
+        test.pass(6);
+        test.copied()
+    };
+    assert_eq!(arrive("2026-12-01T06:00:00Z", "elsewhere"), text);
+    assert_eq!(arrive("2026-12-02T06:00:00Z", "here"), "-");
+}
+
 /// 只能推估與沒有價格的費用，在側欄、K 線摘要與對話內容也要標明。
 #[gpui_kit::test]
 async fn guessed_and_missing_costs_are_marked_everywhere(cx: &mut TestAppContext) {
@@ -1554,6 +1698,50 @@ async fn a_long_selection_copies_every_message(cx: &mut TestAppContext) {
     test.press("tab");
     test.press("secondary-a");
     assert_eq!(copied(&mut test), "question-7");
+}
+
+/// 剛開啟的對話還沒量過每一則的高度，拖到下緣時也要自己往下捲。
+#[gpui_kit::test]
+async fn dragging_to_the_edge_scrolls_a_conversation(cx: &mut TestAppContext) {
+    let database = Database::new("talk-edge");
+    talk(&database);
+    let mut test = Test::sized(&database, (1440.0, 700.0), |_| {}, cx).await;
+    test.press("end");
+    test.click(("session-row", 0usize));
+    test.chat_ready();
+    let first = test.area(("chat-message", 0usize));
+    test.update(|window, cx| {
+        let from = point(px(first.0 + 40.0), px(first.3 - 24.0));
+        let edge = point(px(first.0 + 60.0), px(696.0));
+        let down = gpui_kit::MouseDownEvent {
+            position: from,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseDown(down), cx);
+        let moved = MouseMoveEvent {
+            position: edge,
+            pressed_button: Some(gpui_kit::MouseButton::Left),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseMove(moved), cx);
+        for _ in 0..600 {
+            window.simulate_next_frame(cx);
+            window.render_frame(cx);
+        }
+        assert!(window.try_find(("chat-message", 29usize)).is_some());
+        let up = gpui_kit::MouseUpEvent {
+            position: edge,
+            click_count: 1,
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::MouseUp(up), cx);
+    });
+    let text = test.copied();
+    assert!(
+        (1..14).all(|ix| text.contains(&format!("answer-{ix} bold"))),
+        "{text}"
+    );
 }
 
 /// 搜尋結果的位置不對時（記錄檔後來改變），開啟內容真的符合的那一則。

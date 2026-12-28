@@ -3,7 +3,7 @@ use gpui_kit::{App, Font, FontFallbacks, FontWeight, Global, Styled as _, base, 
 use std::fmt::Display;
 
 /// Same order as `LANGS` in build.rs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Lang {
     ZhTw,
     ZhCn,

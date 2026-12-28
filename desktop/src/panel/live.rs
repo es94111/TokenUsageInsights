@@ -5,6 +5,7 @@ use crate::{
     calc::time,
     i18n::{self, k, m, t},
     report::Period,
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, icon, label},
 };
@@ -49,8 +50,10 @@ impl Panel {
                 let tick = cx.background_executor().timer(Duration::from_millis(100));
                 tick.await;
                 let alive = this.update(cx, |this, cx| {
+                    let selecting = this.is_selecting();
                     let now = cx.background_executor().now();
-                    let running = this.live.running.as_mut();
+                    // 正在拖曳選取文字時先不刷新，放開後馬上補上。
+                    let running = this.live.running.as_mut().filter(|_| !selecting);
                     if let Some(running) = running.filter(|live| now - live.since >= every) {
                         running.since = now;
                         this.refresh_live(cx);
@@ -243,7 +246,9 @@ impl Panel {
                     .mt(px(-4.0))
                     .gap(px(6.0))
                     .child(
+                        // 每秒都會改變，不能選取。
                         ui::row()
+                            .child(select::solid())
                             .h(px(16.0))
                             .gap(px(6.0))
                             .child(div().size(px(8.0)).rounded_full().bg(colors.red))

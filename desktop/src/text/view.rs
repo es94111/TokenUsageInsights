@@ -250,7 +250,7 @@ fn index(row: &flow::Row, x: f32) -> usize {
     let mut found = row.range.start;
     for piece in &row.pieces {
         if x >= piece.x {
-            found = piece.range.start + piece.index(x - piece.x);
+            found = piece.range.start + piece.spans().index(x - piece.x);
         }
     }
     found.min(row.range.end)
@@ -377,16 +377,22 @@ impl View {
             let from = selected.start.max(line.start);
             let to = selected.end.min(line.end);
             if !text.number && selected.start <= line.end && selected.end > line.start {
-                let x = |ix: usize| place(row, ix - text.start);
-                let left = x(from.min(line.end));
+                let (from, to) = (from.min(line.end), to.max(from));
+                let mut areas = areas(row, from - text.start..to - text.start);
                 // 換行也選到時，多畫一小段。
-                let more = if selected.end > line.end { 5.0 } else { 0.0 };
-                let right = x(to.max(from)) + more;
-                let area = Bounds {
-                    origin: top + point(px(left), px(0.0)),
-                    size: size(px((right - left).max(0.0)), px(text.style.height)),
-                };
-                window.paint_quad(fill(area, wash));
+                if selected.end > line.end {
+                    match areas.last_mut().filter(|area| area.1 >= row.width - 0.01) {
+                        Some(area) => area.1 += 5.0,
+                        None => areas.push((row.width, row.width + 5.0)),
+                    }
+                }
+                for (left, right) in areas {
+                    let area = Bounds {
+                        origin: top + point(px(left), px(0.0)),
+                        size: size(px(right - left), px(text.style.height)),
+                    };
+                    window.paint_quad(fill(area, wash));
+                }
             }
             for piece in &row.pieces {
                 self.paint_piece(piece, top, window, cx);
@@ -619,16 +625,34 @@ fn weight(piece: &Piece) -> gpui_kit::FontWeight {
     }
 }
 
-/// 一行裡某個字的左緣。
-fn place(row: &flow::Row, ix: usize) -> f32 {
-    let mut x = row.pieces.first().map_or(0.0, |piece| piece.x);
-    for piece in &row.pieces {
-        if ix >= piece.range.start {
-            let inside = ix.min(piece.range.end) - piece.range.start;
-            x = piece.x + piece.place(inside);
-        }
+/// 選到的字在一行裡佔了哪些地方：左右緣。有由右到左的文字時可能分成好幾段。
+fn areas(row: &flow::Row, range: Range<usize>) -> Vec<(f32, f32)> {
+    if row.pieces.iter().any(Piece::is_mixed) {
+        let pieces = row.pieces.iter().flat_map(|piece| {
+            let inside = |ix: usize| ix.clamp(piece.range.start, piece.range.end);
+            let start = piece.range.start;
+            let chosen = inside(range.start) - start..inside(range.end) - start;
+            let areas = piece.spans().areas(chosen).into_iter();
+            areas.map(|(left, right)| (piece.x + left, piece.x + right))
+        });
+        return pieces.collect();
     }
-    x
+    let place = |ix: usize| {
+        let mut x = row.pieces.first().map_or(0.0, |piece| piece.x);
+        for piece in &row.pieces {
+            if ix >= piece.range.start {
+                let inside = ix.min(piece.range.end) - piece.range.start;
+                x = piece.x + f32::from(piece.line.x_for_index(inside));
+            }
+        }
+        x
+    };
+    let (left, right) = (place(range.start), place(range.end));
+    if right > left {
+        vec![(left, right)]
+    } else {
+        Vec::new()
+    }
 }
 
 fn paint_shape(shape: Shape, at: Bounds<Pixels>, ink: Ink, window: &mut Window, cx: &App) {

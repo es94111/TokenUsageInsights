@@ -2,6 +2,7 @@
 
 use crate::{
     agents, assets, i18n, select,
+    text::spans::Spans,
     theme::{MONO, SANS, color, palette},
 };
 use gpui_kit::{
@@ -27,6 +28,13 @@ pub const REGULAR: FontWeight = FontWeight::NORMAL;
 pub const MEDIUM: FontWeight = FontWeight::MEDIUM;
 pub const SEMIBOLD: FontWeight = FontWeight::SEMIBOLD;
 pub const BOLD: FontWeight = FontWeight::BOLD;
+
+/// 用來比較內容有沒有改變。
+pub fn print(content: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    content.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// 原版幾乎所有轉場都用的曲線。
 pub fn quart(t: f32) -> f32 {
@@ -214,24 +222,16 @@ pub struct Shaped {
 }
 
 impl Shaped {
-    /// 每個字的起點離左緣多遠。縮短過的文字，看不到的部分都算在「…」的位置。
-    fn stops(&self, whole: SharedString, spacing: f32) -> select::Stops {
-        let (line, width) = (self.line.clone(), self.width);
-        let cut = (self.text != whole).then(|| self.text.trim_end_matches('…').len());
+    /// 每個字的左右緣。縮短過的文字，看不到的部分都算在「…」的位置。
+    fn letters(&self, whole: SharedString, spacing: f32) -> select::Letters {
+        let line = self.line.clone();
+        let kept = (self.text != whole).then(|| self.text.trim_end_matches('…').len());
         Rc::new(move || {
-            let glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
-            let mut stops: Vec<_> = glyphs
-                .enumerate()
-                .map(|(ix, glyph)| {
-                    let x = f32::from(glyph.position.x) + spacing * ix as f32;
-                    (glyph.index, x)
-                })
-                .filter(|stop| cut.is_none_or(|end| stop.0 <= end))
-                .collect();
-            stops.sort_by_key(|stop| stop.0);
-            stops.dedup_by_key(|stop| stop.0);
-            stops.push((whole.len(), width));
-            stops
+            let spans = Spans::new(&line, spacing);
+            match kept {
+                Some(kept) => spans.cut(kept, whole.len()),
+                None => spans,
+            }
         })
     }
 }
@@ -314,8 +314,8 @@ impl Element for Label {
         };
         // 縮短的文字也要能複製完整的內容。
         let whole = &self.text;
-        let stops = || shaped.stops(whole.clone(), self.spacing);
-        select::note(whole, place, false, stops, window, cx);
+        let letters = || shaped.letters(whole.clone(), self.spacing);
+        select::note(whole, place, false, letters, window, cx);
         self.paint_at(shaped, bounds, window);
     }
 }
@@ -447,9 +447,7 @@ impl Hot {
         window: &mut Window,
         cx: &mut App,
     ) -> Self {
-        let mut hasher = DefaultHasher::new();
-        content.hash(&mut hasher);
-        let key = ElementId::from((id.0, hasher.finish() as usize));
+        let key = ElementId::from((id.0, print(content) as usize));
         // 換了內容就換成那筆內容自己的焦點。
         let focus = window.use_keyed_state((key, "row-focus"), cx, |_, cx| {
             cx.focus_handle().tab_stop(true)
@@ -694,6 +692,16 @@ pub fn leave() -> impl IntoElement {
         |_, _, _, _| {},
     )
     .absolute()
+}
+
+/// 清單是不是已經捲到底。[`ListState::is_scrolled_to_end`] 要每一列都量過才知道，很長的
+/// 清單量不完，所以只看目前位置以下的列。
+pub fn is_at_end(list: &ListState) -> bool {
+    let bottom = list.viewport_bounds().bottom() + px(1.0);
+    (list.logical_scroll_top().item_ix..list.item_count()).all(|ix| {
+        let row = list.bounds_for_item(ix);
+        row.is_some_and(|row| row.bottom() <= bottom)
+    })
 }
 
 /// 焦點移到這個元件時，把它捲進畫面。用滑鼠點的本來就看得到。

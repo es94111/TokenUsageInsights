@@ -5,6 +5,7 @@ use crate::{
     calc::format,
     chart::kline,
     i18n::{Key, k, m, t},
+    select,
     theme::{color, mix, palette},
     ui::{self, Hot, Label, icon, label, mono, slot},
 };
@@ -67,7 +68,7 @@ impl Columns {
 
     /// 一格。最後一欄吃下對齊像素時剩下的零頭。
     pub fn cell(&self, ix: usize, pad: f32) -> Div {
-        let cell = ui::row().h_full().px(px(pad));
+        let cell = ui::row().h_full().px(px(pad)).child(select::cell(ix));
         if ix + 1 == self.widths.len() {
             cell.flex_1().min_w_0()
         } else {

@@ -98,7 +98,7 @@ impl Panel {
                                             .w(px(INNER + 16.0))
                                             .pl(px(16.0))
                                             .gap(px(20.0))
-                                            .child(self.grounds[1].enter(&self.side_scroll))
+                                            .child(self.grounds[1].enter(&self.side_scroll, 0.0))
                                             .child(self.brand(cx))
                                             .child(self.agent_picker(window, cx))
                                             .child(self.period(window, cx))

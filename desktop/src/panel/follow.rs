@@ -85,8 +85,11 @@ impl Panel {
     /// 自動刷新開著時由它負責更新。
     fn can_refresh(&self) -> bool {
         // 正在拖曳選取文字時，內容不可以跳動。
-        let selecting = self.grounds.iter().any(select::Ground::is_busy);
-        !self.is_loading() && self.popup.is_none() && !self.live.is_on() && !selecting
+        !self.is_loading() && self.popup.is_none() && !self.live.is_on() && !self.is_selecting()
+    }
+
+    pub(super) fn is_selecting(&self) -> bool {
+        self.grounds.iter().any(select::Ground::is_busy)
     }
 
     fn check_version(&self) -> Pending<Found> {

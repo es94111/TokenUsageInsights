@@ -599,7 +599,7 @@ impl Panel {
         let finder = &self.finder;
         let (trap, input) = (finder.focus.clone(), finder.input.read(cx));
         let input = input.presentation().focus_handle().clone();
-        let hidden = finder.more && !finder.list.is_scrolled_to_end().unwrap_or(true);
+        let hidden = finder.more && !ui::is_at_end(&finder.list);
         let before = window.focused(cx);
         let first = input.is_focused(window);
         step(window, cx);

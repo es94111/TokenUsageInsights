@@ -90,7 +90,7 @@ impl Panel {
             .border_color(colors.border)
             .bg(colors.header)
             .occlude()
-            .child(self.grounds[2].enter(&Default::default()))
+            .child(self.grounds[2].enter(&Default::default(), 0.0))
             .child(
                 ui::column()
                     .flex_1()
