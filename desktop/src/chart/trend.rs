@@ -12,6 +12,7 @@ use crate::{
     calc::{format, labels},
     i18n::{k, t},
     theme::{color, mix, palette},
+    ui,
 };
 use gpui_kit::{
     App, BorderStyle, Bounds, ClickEvent, ContentMask, Context, Corners, Edges, FocusHandle,
@@ -136,8 +137,12 @@ impl Trend {
 
     /// 換資料時從目前的高度移動過去。
     pub fn show(&mut self, data: Data, cx: &mut Context<Self>) {
+        if self.data.labels != data.labels {
+            self.pointer.set(None, cx);
+            // 重畫之前滑鼠還會用舊的版面換算位置，指到已經不存在的項目。
+            self.frame.take();
+        }
         self.data = Rc::new(data);
-        self.pointer.set(None, cx);
         self.restart(cx);
     }
 
@@ -524,7 +529,6 @@ impl Render for Trend {
         };
         let (above, after) = kind.padding();
         let (top, slot) = (self.legend.clone(), self.frame.clone());
-        let accent = palette(cx).accent;
         div()
             .id(id)
             .test_support()
@@ -536,7 +540,7 @@ impl Render for Trend {
             .relative()
             .h(px(kind.height()))
             .rounded(px(6.0))
-            .focus_visible(|style| style.bg(accent.alpha(0.06)))
+            .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .when(self.pointer.now().is_some(), |chart| chart.cursor_pointer())
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {

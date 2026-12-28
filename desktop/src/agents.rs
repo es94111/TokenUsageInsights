@@ -1,5 +1,6 @@
 //! 各工具的名稱、代表色與標誌，和看板的 `assistantMeta` 相同。
 
+use crate::ui::one_line;
 use gpui_kit::{Hsla, rgb};
 
 pub const ALL: &str = "all";
@@ -110,11 +111,33 @@ pub fn ids() -> impl Iterator<Item = &'static str> {
 
 /// 不認得的工具直接顯示 ID，不可以默默略過。
 pub fn name(id: &str) -> String {
-    find(id).map_or(id, |agent| agent.name).to_string()
+    find(id).map_or_else(|| one_line(id), |agent| agent.name.to_string())
 }
 
 pub fn short_name(id: &str) -> String {
-    find(id).map_or(id, |agent| agent.short).to_string()
+    find(id).map_or_else(|| one_line(id), |agent| agent.short.to_string())
+}
+
+/// 用代表色寫字。原版在淺色主題的對比只有 2.1～2.9，所以加深到看得清楚。
+pub fn text_color(id: &str, dark: bool) -> Hsla {
+    let mut color = color(id);
+    while !dark && contrast_on_white(color) < 4.5 {
+        color.l -= 0.01;
+    }
+    color
+}
+
+fn contrast_on_white(color: Hsla) -> f32 {
+    let color = color.to_rgb();
+    let linear = |v: f32| {
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    let light = 0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b);
+    1.05 / (light + 0.05)
 }
 
 pub fn color(id: &str) -> Hsla {
@@ -174,6 +197,14 @@ pub fn marked<'a>(id: &str, text: &'a str) -> Vec<(&'a str, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_can_be_read_on_white() {
+        for id in ids() {
+            assert_eq!(text_color(id, true), color(id));
+            assert!(contrast_on_white(text_color(id, false)) >= 4.5, "{id}");
+        }
+    }
 
     #[test]
     fn product_names_are_marked_in_the_description() {

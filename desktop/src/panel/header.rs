@@ -1,6 +1,6 @@
 //! 固定在上方的標題列。
 
-use super::{Click, GUTTER, MARGIN, Panel, popup::Which, spin};
+use super::{Click, GUTTER, Panel, is_narrow, margin, popup::Which, spin};
 use crate::{
     agents,
     i18n::{k, t, t_agent},
@@ -18,14 +18,23 @@ fn title_size(window: &Window) -> f32 {
     (f32::from(window.viewport_size().width) * 0.021).clamp(20.0, 28.0)
 }
 
-/// 上 20、標題、4、說明 21、下 16、框線 1。
-pub fn height(window: &Window) -> f32 {
-    20.0 + title_size(window) * 1.15 + 4.0 + 21.0 + 16.0 + 1.0
+fn above(window: &Window) -> f32 {
+    if is_narrow(window) { 16.0 } else { 20.0 }
 }
 
-/// 右側兩顆按鈕的上緣。
+/// 上方留白、標題、4、說明 21、下 16、框線 1。
+pub fn height(window: &Window) -> f32 {
+    above(window) + title_size(window) * 1.15 + 4.0 + 21.0 + 16.0 + 1.0
+}
+
+/// 右側兩顆按鈕的上緣。視窗不夠寬時和標題的上緣對齊。
 pub fn button_top(window: &Window) -> f32 {
-    20.0 + (title_size(window) * 1.15 + 25.0) / 2.0 - 21.0
+    let lower = if f32::from(window.viewport_size().width) > 1180.0 {
+        (title_size(window) * 1.15 + 25.0) / 2.0 - 21.0
+    } else {
+        0.0
+    };
+    above(window) + lower
 }
 
 impl Panel {
@@ -48,7 +57,12 @@ impl Panel {
         let parts = agents::marked(agent, description);
         let parts = parts.into_iter().map(|(text, marked)| {
             if marked {
-                label(text, 14.0, ui::SEMIBOLD, agents::color(agent))
+                label(
+                    text,
+                    14.0,
+                    ui::SEMIBOLD,
+                    agents::text_color(agent, colors.dark),
+                )
             } else {
                 label(text, 14.0, ui::REGULAR, colors.secondary)
             }
@@ -56,7 +70,8 @@ impl Panel {
             .cut()
         });
         // 收合側欄後，標題要讓出展開按鈕的位置。
-        let shift = if self.settings.collapsed { 42.0 } else { 0.0 };
+        let hidden = self.settings.collapsed || is_narrow(window);
+        let shift = if hidden { 42.0 } else { 0.0 };
         div()
             .absolute()
             .top_0()
@@ -65,11 +80,11 @@ impl Panel {
             .h(px(height))
             .flex()
             .justify_between()
-            .items_center()
+            .items_start()
             .gap(px(16.0))
-            .pt(px(20.0))
+            .pt(px(above(window)))
             .pb(px(16.0))
-            .px(px(MARGIN))
+            .px(px(margin(window)))
             .border_b_1()
             .border_color(colors.border)
             .bg(colors.header)
@@ -100,6 +115,7 @@ impl Panel {
             )
             .child(
                 ui::row()
+                    .mt(px(button_top(window) - above(window)))
                     .gap(px(10.0))
                     .child(square(
                         "search",
@@ -176,7 +192,7 @@ fn tooltip(text: &'static str, t: f32, cx: &App) -> impl IntoElement + use<> {
     // 靠近視窗邊緣，用自己的寬度置中後再由視窗範圍修正。
     let bubble: Div = ui::column().items_center().child(arrow).child(
         ui::row()
-            .h(px(28.0))
+            .h(px(26.0))
             .px(px(10.0))
             .rounded(px(8.0))
             .border_1()

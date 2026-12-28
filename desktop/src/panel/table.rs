@@ -87,12 +87,25 @@ pub fn cell_label(
     mono(text, SIZE, weight, color)
 }
 
-/// 表頭那一列。GPUI 只能裁成矩形，所以自己做圓角才不會蓋到外框。
+/// 表頭折成兩行時的高度，以及比平常多出來的部分。
+const TALL: f32 = 47.0;
+pub const EXTRA: f32 = TALL - HEAD;
+
+/// 文字可以折行的表頭。
+pub fn tall_head(cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
+    head_of(TALL, cells, cx)
+}
+
 pub fn head(cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
+    head_of(HEAD, cells, cx)
+}
+
+/// 表頭那一列。GPUI 只能裁成矩形，所以自己做圓角才不會蓋到外框。
+fn head_of(height: f32, cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
     let colors = palette(cx);
     div()
         .flex()
-        .h(px(HEAD))
+        .h(px(height))
         .pt(px(0.5))
         .rounded_t(px(5.0))
         .border_b_1()
@@ -137,7 +150,11 @@ pub fn sort_head(
     };
     hot.bind(columns.cell(ix, PAD))
         .role(Role::ColumnHeader)
-        .aria_label(name)
+        .aria_label(match sorted {
+            Some(true) => format!("{name} ↑"),
+            Some(false) => format!("{name} ↓"),
+            None => name.to_string(),
+        })
         .aria_selected(sorted.is_some())
         .on_click(click)
         .relative()
@@ -148,7 +165,8 @@ pub fn sort_head(
         .bg(ground.opacity(lit))
         .child(head_label(name, mix(colors.secondary, colors.accent, lit)))
         .child(arrows.ml(px(ARROW - 16.0)).w(px(16.0)).justify_center())
-        .children(hot.ring(2.0, cx))
+        // 表頭貼著外框，畫在外面會被裁掉。
+        .children(hot.focused.then(|| ui::inner_ring(4.0, cx)))
         .into_any_element()
 }
 
@@ -184,7 +202,10 @@ pub fn frame(
                         .track_scroll(scroll)
                         .pb(px(GUTTER))
                 })
-                .child(ui::column().w(px(columns.total)).children(rows)),
+                // 不需要捲動時，捲動區域沒有大小，不可以拿來計算。
+                .children(wide.then(|| ui::enter(ui::Area::Table(scroll.clone()))))
+                .child(ui::column().w(px(columns.total)).children(rows))
+                .children(wide.then(ui::leave)),
         )
         .when(wide, |frame| {
             frame.child(scrollbar("rows-bar", scroll, false, cx))
@@ -232,6 +253,8 @@ pub fn cost_text(cost: f64, unpriced: u64, cx: &App) -> (String, Option<String>)
 pub struct Cost {
     text: String,
     note: Option<String>,
+    /// 完全沒有價格，`text` 是「未計價」。
+    missing: bool,
     /// 沒有價格的用量。
     hint: Option<SharedString>,
     color: Hsla,
@@ -246,6 +269,7 @@ impl Cost {
         });
         Self {
             text,
+            missing: note.is_none() && unpriced > 0,
             note,
             hint,
             color: palette(cx).gold,
@@ -257,20 +281,34 @@ impl Cost {
         Self { color, ..self }
     }
 
+    /// 給螢幕報讀軟體的文字，和畫面相同。
+    pub fn spoken(&self) -> String {
+        match &self.note {
+            Some(note) => format!("{} {note}", self.text),
+            None => self.text.clone(),
+        }
+    }
+
     pub fn width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
         let (text, note) = self.labels(cx);
         text.width(window, cx) + note.map_or(0.0, |note| note.width(window, cx) + 6.0)
     }
 
+    /// 把「+未計價」拆出來放在別的地方。
+    pub fn split(mut self, cx: &App) -> (Self, Option<Label>) {
+        let (_, note) = self.labels(cx);
+        self.note = None;
+        (self, note)
+    }
+
     fn labels(&self, cx: &App) -> (Label, Option<Label>) {
         let gold = palette(cx).gold;
         let note = self.note.clone();
-        let missing = self.note.is_none() && self.hint.is_some();
         (
             cell_label(
                 self.text.clone(),
                 ui::BOLD,
-                if missing { gold } else { self.color },
+                if self.missing { gold } else { self.color },
             ),
             note.map(|note| mono(note, 11.52, ui::SEMIBOLD, gold)),
         )

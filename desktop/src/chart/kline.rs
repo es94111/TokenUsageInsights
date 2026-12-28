@@ -139,6 +139,8 @@ impl Kline {
             self.start = None;
             self.pointer.set(None, cx);
             self.grow = Tween::new(180, cx);
+            // 重畫之前滑鼠還會用舊的版面換算位置，指到已經不存在的項目。
+            self.frame.take();
         }
         self.day = day;
         self.data = Rc::new(data);
@@ -177,22 +179,30 @@ impl Kline {
     }
 
     fn point_to(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
-        let ix = ix.filter(|&ix| !self.data.candles[ix].future);
+        let past = |ix: &usize| {
+            let candle = self.data.candles.get(*ix);
+            candle.is_some_and(|candle| !candle.future)
+        };
+        let ix = ix.filter(past);
         if self.pointer.set(ix, cx) {
             cx.notify();
         }
     }
 
-    /// 用鍵盤移動，超出畫面時跟著平移。
     fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let ix = match self.pointer.now() {
+            Some(ix) => ix.saturating_add_signed(by),
+            None => self.view().end,
+        };
+        self.go_to(ix, cx);
+    }
+
+    /// 用鍵盤移動，超出畫面時跟著平移。
+    fn go_to(&mut self, ix: usize, cx: &mut Context<Self>) {
         let Some(last) = self.data.candles.iter().rposition(|candle| !candle.future) else {
             return;
         };
-        let view = self.view();
-        let ix = match self.pointer.now() {
-            Some(ix) => ix.saturating_add_signed(by).min(last),
-            None => view.end.min(last),
-        };
+        let (view, ix) = (self.view(), ix.min(last));
         if ix < view.start {
             self.pan_to(ix, cx);
         } else if ix > view.end {
@@ -212,7 +222,8 @@ impl Kline {
     fn drag_to(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         match self.drag {
             Some(Drag::Chart(from, start)) => {
-                let slot = (self.frame.borrow().as_ref()).map_or(1.0, |(_, frame)| frame.slot());
+                let slot = (self.frame.borrow().as_ref()).map(|(_, frame)| frame.slot());
+                let Some(slot) = slot else { return };
                 let by = (f32::from(from - at.x) / slot).round() as isize;
                 self.pan_to(start.saturating_add_signed(by), cx);
                 self.point_at(at, cx);
@@ -315,7 +326,6 @@ impl Kline {
             view.count(),
         );
         let share = view.start as f32 / view.last.max(1) as f32;
-        let ring = self.slider.is_focused(window) && window.last_input_was_keyboard();
         let (rail, rail_edge, done_edge) = (
             colors.is(color(0x3b3b3b, 1.0), color(0xefefef, 1.0)),
             colors.is(color(0x858585, 1.0), color(0xb2b2b2, 1.0)),
@@ -379,7 +389,7 @@ impl Kline {
                     .rounded_full()
                     .bg(colors.accent),
             )
-            .when(ring, |slider| slider.child(ui::ring(6.0, cx)));
+            .children(ui::focus_marks(&self.slider, 6.0, window, cx));
         let previous = self.pan_button("pan-earlier", -1, view.start > 0, window, cx);
         let next = self.pan_button("pan-later", 1, view.start < view.last, window, cx);
         div().flex().justify_center().mt(px(8.0)).child(
@@ -714,16 +724,13 @@ impl Painting {
     fn tip(&self, ix: usize, frame: &Frame, colors: &Palette, cx: &App) -> Tip {
         let candle = &self.data.candles[ix];
         let average = self.data.values[ix];
-        let mut ends: Vec<f32> = self
-            .parts(frame, candle)
+        // Chart.js 把沒有用量的部分算在圖的底部。
+        let parts = self.parts(frame, candle);
+        let mut ends: Vec<f32> = parts
             .iter()
-            .flatten()
-            .map(|part| part[0])
+            .map(|part| part.map_or(frame.bottom, |part| part[0]))
             .collect();
         ends.extend(average.map(|value| self.y(frame, value)));
-        if ends.is_empty() {
-            ends.push(self.y(frame, candle.close as f64));
-        }
         let y = ends.iter().sum::<f32>() / ends.len() as f32;
         describe(candle, average, colors, point(self.x(frame, ix), y), cx)
     }
@@ -850,7 +857,7 @@ impl Render for Kline {
             .relative()
             .h(px(HEIGHT))
             .rounded(px(6.0))
-            .focus_visible(|style| style.bg(colors.accent.alpha(0.06)))
+            .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.drag.is_none() {
                     this.point_at(event.position, cx);
@@ -871,8 +878,8 @@ impl Render for Kline {
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_action(cx.listener(|this, _: &Earlier, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Later, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &First, _, cx| this.step(isize::MIN / 2, cx)))
-            .on_action(cx.listener(|this, _: &Last, _, cx| this.step(isize::MAX / 2, cx)))
+            .on_action(cx.listener(|this, _: &First, _, cx| this.go_to(0, cx)))
+            .on_action(cx.listener(|this, _: &Last, _, cx| this.go_to(usize::MAX, cx)))
             .on_action(cx.listener(|this, _: &Reset, _, cx| this.point_to(None, cx)))
             .child(div().pt(px(ABOVE)).pr(px(AFTER)).child(self.legend(cx)))
             .child(

@@ -1,6 +1,6 @@
 //! 更多選單、月曆，以及月份、電腦、語言等下拉清單。
 
-use super::{GUTTER, MARGIN, Panel, header, scrollbar};
+use super::{GUTTER, Panel, header, margin, scrollbar};
 use crate::{
     agents,
     i18n::{self, Key, Lang, k, t},
@@ -328,7 +328,7 @@ impl Panel {
                 self.menu(popup, window, cx)
                     .absolute()
                     .top(px(header::button_top(window) + 42.0 + 8.0))
-                    .right(px(MARGIN + GUTTER))
+                    .right(px(margin(window) + GUTTER))
                     .into_any_element(),
             );
         }
@@ -443,6 +443,7 @@ impl Panel {
                     .role(Role::ListBox)
                     .max_h(px(height))
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&popup.scroll)
                     .flex()
                     .flex_col()
@@ -522,12 +523,15 @@ impl Panel {
                 side,
                 mix(colors.secondary, colors.accent, lit),
             )))
-            .child(label(
-                name,
-                13.44,
-                ui::MEDIUM,
-                mix(colors.text, colors.accent, lit),
-            ))
+            .child(
+                label(
+                    name,
+                    13.44,
+                    ui::MEDIUM,
+                    mix(colors.text, colors.accent, lit),
+                )
+                .cut(),
+            )
     }
 
     fn language_row(

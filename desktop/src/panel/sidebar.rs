@@ -10,9 +10,10 @@ use crate::{
     ui::{self, Hot, Label, Place, icon, label, logo, mono},
 };
 use gpui_kit::{
-    App, BoxShadow, Context, Div, ElementId, InteractiveElement as _, IntoElement,
+    AnyElement, App, BoxShadow, Context, Div, ElementId, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Transformation, Window, deferred, div, point, prelude::FluentBuilder as _, px, radians,
+    TestSupportExt as _, Transformation, Window, deferred, div, point, prelude::FluentBuilder as _,
+    px, radians,
 };
 use std::f32::consts::PI;
 use token_usage_insights::{
@@ -56,7 +57,11 @@ impl Panel {
         if width <= 0.0 {
             return div();
         }
-        let version = format!("v{APP_VERSION} ({})", APP_BUILD_DATE.replace('-', "/"));
+        let mut version = format!("v{APP_VERSION}");
+        // 不是從 Git 建置時沒有日期。
+        if !APP_BUILD_DATE.is_empty() {
+            version += &format!(" ({})", APP_BUILD_DATE.replace('-', "/"));
+        }
         div()
             .relative()
             .w(px(width))
@@ -83,7 +88,9 @@ impl Panel {
                                     .id("sidebar")
                                     .size_full()
                                     .overflow_y_scroll()
+                                    .restrict_scroll_to_axis()
                                     .track_scroll(&self.side_scroll)
+                                    .child(ui::enter(ui::Area::Page(self.side_scroll.clone(), 0.0)))
                                     .child(
                                         ui::column()
                                             .w(px(INNER + 16.0))
@@ -95,7 +102,8 @@ impl Panel {
                                             .children(self.device_picker(window, cx))
                                             .child(self.when_picker(window, cx))
                                             .children(self.summary(cx)),
-                                    ),
+                                    )
+                                    .child(ui::leave()),
                             )
                             .child(scrollbar("sidebar-bar", &self.side_scroll, true, cx)),
                     )
@@ -125,14 +133,75 @@ impl Panel {
             .child(label(t(k::BRAND_TITLE, cx), 17.28, ui::BOLD, colors.text).height(19.872))
     }
 
+    /// 視窗很窄時蓋在內容上的側欄，以及底下的遮罩。`shown` 從 0 到 1。
+    pub(super) fn drawer(
+        &self,
+        shown: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [AnyElement; 2] {
+        let colors = palette(cx);
+        let shade = div()
+            .id("drawer-shade")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .occlude()
+            .bg(color(0x000000, 0.55 * shown))
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)));
+        let hot = Hot::new("drawer-close", 200, window, cx);
+        let close = hot
+            .bind(div())
+            .role(Role::Button)
+            .aria_label(t(k::SIDEBAR_TOGGLE_COLLAPSE, cx))
+            .on_click(cx.listener(|this, _, window, cx| this.dismiss(window, cx)))
+            .absolute()
+            .top(px(21.0))
+            .left(px(235.0))
+            .size(px(32.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_1()
+            .border_color(mix(colors.border, colors.accent, hot.t))
+            .bg(mix(colors.surface_2, colors.surface_hover, hot.t))
+            .child(icon(
+                "close",
+                14.0,
+                mix(colors.secondary, colors.accent, hot.t),
+            ))
+            .children(hot.ring(16.0, cx));
+        let sheet = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(SIDEBAR * (shown - 1.0)))
+            .w(px(SIDEBAR))
+            .occlude()
+            // 側欄的底色有一點透明，墊一層才不會透出後面的文字。
+            .bg(colors.app)
+            .shadow(vec![BoxShadow {
+                color: color(0x020810, 0.22),
+                offset: point(px(6.0), px(0.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            }])
+            .child(self.sidebar(SIDEBAR, window, cx))
+            .child(close);
+        [shade.into_any_element(), sheet.into_any_element()]
+    }
+
     /// 收合後留在標題列的左邊，所以不放在側欄裡。
     pub(super) fn sidebar_toggle(
         &self,
+        narrow: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        let collapsed = self.settings.collapsed;
+        let collapsed = self.settings.collapsed || narrow;
         let goal = if collapsed { 1.0 } else { 0.0 };
         let ease = gpui_kit::base::Transition::new(std::time::Duration::from_millis(300));
         let turn = gpui_kit::base::transition("toggle-turn", goal, ease, window, cx);
@@ -157,7 +226,7 @@ impl Panel {
         hot.bind(div())
             .role(Role::Button)
             .aria_label(name)
-            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+            .on_click(cx.listener(|this, _, window, cx| this.toggle_sidebar(window, cx)))
             .absolute()
             .top(px(21.0 - hot.t))
             .left(px(236.0 + (16.0 - 236.0) * turn))
@@ -314,7 +383,10 @@ impl Panel {
                     "period-daily" => {
                         this.show_period(Period::Day(Some(time::today())), cx);
                     }
-                    "period-monthly" => this.show_period(Period::Month(None), cx),
+                    // 切回月報時留在剛才看的月份。
+                    "period-monthly" => {
+                        this.show_period(Period::Month(this.month.clone()), cx);
+                    }
                     _ => this.not_ready(cx),
                 }))
                 .relative()
@@ -550,7 +622,7 @@ impl Panel {
             .bind(div())
             .role(Role::Button)
             .aria_label(t(k::RELOAD_DATA, cx))
-            .on_click(cx.listener(|this, _, _, cx| this.fetch(cx)))
+            .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
             .relative()
             .top(px(-hot.t))
             .w(px(38.0))
@@ -593,7 +665,10 @@ impl Panel {
             return;
         }
         if !self.wanted.period.is_day() {
-            self.show_period(Period::Month(Some(report::this_month())), cx);
+            let month = report::this_month();
+            let text = format!("{} {month}", t(k::THIS_MONTH_BTN, cx));
+            self.show_period(Period::Month(Some(month)), cx);
+            self.notify(Kind::Done, text, cx);
             return;
         }
         let today = time::today();
@@ -678,8 +753,7 @@ fn select(
         .on_click(open)
         .relative()
         .w(px(INNER))
-        // 原版淺色主題的內距多 1。
-        .h(px(if colors.dark { 44.0 } else { 46.0 }))
+        .h(px(46.0))
         .pl(px(16.0))
         .pr(px(16.0))
         .justify_between()

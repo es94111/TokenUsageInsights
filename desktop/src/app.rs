@@ -25,6 +25,15 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("secondary-]", panel::Newer, page, cx),
         bind("secondary-b", panel::ToggleSidebar, page, cx),
         bind("secondary-k", panel::Search, page, cx),
+        bind("up", panel::LineUp, page, cx),
+        bind("down", panel::LineDown, page, cx),
+        bind("pageup", panel::PageUp, page, cx),
+        bind("pagedown", panel::PageDown, page, cx),
+        bind("home", panel::Top, page, cx),
+        bind("end", panel::Bottom, page, cx),
+        bind("space", panel::SpaceDown, page, cx),
+        bind("shift-space", panel::SpaceUp, page, cx),
+        bind("escape", popup::Close, page, cx),
         bind("up", popup::Previous, list, cx),
         bind("down", popup::Next, list, cx),
         bind("home", popup::First, list, cx),
@@ -33,7 +42,10 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("space", popup::Confirm, list, cx),
         bind("escape", popup::Close, list, cx),
         bind("tab", popup::Close, list, cx),
+        bind("shift-tab", popup::Close, list, cx),
         bind("escape", popup::Close, Some(popup::DATES), cx),
+        bind("tab", popup::Close, Some(popup::DATES), cx),
+        bind("shift-tab", popup::Close, Some(popup::DATES), cx),
     ];
     // 選單建立時就會讀取快捷鍵，所以要先綁定。
     cx.bind_keys(keys);

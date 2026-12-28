@@ -207,12 +207,13 @@ impl Panel {
                         pill(cx)
                             .h(px(33.0))
                             .gap(px(8.0))
-                            .child(label(
+                            // 原版兩段文字的基線對齊。
+                            .child(div().mt(px(2.0)).child(label(
                                 t(k::MONTHLY_SESSIONS_LABEL, cx),
                                 11.52,
                                 ui::BOLD,
                                 colors.secondary,
-                            ))
+                            )))
                             .child(mono(sessions, 14.4, ui::BOLD, colors.text).natural()),
                     ),
             )
@@ -311,6 +312,8 @@ impl Panel {
                 ix + 1 == lines.len(),
                 cx,
             )
+            .role(Role::Row)
+            .aria_label(format!("{date} · {} · {}", texts[5], cost.spoken()))
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_day(&date, cx)))
             .children(cells)
@@ -385,6 +388,11 @@ impl Panel {
             let hot = Hot::new(("project", ix), 160, window, cx);
             rows.push(
                 plain_row(&hot, slot(table::TOP, 42.75, ix), ix + 1 == lines.len(), cx)
+                    .role(Role::Row)
+                    .aria_label(format!(
+                        "{path} · {sessions} · {tokens} · {}",
+                        cost.spoken()
+                    ))
                     .tooltip(ui::hint(path.clone()))
                     .child(columns.cell(0, PAD).justify_center().child(badge(
                         rank.clone(),

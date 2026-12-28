@@ -95,6 +95,9 @@ impl Stat {
             };
             stat = stat.note(m::estimated_note(language, cost));
         }
+        if !stat.notes.is_empty() {
+            stat = stat.hint(t(k::COST_NOTE_HINT, cx).into());
+        }
         stat
     }
 }
@@ -106,24 +109,35 @@ pub(super) fn stats(stats: [Stat; 5], room: f32, window: &mut Window, cx: &mut A
     } else {
         ((room + 12.0) / 252.0).floor().clamp(1.0, 5.0)
     };
-    let width = (room - 12.0 * (columns - 1.0)) / columns;
-    // 一列時由版面平分，各自取整數會讓後面的卡片越來越偏。
-    let width = (columns < 5.0).then_some(width.floor());
-    // 每一張都和有說明的那一張一樣高。
-    let tall = stats.iter().any(|stat| !stat.notes.is_empty());
-    let cards = stats.map(|stat| stat_card(stat, tall, width, window, cx).into_any_element());
-    let row = div().flex().gap(px(12.0)).children(cards);
-    if width.is_some() {
-        row.flex_wrap()
+    let columns = columns as usize;
+    // 視窗不夠寬時，圖示那一格比較大。
+    let side = if f32::from(window.viewport_size().width) > 1180.0 {
+        34.0
     } else {
-        row
+        46.0
+    };
+    let mut stats = stats.into_iter().peekable();
+    let mut rows = Vec::new();
+    while stats.peek().is_some() {
+        let row: Vec<_> = stats.by_ref().take(columns).collect();
+        // 同一列都和有說明的那一張一樣高。
+        let tall = row.iter().any(|stat| !stat.notes.is_empty());
+        // 空位的內距和框線要和卡片相同，平分後才會一樣寬。
+        let empty = (row.len()..columns).map(|_| div().flex_1().min_w_0().px(px(17.0)));
+        let cards: Vec<_> = row
+            .into_iter()
+            .map(|stat| stat_card(stat, tall, side, window, cx).into_any_element())
+            .collect();
+        // 由版面平分，各自取整數會讓後面的卡片越來越偏。
+        rows.push(div().flex().gap(px(12.0)).children(cards).children(empty));
     }
+    ui::column().gap(px(12.0)).children(rows)
 }
 
 fn stat_card(
     stat: Stat,
     tall: bool,
-    width: Option<f32>,
+    side: f32,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement + use<> {
@@ -157,11 +171,9 @@ fn stat_card(
         .aria_label(spoken.trim_end().to_string())
         .relative()
         .top(px(-hot.t))
-        .map(|card| match width {
-            Some(width) => card.w(px(width)),
-            None => card.flex_1().min_w_0(),
-        })
-        .h(px(12.65 + 3.0 + size * 1.05 + extra + 30.0))
+        .flex_1()
+        .min_w_0()
+        .h(px((12.65 + 3.0 + size * 1.05 + extra).max(side) + 30.0))
         .px(px(16.0))
         .gap(px(6.0))
         .rounded(px(14.0))
@@ -170,7 +182,7 @@ fn stat_card(
         .bg(ground)
         .child(
             div()
-                .size(px(34.0))
+                .size(px(side))
                 .flex()
                 .flex_none()
                 .items_center()

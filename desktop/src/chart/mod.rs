@@ -223,26 +223,53 @@ impl Type {
         );
     }
 
+    /// 向量圖找到的字型可能比畫面上的寬，兩側多留一點才不會被切掉。
     fn area(self, width: f32, edge: f32) -> (f32, f32) {
         let height = self.size * 1.6 + edge;
-        ((width + 4.0 + edge).ceil(), height.ceil())
+        ((width * 1.1 + self.size + edge).ceil(), height.ceil())
     }
 
     fn svg(self, text: &str, width: f32, edge: f32, cx: &App) -> String {
         let (w, h) = self.area(width, edge);
-        let (x, y) = ((w - width) / 2.0, h / 2.0 + self.middle());
+        let (x, y) = (w / 2.0, h / 2.0 + self.middle());
         let (family, size, weight) = (self.family, self.size, self.weight.0);
         let han = i18n::han_font(cx);
         // 系統畫小字時會加粗一點，向量圖不會，補上才會和旁邊的文字一樣重。
         let edge = if edge > 0.0 { edge } else { 0.3 };
-        let text = text
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let text = by_script(text, &han);
         format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="{edge}" stroke-linejoin="round">{text}</text></svg>"#
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><text x="{x}" y="{y}" text-anchor="middle" xml:space="preserve" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="{edge}" stroke-linejoin="round">{text}</text></svg>"#
         )
     }
+}
+
+/// 沒有的字，向量圖會隨便找一個字型，寬度就和畫面上的不同，所以直接指定。
+fn by_script(text: &str, han: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for c in text.chars() {
+        // 諺文、注音、假名、漢字與全形標點。
+        let wide = matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{fe30}'..='\u{fe4f}' | '\u{ff00}'..='\u{ffef}' | '\u{20000}'..='\u{3ffff}');
+        if wide != inside {
+            if wide {
+                out.push_str(&format!("<tspan font-family=\"'{han}'\">"));
+            } else {
+                out.push_str("</tspan>");
+            }
+            inside = wide;
+        }
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    if inside {
+        out.push_str("</tspan>");
+    }
+    out
 }
 
 /// Chart.js 預設的 `easeOutQuart`。
@@ -290,6 +317,18 @@ pub fn hover_color(color: Hsla) -> Hsla {
 mod tests {
     use super::*;
     use gpui_kit::rgb;
+
+    #[test]
+    fn each_script_names_its_font() {
+        assert_eq!(
+            by_script("22:05 <幫我> a", "H"),
+            r#"22:05 &lt;<tspan font-family="'H'">幫我</tspan>&gt; a"#
+        );
+        assert_eq!(
+            by_script("합계", "H"),
+            r#"<tspan font-family="'H'">합계</tspan>"#
+        );
+    }
 
     #[test]
     fn hover_colours_match_the_page() {

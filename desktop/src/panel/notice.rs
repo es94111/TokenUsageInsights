@@ -41,7 +41,7 @@ impl Panel {
         let side = if never { 40 } else { 56 };
         let picture = div()
             .size(px(46.0))
-            .mb(px(16.0))
+            .mb(px(if never { 12.0 } else { 16.0 }))
             .flex()
             .items_center()
             .justify_center()

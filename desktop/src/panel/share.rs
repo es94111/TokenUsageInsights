@@ -104,7 +104,9 @@ impl Panel {
                 (*id, *usage, numbers(usage), cost)
             })
             .collect();
+        // 標示放在右邊的空格，合計的金額才會和上面各列對齊。
         let total_cost = Cost::new(all.total_cost_usd, all.unpriced_tokens, cx);
+        let (total_cost, total_note) = total_cost.split(cx);
         let keys = [
             k::COL_ASSISTANT,
             k::COL_SESSIONS_COUNT,
@@ -117,31 +119,45 @@ impl Panel {
             k::AGENT_SHARE_COST_COL,
         ];
         let is_number = |ix: usize| (1..=5).contains(&ix) || ix == 7;
-        let content = (0..keys.len())
-            .map(|ix| {
-                let title = head_label(t(keys[ix], cx), colors.secondary).width(window, cx);
-                let body = match ix {
-                    0 => lines
+        let titles = keys.map(|key| t(key, cx));
+        let wide = |text| head_label(text, colors.secondary).width(window, cx);
+        let bodies: Vec<_> = (0..keys.len())
+            .map(|ix| match ix {
+                0 => lines
+                    .iter()
+                    .map(|line| text_width(&agents::name(line.0)) + 32.0)
+                    .fold(0.0, f32::max),
+                1..=5 => widest(
+                    lines
                         .iter()
-                        .map(|line| text_width(&agents::name(line.0)) + 32.0)
-                        .fold(0.0, f32::max),
-                    1..=5 => widest(
-                        lines
-                            .iter()
-                            .map(|line| line.2[ix - 1].as_str())
-                            .chain([totals[ix - 1].as_str()]),
-                    ),
-                    7 => lines
-                        .iter()
-                        .map(|line| &line.3)
-                        .chain([&total_cost])
-                        .map(|cost| cost.width(window, cx))
-                        .fold(0.0, f32::max),
-                    _ => 104.0,
-                };
-                title.max(body) + PAD * 2.0
+                        .map(|line| line.2[ix - 1].as_str())
+                        .chain([totals[ix - 1].as_str()]),
+                ),
+                7 => lines
+                    .iter()
+                    .map(|line| &line.3)
+                    .chain([&total_cost])
+                    .map(|cost| cost.width(window, cx))
+                    .fold(0.0, f32::max),
+                _ => 104.0,
             })
             .collect();
+        let need = |text: &dyn Fn(&'static str) -> f32| -> Vec<f32> {
+            let widths = titles.iter().zip(&bodies);
+            widths
+                .map(|(title, body)| text(title).max(*body) + PAD * 2.0)
+                .collect()
+        };
+        // 一行放不下時，標題在括號或空白的地方折成兩行。
+        let full = need(&wide);
+        let folded = full.iter().sum::<f32>() > room.max(760.0) + 0.5;
+        let narrowest = |text| {
+            let (first, second) = fold(text);
+            wide(first).max(second.map_or(0.0, wide))
+        };
+        let content = if folded { need(&narrowest) } else { full };
+        let inner: Vec<f32> = content.iter().map(|width| width - PAD * 2.0).collect();
+        let content_width = |ix: usize| inner[ix] + 0.5;
         let columns = Columns::new(content, room, 760.0);
         let place = |ix: usize| {
             let cell = columns.cell(ix, PAD);
@@ -151,12 +167,35 @@ impl Panel {
                 cell
             }
         };
-        let titles = (0..keys.len()).map(|ix| {
+        let heads = titles.iter().enumerate().map(|(ix, title)| {
+            if !folded {
+                let title = head_label(title, colors.secondary);
+                return place(ix).child(title).into_any_element();
+            }
+            // 原本就放得下的標題不折。
+            let (first, second) = if wide(title) <= content_width(ix) {
+                (*title, None)
+            } else {
+                fold(title)
+            };
+            let lines = [Some(first), second].into_iter().flatten();
+            let lines = lines.map(|text| head_label(text, colors.secondary).height(14.4));
             place(ix)
-                .child(head_label(t(keys[ix], cx), colors.secondary))
+                .items_end()
+                .pb(px(9.0))
+                .child(
+                    ui::column()
+                        .when(is_number(ix), |lines| lines.items_end())
+                        .children(lines),
+                )
                 .into_any_element()
         });
-        let mut body = vec![head(titles, cx)];
+        let mut body = vec![if folded {
+            table::tall_head(heads, cx)
+        } else {
+            head(heads, cx)
+        }];
+        let top = table::TOP + if folded { table::EXTRA } else { 0.0 };
         for (ix, (id, usage, numbers, cost)) in lines.iter().enumerate() {
             let id = SharedString::from((*id).clone());
             let hot = Hot::new(("share", ix), 160, window, cx);
@@ -187,11 +226,16 @@ impl Panel {
             body.push(
                 hot.bind(div())
                     .role(Role::Button)
-                    .aria_label(m::agent_share_open(i18n::lang(cx), &name))
+                    .aria_label(format!(
+                        "{} · {} · {}",
+                        m::agent_share_open(i18n::lang(cx), &name),
+                        numbers[4],
+                        cost.spoken()
+                    ))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_agent(&open, cx)))
                     .relative()
                     .top(px(if hot.on { -1.0 } else { 0.0 }))
-                    .h(px(slot(table::TOP, 41.406, ix)))
+                    .h(px(slot(top, 41.406, ix)))
                     .flex()
                     .pt(px(1.0))
                     .border_b_1()
@@ -202,7 +246,7 @@ impl Panel {
                     })
                     .bg(colors.surface_selected.opacity(hot.t))
                     .children(cells)
-                    .children(hot.ring(2.0, cx))
+                    .children(hot.focused.then(|| ui::inner_ring(2.0, cx)))
                     .into_any_element(),
             );
         }
@@ -222,7 +266,7 @@ impl Panel {
         }));
         cells.push(place(6));
         cells.push(place(7).child(total_cost.element(("share-cost", lines.len()), cx)));
-        cells.push(place(8));
+        cells.push(place(8).children(total_note));
         body.push(
             div()
                 .flex()
@@ -244,6 +288,15 @@ impl Panel {
             body,
             cx,
         )
+    }
+}
+
+/// 表頭折成兩行的位置：括號之前，沒有括號時是第一個空白。
+fn fold(text: &'static str) -> (&'static str, Option<&'static str>) {
+    let at = text.find(['(', '（']).filter(|&at| at > 0);
+    match at.or_else(|| text.find(' ')) {
+        Some(at) => (text[..at].trim_end(), Some(text[at..].trim_start())),
+        None => (text, None),
     }
 }
 

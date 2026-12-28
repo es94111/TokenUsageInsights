@@ -5,16 +5,21 @@ use crate::{
     theme::{MONO, SANS, color, palette},
 };
 use gpui_kit::{
-    AnyView, App, Bounds, Div, Element, ElementId, Entity, FocusHandle, FontWeight,
-    GlobalElementId, Hsla, Img, InspectorElementId, InteractiveElement as _, LayoutId,
-    ParentElement as _, Pixels, SharedString, Stateful, StatefulInteractiveElement as _, Style,
-    Styled as _, StyledImage as _, Svg, TestSupportExt as _, TextRun, Window,
+    AnyElement, AnyView, App, Bounds, Div, Element, ElementId, Entity, FocusHandle, FontWeight,
+    GlobalElementId, Hsla, Img, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
+    ListState, ParentElement as _, Pixels, ScrollHandle, SharedString, Stateful,
+    StatefulInteractiveElement as _, Style, Styled as _, StyledImage as _, Svg,
+    TestSupportExt as _, TextRun, WeakFocusHandle, Window,
     base::{ObservedElement, Transition, animation::cubic_bezier, transition},
     canvas,
     component::tooltip::Tooltip,
     div, fill, img, point, px, size, svg,
 };
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    time::Duration,
+};
 
 pub const REGULAR: FontWeight = FontWeight::NORMAL;
 pub const MEDIUM: FontWeight = FontWeight::MEDIUM;
@@ -273,7 +278,9 @@ pub struct Hot {
     id: ElementId,
     pub t: f32,
     pub on: bool,
+    /// 用鍵盤移到這裡，要畫出外框。
     pub focused: bool,
+    holds: bool,
     hovered: Entity<bool>,
     focus: FocusHandle,
 }
@@ -290,19 +297,21 @@ impl Hot {
         let policy = Transition::new(Duration::from_millis(ms)).ease(quart);
         let target = if on { 1.0 } else { 0.0 };
         let t = transition(key("t"), target, policy, window, cx);
-        let focused = focus.is_focused(window) && window.last_input_was_keyboard();
+        let holds = focus.is_focused(window);
+        let focused = holds && window.last_input_was_keyboard();
         Self {
             id,
             t,
             on,
             focused,
+            holds,
             hovered,
             focus,
         }
     }
 
     pub fn bind(&self, element: Div) -> ObservedElement<Stateful<Div>> {
-        self.watch(element)
+        self.watch(element.children(self.holds.then(|| reveal(&self.focus))))
             .track_focus(&self.focus)
             .tab_index(0)
             .cursor_pointer()
@@ -342,6 +351,16 @@ pub fn ring(radius: f32, cx: &App) -> Div {
         .border_color(palette(cx).accent)
 }
 
+/// 外框畫在元件裡面，用在周圍會被裁掉的地方。
+pub fn inner_ring(radius: f32, cx: &App) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(px(radius))
+        .border_2()
+        .border_color(palette(cx).accent)
+}
+
 /// 記住父元件畫在視窗的哪裡，下拉清單要貼著它。
 pub fn remember(place: Place) -> impl gpui_kit::IntoElement {
     canvas(move |bounds, _, _| place.set(bounds), |_, _, _, _| {})
@@ -353,7 +372,153 @@ pub type Place = Rc<Cell<Bounds<Pixels>>>;
 
 /// 滑鼠停留時顯示完整內容。
 pub fn hint(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView {
-    move |window, cx| Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        let colors = palette(cx);
+        // 和標題列按鈕的說明同一個樣子。
+        Tooltip::new(text.clone())
+            .max_w(px(560.0))
+            .py(px(6.0))
+            .px(px(10.0))
+            .rounded(px(8.0))
+            .border_color(color(0xffffff, 0.12))
+            .bg(color(0x111827, 1.0))
+            .shadow(colors.floating())
+            .text_size(px(12.0))
+            .line_height(px(18.0))
+            .text_color(color(0xf8fafc, 1.0))
+            .build(window, cx)
+    }
+}
+
+/// 可以捲動的區域。鍵盤焦點移到看不到的元件時，要把它捲進畫面。
+#[derive(Clone)]
+pub enum Area {
+    /// 上下捲動，以及頂端被標題列蓋住的高度。
+    Page(ScrollHandle, f32),
+    /// 左右捲動的表格。
+    Table(ScrollHandle),
+    List(ListState),
+}
+
+#[derive(Default)]
+struct Track {
+    /// 目前正在排版的元件在哪些區域裡，由外到內。
+    areas: Vec<Area>,
+    last: Option<WeakFocusHandle>,
+}
+
+thread_local! {
+    static TRACK: RefCell<Track> = RefCell::default();
+}
+
+/// 放在捲動內容的最前面，之後到 [`leave`] 為止的元件都屬於這個區域。
+pub fn enter(area: Area) -> impl IntoElement {
+    canvas(
+        move |_, _, _| TRACK.with_borrow_mut(|track| track.areas.push(area)),
+        |_, _, _, _| {},
+    )
+    .absolute()
+}
+
+pub fn leave() -> impl IntoElement {
+    canvas(
+        |_, _, _| {
+            TRACK.with_borrow_mut(|track| track.areas.pop());
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+}
+
+/// 焦點移到這個元件時，把它捲進畫面。用滑鼠點的本來就看得到。
+fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
+    let focus = focus.clone();
+    canvas(
+        move |bounds, window, cx| {
+            let areas = TRACK.with_borrow_mut(|track| {
+                if track.last.as_ref().is_some_and(|last| *last == focus) {
+                    return Vec::new();
+                }
+                track.last = Some(focus.downgrade());
+                if window.last_input_was_keyboard() {
+                    track.areas.clone()
+                } else {
+                    Vec::new()
+                }
+            });
+            if !areas.is_empty() {
+                window.defer(cx, move |window, _| {
+                    scroll_into_view(bounds, areas);
+                    window.refresh();
+                });
+            }
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// 要移動多少，`start..end` 才會在 `from..to` 裡；放不下時對齊開頭。
+fn shift((start, end): (Pixels, Pixels), (from, to): (Pixels, Pixels)) -> Pixels {
+    if start < from || end - start > to - from {
+        from - start
+    } else if end > to {
+        to - end
+    } else {
+        px(0.0)
+    }
+}
+
+fn scroll_into_view(mut target: Bounds<Pixels>, areas: Vec<Area>) {
+    /// 和邊緣保持的距離。
+    const SPACE: Pixels = px(16.0);
+    for area in areas.into_iter().rev() {
+        let view = match area {
+            Area::Page(scroll, covered) => {
+                let view = scroll.bounds();
+                let (top, end) = (view.top() + px(covered), view.bottom());
+                let by = shift((target.top() - SPACE, target.bottom() + SPACE), (top, end));
+                let mut offset = scroll.offset();
+                let y = (offset.y + by).clamp(-scroll.max_offset().y, px(0.0));
+                target.origin.y += y - offset.y;
+                offset.y = y;
+                scroll.set_offset(offset);
+                view
+            }
+            Area::Table(scroll) => {
+                let view = scroll.bounds();
+                let by = shift((target.left(), target.right()), (view.left(), view.right()));
+                let mut offset = scroll.offset();
+                let x = (offset.x + by).clamp(-scroll.max_offset().x, px(0.0));
+                target.origin.x += x - offset.x;
+                offset.x = x;
+                scroll.set_offset(offset);
+                view
+            }
+            Area::List(list) => {
+                let view = list.viewport_bounds();
+                let by = shift((target.top(), target.bottom()), (view.top(), view.bottom()));
+                list.scroll_by(-by);
+                target.origin.y += by;
+                view
+            }
+        };
+        // 外層只需要顯示在內層裡看得到的部分。
+        target = target.intersect(&view);
+    }
+}
+
+/// 自己管理焦點的元件：捲進畫面，並在用鍵盤操作時畫出外框。
+pub fn focus_marks(focus: &FocusHandle, radius: f32, window: &Window, cx: &App) -> Vec<AnyElement> {
+    let mut marks = Vec::new();
+    if focus.is_focused(window) {
+        marks.push(reveal(focus).into_any_element());
+        if window.last_input_was_keyboard() {
+            marks.push(ring(radius, cx).into_any_element());
+        }
+    }
+    marks
 }
 
 /// 名稱來自記錄檔。換行會讓文字排版出錯，過長則拖慢畫面。

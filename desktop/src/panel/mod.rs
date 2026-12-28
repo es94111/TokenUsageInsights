@@ -47,14 +47,39 @@ use popup::Popup;
 use std::{rc::Rc, sync::Arc, time::Duration};
 use token_usage_insights::{reader::Connection, sync::DeviceScope};
 
-actions!(panel, [Older, Newer, Reload, ToggleSidebar, Search]);
+actions!(
+    panel,
+    [
+        Older,
+        Newer,
+        Reload,
+        ToggleSidebar,
+        Search,
+        LineUp,
+        LineDown,
+        PageUp,
+        PageDown,
+        Top,
+        Bottom,
+        SpaceDown,
+        SpaceUp,
+    ]
+);
 
 pub const CONTEXT: &str = "Panel";
 const SIDEBAR: f32 = 292.0;
 /// 捲軸的寬度，內容右側會留下這個位置。
 const GUTTER: f32 = 8.0;
 /// 主區左右的留白。
-const MARGIN: f32 = 32.0;
+fn margin(window: &Window) -> f32 {
+    if is_narrow(window) { 20.0 } else { 32.0 }
+}
+
+/// 這麼窄時側欄平常收起，打開時蓋在內容上面。
+fn is_narrow(window: &Window) -> bool {
+    f32::from(window.viewport_size().width) <= 992.0
+}
+
 /// macOS 的紅黃綠按鈕需要的高度。
 const TITLE_BAR: f32 = if cfg!(target_os = "macos") { 28.0 } else { 0.0 };
 
@@ -89,6 +114,12 @@ pub struct Panel {
     query: Option<Task<()>>,
     /// 同一範圍重新讀取時不變淡。
     quiet: bool,
+    /// 使用者按了重新整理，完成時要說一聲。
+    asked: bool,
+    /// 上次看的月份，從日報切回來時沿用。
+    month: Option<String>,
+    /// 視窗很窄時，側欄有沒有打開。
+    drawer: bool,
     stacked: Option<Entity<Stacked>>,
     trend: Entity<Trend>,
     days: monthly::Sort,
@@ -106,7 +137,7 @@ pub struct Panel {
     focus: FocusHandle,
     /// 有紅黃綠按鈕的視窗才需要上方那一條。
     title_bar: bool,
-    _language: Subscription,
+    _events: [Subscription; 2],
 }
 
 impl Panel {
@@ -148,6 +179,9 @@ impl Panel {
             error: None,
             query: None,
             quiet: false,
+            asked: false,
+            month: None,
+            drawer: false,
             stacked: None,
             trend: cx.new(|cx| Trend::new(trend::Kind::Days, open, cx)),
             days: monthly::Sort::default(),
@@ -163,7 +197,15 @@ impl Panel {
             boxes: Default::default(),
             focus,
             title_bar: false,
-            _language: i18n::observe(cx, |_, cx| cx.notify()),
+            _events: [
+                i18n::observe(cx, |this, cx| {
+                    // 圖表留著上一個語言的「未計價」。
+                    this.rebuild_day_chart(cx);
+                    cx.notify();
+                }),
+                // 剛按過的按鈕消失或停用時，快捷鍵仍要有反應。
+                cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
+            ],
         };
         this.fetch(cx);
         if live {
@@ -238,21 +280,57 @@ impl Panel {
                 });
                 self.wanted = page.query.clone();
                 self.error = None;
+                let gone = match &page.query.device {
+                    DeviceScope::All => false,
+                    DeviceScope::Local => page.devices.is_empty(),
+                    DeviceScope::Remote(id) => !page.devices.iter().any(|device| device.id == *id),
+                };
+                let (agent, monthly) = (page.query.agent.clone(), !page.query.period.is_day());
+                // 讀到了才記住，否則下次會開在讀不到的地方。
+                if self.settings.agent != agent || self.settings.monthly != monthly {
+                    self.save(|settings| {
+                        settings.agent = agent;
+                        settings.monthly = monthly;
+                    });
+                }
+                if monthly {
+                    self.month = page.query.period.text();
+                }
                 self.page = Some(page);
+                if gone {
+                    // 那台電腦的資料已經移除，選單也不見了，只能由程式換回全部。
+                    self.show(
+                        Query {
+                            device: DeviceScope::All,
+                            ..self.wanted.clone()
+                        },
+                        cx,
+                    );
+                    return;
+                }
+                if std::mem::take(&mut self.asked) {
+                    let done = if monthly {
+                        k::MONTHLY_RELOAD_SUCCESS
+                    } else {
+                        k::RELOAD_SUCCESS
+                    };
+                    self.notify(Kind::Done, t(done, cx), cx);
+                }
                 self.day_loaded(same_day, cx);
                 self.rebuild_charts(cx);
                 self.refresh_sessions(same, cx);
             }
             Err(error) => {
                 self.live.finished(false);
-                let text = format!("{}: {error}", t(self.failure(), cx));
+                self.asked = false;
                 match &self.page {
                     // 退回還看得到的那一份，標題才不會配上別的月份的內容。
                     Some(page) => {
+                        let text = format!("{}: {error}", t(self.failure(), cx));
                         self.wanted = page.query.clone();
                         self.notify(Kind::Error, text, cx);
                     }
-                    None => self.error = Some(text.into()),
+                    None => self.error = Some(error.into()),
                 }
             }
         }
@@ -276,12 +354,8 @@ impl Panel {
     }
 
     fn show_period(&mut self, period: Period, cx: &mut Context<Self>) {
-        let monthly = !period.is_day();
-        if monthly {
+        if !period.is_day() {
             self.stop_live(cx);
-        }
-        if self.settings.monthly != monthly {
-            self.save(|settings| settings.monthly = monthly);
         }
         self.show(
             Query {
@@ -296,11 +370,9 @@ impl Panel {
         if self.wanted.agent == agent {
             return;
         }
-        let agent = agent.to_string();
-        self.save(|settings| settings.agent = agent.clone());
         self.show(
             Query {
-                agent,
+                agent: agent.to_string(),
                 ..self.wanted.clone()
             },
             cx,
@@ -312,9 +384,54 @@ impl Panel {
         self.store.save(&self.settings);
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.save(|settings| settings.collapsed = !settings.collapsed);
+    fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if is_narrow(window) {
+            self.drawer = !self.drawer;
+        } else {
+            self.save(|settings| settings.collapsed = !settings.collapsed);
+        }
         cx.notify();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.asked = true;
+        self.fetch(cx);
+    }
+
+    /// 用鍵盤捲動整頁。輸入文字或展開清單時，按鍵屬於它們。
+    fn scroll_page(&self, to: impl Fn(f32, f32) -> f32, window: &Window, cx: &mut Context<Self>) {
+        let search = self.day.search.read(cx).presentation();
+        if self.popup.is_some() || search.focus_handle().is_focused(window) {
+            cx.propagate();
+            return;
+        }
+        let page = f32::from(self.scroll.bounds().size.height) - header::height(window);
+        let mut offset = self.scroll.offset();
+        let most = f32::from(self.scroll.max_offset().y);
+        offset.y = px(-to(-f32::from(offset.y), page * 0.9).clamp(0.0, most));
+        self.scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    /// 空白鍵在按鈕上是按下它，沒有選到任何元件時才捲動。
+    fn scroll_by_space(&self, by: f32, window: &Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            self.scroll_page(|at, page| at + page * by, window, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Esc 依序關閉清單與蓋在內容上的側欄。
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.popup.is_some() {
+            self.close(window, cx);
+        } else if self.drawer {
+            self.drawer = false;
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -429,7 +546,7 @@ impl Panel {
 
     /// 主區內容可用的寬度，用來分配表格欄寬。
     fn room(&self, sidebar: f32, window: &Window) -> f32 {
-        f32::from(window.viewport_size().width) - sidebar - GUTTER - MARGIN * 2.0
+        f32::from(window.viewport_size().width) - sidebar - GUTTER - margin(window) * 2.0
     }
 
     fn content(&self, sidebar: f32, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -637,13 +754,17 @@ impl Render for Panel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.day.prepare(window, cx);
         let colors = palette(cx);
-        let goal = if self.settings.collapsed {
+        let narrow = is_narrow(window);
+        self.drawer &= narrow;
+        let goal = if self.settings.collapsed || narrow {
             0.0
         } else {
             SIDEBAR
         };
-        let slide = Transition::new(Duration::from_millis(300)).ease(quart);
-        let sidebar = transition("sidebar-width", goal, slide, window, cx);
+        let slide = || Transition::new(Duration::from_millis(300)).ease(quart);
+        let sidebar = transition("sidebar-width", goal, slide(), window, cx);
+        let goal = if self.drawer { 1.0 } else { 0.0 };
+        let drawer = transition("drawer", goal, slide(), window, cx);
         let fade = Transition::new(Duration::from_millis(150));
         // 完成時立即恢復，只有變淡需要轉場。
         let dim = if self.is_dimmed() {
@@ -653,6 +774,7 @@ impl Render for Panel {
         };
         let head = header::height(window);
         let strip = self.strip(window) > 0.0;
+        let margin = margin(window);
 
         let main = div()
             .relative()
@@ -664,15 +786,18 @@ impl Render for Panel {
                     .id("content")
                     .size_full()
                     .overflow_y_scroll()
+                    .restrict_scroll_to_axis()
                     .track_scroll(&self.scroll)
                     .child(
                         div()
                             .pt(px(head + 14.0))
-                            .pb(px(MARGIN))
-                            .pl(px(MARGIN))
-                            .pr(px(MARGIN + GUTTER))
+                            .pb(px(32.0))
+                            .pl(px(margin))
+                            .pr(px(margin + GUTTER))
                             .opacity(dim)
-                            .child(self.content(sidebar, window, cx)),
+                            .child(ui::enter(ui::Area::Page(self.scroll.clone(), head)))
+                            .child(self.content(sidebar, window, cx))
+                            .child(ui::leave()),
                     ),
             )
             .child(self.header(head, window, cx))
@@ -683,9 +808,14 @@ impl Render for Panel {
             .min_h_0()
             .w_full()
             .flex()
-            .child(self.sidebar(sidebar, window, cx))
+            .when(!narrow, |body| {
+                body.child(self.sidebar(sidebar, window, cx))
+            })
             .child(main)
-            .child(self.sidebar_toggle(window, cx))
+            .child(self.sidebar_toggle(narrow, window, cx))
+            .when(drawer > 0.0, |body| {
+                body.children(self.drawer(drawer, window, cx))
+            })
             // 第一次載入還沒有舊內容，也要說明正在做什麼。
             .when(self.is_loading() && !self.quiet, |body| {
                 body.child(self.loading_chip(sidebar, window, cx))
@@ -701,8 +831,37 @@ impl Render for Panel {
             .track_focus(&self.focus)
             .on_action(cx.listener(|this, _: &Older, _, cx| this.step(-1, cx)))
             .on_action(cx.listener(|this, _: &Newer, _, cx| this.step(1, cx)))
-            .on_action(cx.listener(|this, _: &Reload, _, cx| this.fetch(cx)))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .on_action(cx.listener(|this, _: &Reload, _, cx| this.reload(cx)))
+            .on_action(
+                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &popup::Close, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &LineUp, window, cx| {
+                this.scroll_page(|at, _| at - 40.0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &LineDown, window, cx| {
+                this.scroll_page(|at, _| at + 40.0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, window, cx| {
+                this.scroll_page(|at, page| at - page, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, window, cx| {
+                this.scroll_page(|at, page| at + page, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &Top, window, cx| this.scroll_page(|_, _| 0.0, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Bottom, window, cx| {
+                this.scroll_page(|_, _| f32::MAX, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &SpaceDown, window, cx| {
+                    this.scroll_by_space(1.0, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &SpaceUp, window, cx| this.scroll_by_space(-1.0, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &Search, _, cx| this.not_ready(cx)))
             .text_color(colors.text)
             .child(backdrop(cx))

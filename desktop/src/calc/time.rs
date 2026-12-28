@@ -20,13 +20,23 @@ pub fn set_clock(clock: Clock) {
 
 pub fn parse(timestamp: &str) -> Option<DateTime<Utc>> {
     let text = timestamp.trim();
-    DateTime::parse_from_rfc3339(text)
-        .map(|time| time.to_utc())
-        .or_else(|_| {
-            let text = text.replacen(' ', "T", 1);
-            NaiveDateTime::parse_from_str(&text, "%Y-%m-%dT%H:%M:%S%.f").map(|time| time.and_utc())
+    if let Ok(time) = DateTime::parse_from_rfc3339(text) {
+        return Some(time.to_utc());
+    }
+    // 少見的寫法：沒有秒數、時差沒有冒號、結尾是 `UTC`。
+    let bare = ["UTC", "Z", "z"]
+        .iter()
+        .find_map(|end| text.strip_suffix(end));
+    let text = bare.unwrap_or(text).trim_end().replacen(' ', "T", 1);
+    ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"]
+        .iter()
+        .find_map(|format| {
+            let zoned = || DateTime::parse_from_str(&text, &format!("{format}%z")).ok();
+            let plain = NaiveDateTime::parse_from_str(&text, format).ok();
+            plain
+                .map(|time| time.and_utc())
+                .or_else(|| zoned().map(|time| time.to_utc()))
         })
-        .ok()
 }
 
 /// 轉成這台電腦的時間。
@@ -82,6 +92,16 @@ mod tests {
         assert_eq!(local("soon", "%T"), None);
         assert_eq!(minute("2026-12-02 03:04:59.9"), Some(184));
         assert_eq!(minute("2026-12-02T03:04:05+08:00"), Some(19 * 60 + 4));
+        for (text, expected) in [
+            ("2026-12-02T01:30Z", 90),
+            ("2026-12-02 01:30", 90),
+            ("2026-12-02T09:30:00+0800", 90),
+            ("2026-12-02T01:30:00 UTC", 90),
+            ("2026-12-02T01:30:00z", 90),
+        ] {
+            assert_eq!(minute(text), Some(expected), "{text}");
+        }
+        assert_eq!(minute("2026-12-02T99:99:99Z"), None);
     }
 
     #[test]

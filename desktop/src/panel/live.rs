@@ -8,6 +8,7 @@ use crate::{
     theme::{color, mix, palette},
     ui::{self, Hot, icon, label},
 };
+use chrono::NaiveDate;
 use gpui_kit::{
     Context, Div, IntoElement as _, ParentElement as _, Role, StatefulInteractiveElement as _,
     Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
@@ -18,6 +19,8 @@ use std::time::{Duration, Instant};
 pub(super) struct Live {
     running: Option<Running>,
     failed: bool,
+    /// 開啟或上次跨日時的日期。
+    day: Option<NaiveDate>,
 }
 
 struct Running {
@@ -65,6 +68,7 @@ impl Panel {
                 _task: task,
             }),
             failed: false,
+            day: Some(time::today()),
         };
         cx.notify();
     }
@@ -107,9 +111,12 @@ impl Panel {
             self.fetch(cx);
             return;
         }
-        let date = today.text().unwrap_or_default();
-        let text = format!("{}{date}", t(k::DETECTED_NEW_DAY, cx));
-        self.notify(Kind::Info, text, cx);
+        // 讀取失敗時也會停在別的日期，日期真的改變才是跨日。
+        if self.live.day.replace(time::today()) != Some(time::today()) {
+            let date = today.text().unwrap_or_default();
+            let text = format!("{}{date}", t(k::DETECTED_NEW_DAY, cx));
+            self.notify(Kind::Info, text, cx);
+        }
         self.show_period(today, cx);
     }
 

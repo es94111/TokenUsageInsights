@@ -51,7 +51,8 @@ fn place(at: Point<f32>, (w, h): (f32, f32), radius: f32, frame: &Frame) -> (f32
         Side::Middle
     };
     let mut across = if vertical == Side::Middle {
-        if at.x <= (frame.left + frame.right) / 2.0 {
+        // 正中間的項目算左半邊，留一點誤差。
+        if at.x <= (frame.left + frame.right) / 2.0 + 0.01 {
             Side::Start
         } else {
             Side::End

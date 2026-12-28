@@ -165,11 +165,19 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let narrow = room < 760.0;
         let controls = self.session_controls(window, cx);
+        // 標題、間隔與至少 620 的篩選列放不下就換行。
+        let count = self.day.count(report, cx);
+        let count = mono(count, 11.0, ui::SEMIBOLD, palette(cx).accent).width(window, cx) + 22.0;
+        let title = heading(t(k::SESSIONS_TABLE_TITLE, cx), cx).width(window, cx) + 12.0 + count;
+        let narrow =
+            title + 16.0 + 620.0 > room + 2.0 || f32::from(window.viewport_size().width) <= 980.0;
         let name = self.session_title(report, cx);
         let head = if narrow {
-            ui::column().gap(px(12.0)).child(name).child(controls)
+            ui::column()
+                .gap(px(16.0))
+                .child(name)
+                .child(controls.flex_none().justify_start())
         } else {
             ui::row()
                 .h(px(40.0))
@@ -220,7 +228,7 @@ impl Panel {
             .and_then(|folder| day.folders.iter().find(|(id, _)| id == folder))
             .map_or_else(
                 || t(k::SESSION_CWD_FILTER_ALL, cx).into(),
-                |(_, name)| name.clone().into(),
+                |(_, name)| ui::one_line(name).into(),
             );
         let hot = Hot::new("folder", 180, window, cx);
         let lit = if none { 0.0 } else { hot.t };
@@ -468,6 +476,7 @@ impl Panel {
         let widths = heads.iter().map(|(by, name, least)| {
             let title = head_label(t(*name, cx), colors.secondary).width(window, cx);
             let body = match by {
+                _ if rows.is_empty() => 0.0,
                 By::Agent => (rows.iter())
                     .map(|row| {
                         let agent = &report.sessions[row.ix].assistant_type;
@@ -482,7 +491,12 @@ impl Panel {
                     .map(|row| text_width(&value(*by, &report.sessions[row.ix])))
                     .fold(0.0, f32::max),
             };
-            ((title + table::ARROW).max(body) + PAD * 2.0).max(*least)
+            // 沒有任何一列時，這兩欄只剩標題的寬度，和原版相同。
+            let least = match by {
+                By::Name | By::Agent if rows.is_empty() => 0.0,
+                _ => *least,
+            };
+            ((title + table::ARROW).max(body) + PAD * 2.0).max(least)
         });
         let mut widths: Vec<f32> = widths.collect();
         let spare = room - widths.iter().sum::<f32>();
@@ -507,7 +521,7 @@ impl Panel {
             body.push(
                 ui::row()
                     .h(px(97.0))
-                    .w(px(room))
+                    .w(px(columns.total))
                     .justify_center()
                     .child(cell_label(text, ui::MEDIUM, colors.text))
                     .into_any_element(),
@@ -536,7 +550,9 @@ impl Panel {
                             .track_scroll(scroll)
                             .pb(px(GUTTER))
                     })
-                    .child(ui::column().w(px(columns.total)).children(body)),
+                    .children(wide.then(|| ui::enter(ui::Area::Table(scroll.clone()))))
+                    .child(ui::column().w(px(columns.total)).children(body))
+                    .children(wide.then(ui::leave)),
             )
             .when(wide, |frame| {
                 frame.child(scrollbar("session-bar", scroll, false, cx))
@@ -680,7 +696,13 @@ impl Panel {
             .id(("session-row", ix))
             .test_support()
             .role(Role::Row)
-            .aria_label(title(session))
+            .aria_label(format!(
+                "{} · {} · {} · {}",
+                title(session),
+                value(By::Time, session),
+                value(By::Total, session),
+                cost.spoken()
+            ))
             .cursor_pointer()
             .relative()
             .h(px(place.height))

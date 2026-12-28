@@ -135,7 +135,14 @@ impl Panel {
                         let groups = Groups::new(sessions);
                         let count = groups.lines.len();
                         let state = ListState::new(count, ListAlignment::Top, px(200.0));
-                        Sessions::Ready(Rc::new(groups), state.measure_all())
+                        let state = state.measure_all();
+                        // 重新整理後留在原本捲到的地方。
+                        if let Some((open, Sessions::Ready(_, old))) = &this.models.open
+                            && *open == chosen
+                        {
+                            state.scroll_to(old.logical_scroll_top());
+                        }
+                        Sessions::Ready(Rc::new(groups), state)
                     }
                     Err(_) => Sessions::Failed,
                 };
@@ -210,7 +217,13 @@ impl Panel {
                 title.max(body[ix]) + PAD * 2.0
             })
             .collect();
-        let columns = Columns::new(content, room, 0.0);
+        // 月報的表格可以縮得更窄，和原版相同。
+        let least = if page.query.period.is_day() {
+            940.0
+        } else {
+            0.0
+        };
+        let columns = Columns::new(content, room, least);
         let mut rows = vec![plain_head(&columns, &keys, cx)];
         let mut above = 0.0;
         for (ix, (rank, name, mode, sessions, tokens, cached, cost)) in
@@ -235,7 +248,11 @@ impl Panel {
             let button = toggle
                 .bind(ui::row())
                 .role(Role::Button)
-                .aria_label(format!("{name} · {}", t(k::MODEL_DRILLDOWN_HINT, cx)))
+                .aria_label(format!(
+                    "{name} · {sessions} · {tokens} · {} · {}",
+                    cost.spoken(),
+                    t(k::MODEL_DRILLDOWN_HINT, cx)
+                ))
                 .aria_expanded(is_open)
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_model(chosen.clone(), cx)))
                 .relative()
@@ -382,7 +399,9 @@ impl Panel {
                     .border_y_1()
                     .border_color(colors.border)
                     .bg(colors.surface_2)
+                    .child(ui::enter(ui::Area::List(state.clone())))
                     .child(lines.size_full())
+                    .child(ui::leave())
                     .child(scrollbar("sessions-bar", state, true, cx))
                     .into_any_element()
             }
@@ -502,7 +521,10 @@ impl Panel {
         let end = |width: f32| div().flex().flex_none().w(px(width)).justify_end();
         hot.bind(ui::row())
             .role(Role::Button)
-            .aria_label(format!("{}: {name}", t(k::OPEN_SESSION, cx)))
+            .aria_label(format!(
+                "{}: {time} · {tokens} · {name}",
+                t(k::OPEN_SESSION, cx)
+            ))
             .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
             .relative()
             .h(px(55.5))
@@ -546,7 +568,7 @@ fn chevron(turn: f32, tint: gpui_kit::Hsla) -> impl IntoElement {
 
 /// 有工具顏色與標誌的徽章。
 pub(super) fn agent_badge(id: &str, cx: &App) -> Div {
-    let color = agents::color(id);
+    let color = agents::text_color(id, palette(cx).dark);
     let (ground, edge) = agents::badge(id);
     tinted(ground, edge)
         .gap(px(6.0))

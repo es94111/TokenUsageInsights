@@ -12,6 +12,7 @@ use crate::{
     calc::format,
     i18n::{k, t},
     theme::{mix, palette},
+    ui,
 };
 use gpui_kit::{
     App, BorderStyle, Bounds, ClickEvent, Context, Corners, Edges, FocusHandle, Hsla,
@@ -358,7 +359,6 @@ impl Render for Stacked {
             side,
         };
         let (top, slot) = (self.legend.clone(), self.frame.clone());
-        let accent = palette(cx).accent;
         let spoken = self.spoken(cx);
         div()
             .id("agent-trend")
@@ -371,7 +371,7 @@ impl Render for Stacked {
             .relative()
             .h(px(HEIGHT))
             .rounded(px(6.0))
-            .focus_visible(|style| style.bg(accent.alpha(0.06)))
+            .children(ui::focus_marks(&self.focus, 6.0, window, cx))
             .when(self.pointer.now().is_some(), |chart| chart.cursor_pointer())
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {

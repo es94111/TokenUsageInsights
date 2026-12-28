@@ -546,7 +546,7 @@
   "omp_setup_step_3": "3. Understand the billing source",
   "omp_setup_step_3_desc": "Each OMP session turn reports its own `usage.cost`. The dashboard reads that field directly as the authoritative per-turn cost instead of estimating it.",
   "skip_to_content": "Skip to main content",
-  "session_count": "{count} {count|session|sessions}",
+  "session_count": "{count} {count|Session|Sessions}",
   "assistant_nickname_label": "Agent Nickname",
   "assistant_role_label": "Agent Role",
   "subagent_label": "Subagent",

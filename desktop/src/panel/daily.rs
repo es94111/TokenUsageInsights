@@ -147,20 +147,28 @@ impl Day {
         window: &mut Window,
         cx: &mut Context<Panel>,
     ) -> Self {
-        let search = cx.new(|cx| {
-            InputState::new(window, cx)
-                .clean_on_escape()
-                .validate(|text, _| text.chars().count() <= LONGEST)
-        });
+        let search = cx.new(|cx| InputState::new(window, cx).clean_on_escape());
         let calendar =
             cx.new(|cx| CalendarState::new(window, cx).time_zone(jiff::tz::TimeZone::UTC));
-        let typed = cx.subscribe(&search, |this: &mut Panel, search, event, cx| {
+        let change = |this: &mut Panel,
+                      search: &Entity<InputState>,
+                      event: &InputEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Panel>| {
             // 輸入法還在組字時先不搜尋。
-            if matches!(event, InputEvent::Change) && !search.read(cx).is_composing() {
-                let query = search.read(cx).value().trim().to_string();
-                this.search_for(query, cx);
+            if !matches!(event, InputEvent::Change) || search.read(cx).is_composing() {
+                return;
             }
-        });
+            let mut text = search.read(cx).value().to_string();
+            // 太長時留下前面的部分。
+            if let Some((end, _)) = text.char_indices().nth(LONGEST) {
+                text.truncate(end);
+                let short = text.clone();
+                search.update(cx, |search, cx| search.set_value(short, window, cx));
+            }
+            this.search_for(text.trim().to_string(), cx);
+        };
+        let typed = cx.subscribe_in(&search, window, change);
         let picked = cx.subscribe_in(
             &calendar,
             window,
@@ -316,7 +324,7 @@ impl Panel {
         self.rebuild_day_chart(cx);
     }
 
-    fn rebuild_day_chart(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn rebuild_day_chart(&mut self, cx: &mut Context<Self>) {
         let Some(report) = self.page.as_ref().and_then(Page::day) else {
             return;
         };

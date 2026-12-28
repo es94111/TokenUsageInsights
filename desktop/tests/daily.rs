@@ -1,8 +1,9 @@
 //! 用真的後端與暫存資料庫操作日報。時鐘固定在 2026-12-02 03:00 UTC。
 
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, TestAppContext, WindowBounds, WindowOptions,
-    px, size, test::TestWindowExt as _,
+    AnyWindowHandle, App, AppContext as _, Bounds, ClipboardItem, Entity, MouseMoveEvent,
+    PlatformInput, ScrollDelta, ScrollEvent, TestAppContext, Window, WindowBounds, WindowOptions,
+    point, px, size, test::TestWindowExt as _,
 };
 use std::{
     path::PathBuf,
@@ -117,6 +118,15 @@ impl<'a> Test<'a> {
         change: fn(&mut Settings),
         cx: &'a mut TestAppContext,
     ) -> Self {
+        Self::sized(database, (2000.0, 3600.0), change, cx).await
+    }
+
+    async fn sized(
+        database: &Database,
+        (width, height): (f32, f32),
+        change: fn(&mut Settings),
+        cx: &'a mut TestAppContext,
+    ) -> Self {
         set_clock(|| "2026-12-02T03:00:00Z".parse().unwrap());
         cx.executor().allow_parking();
         let mut settings = Settings {
@@ -131,7 +141,7 @@ impl<'a> Test<'a> {
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 Default::default(),
-                size(px(2000.), px(3600.)),
+                size(px(width), px(height)),
             ))),
             ..Default::default()
         };
@@ -196,10 +206,51 @@ impl<'a> Test<'a> {
         self.ready();
     }
 
+    /// 每一列的名稱；後面還有時間、Token 與費用。
     fn sessions(&mut self) -> Vec<String> {
-        let name = |ix| self.label(("session-row", ix));
+        let name = |ix| {
+            let row = self.label(("session-row", ix))?;
+            Some(row.split(" · ").next().unwrap().to_string())
+        };
         (0usize..).map_while(name).collect()
     }
+
+    fn update<R>(&mut self, change: impl FnOnce(&mut Window, &mut App) -> R) -> R {
+        self.cx
+            .update_window(self.window, |_, window, cx| change(window, cx))
+            .unwrap()
+    }
+
+    fn period(&mut self) -> String {
+        self.label("period").unwrap()
+    }
+
+    fn top(&mut self, id: impl Into<gpui_kit::ElementId>) -> f32 {
+        let id = id.into();
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            f32::from(window.find(id).bounds().origin.y)
+        })
+    }
+
+    fn insert(&self, database: &Database, at: &str, id: &str, cwd: &str) {
+        let conn = Connection::open(&database.0).unwrap();
+        conn.execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, session_name,
+                turn_no, source_kind, model, cwd, delta_input, delta_output, delta_total)
+             VALUES ('codex', ?1, substr(?1, 1, 10), ?2, ?2, 1, 'legacy', 'gpt-5.5', ?3, 1000, 0, 1000)",
+            (at, id, cwd),
+        )
+        .unwrap();
+    }
+}
+
+fn move_mouse(x: f32, y: f32, window: &mut Window, cx: &mut App) {
+    let event = MouseMoveEvent {
+        position: point(px(x), px(y)),
+        ..Default::default()
+    };
+    window.dispatch_event(PlatformInput::MouseMove(event), cx);
 }
 
 #[gpui_kit::test]
@@ -241,7 +292,7 @@ async fn a_folder_changes_every_number_and_is_dropped_on_another_day(cx: &mut Te
     test.press("secondary-[");
     assert_eq!(test.label("period").unwrap(), "2026-12-01");
     assert_eq!(test.sessions(), ["old"]);
-    assert_eq!(test.label("session-count").unwrap(), "1 session");
+    assert_eq!(test.label("session-count").unwrap(), "1 Session");
 }
 
 #[gpui_kit::test]
@@ -337,4 +388,245 @@ async fn live_refresh_rereads_today_until_it_is_turned_off(cx: &mut TestAppConte
 
     test.click("period-monthly");
     assert!(!database.store().load().live);
+}
+
+#[gpui_kit::test]
+async fn shortcuts_survive_the_button_that_was_pressed(cx: &mut TestAppContext) {
+    let database = Database::new("focus");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    // 點分佈表的一列後只剩一個工具，那張表就不見了。
+    test.click(("share", 0usize));
+    assert!(test.label(("share", 0usize)).is_none());
+    test.press("secondary-[");
+    assert_eq!(test.period(), "2026-12-01");
+}
+
+#[gpui_kit::test]
+async fn the_mouse_may_move_before_new_data_is_drawn(cx: &mut TestAppContext) {
+    let database = Database::new("race");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.press("secondary-[");
+    let area = test.update(|window, cx| {
+        window.render_frame(cx);
+        window.find("kline").bounds()
+    });
+    let (x, y) = (
+        f32::from(area.right()) - 40.0,
+        f32::from(area.top()) + 200.0,
+    );
+    // 24 根變成 6 根，還沒重畫時滑鼠仍在最右邊。
+    test.update(|window, cx| {
+        window.click(("interval", 240usize), cx);
+        move_mouse(x, y, window, cx);
+        window.render_frame(cx);
+    });
+}
+
+#[gpui_kit::test]
+async fn the_page_scrolls_with_the_keyboard_and_follows_the_focus(cx: &mut TestAppContext) {
+    let database = Database::new("keys");
+    let mut test = Test::sized(&database, (1440.0, 800.0), |_| {}, cx).await;
+    let start = test.top("card-total");
+    for (key, back) in [
+        ("pagedown", "pageup"),
+        ("space", "shift-space"),
+        ("end", "home"),
+    ] {
+        test.press(key);
+        assert!(test.top("card-total") < start - 500.0, "{key}");
+        test.press(back);
+        assert_eq!(test.top("card-total"), start, "{back}");
+    }
+    // 一直按 Tab，焦點不可以跑到畫面外。
+    let mut reached = 0;
+    for _ in 0..70 {
+        test.press("tab");
+        // 捲動在畫完這一格之後才執行，所以分兩次更新。
+        test.update(|window, cx| window.render_frame(cx));
+        test.cx.run_until_parked();
+        let at = test.update(|window, cx| {
+            window.render_frame(cx);
+            let ids: [gpui_kit::ElementId; 5] = [
+                "chart-mode".into(),
+                ("interval", 60usize).into(),
+                ("model-toggle", 0usize).into(),
+                "folder".into(),
+                ("session-name", 2usize).into(),
+            ];
+            let found = ids.into_iter().filter_map(|id| window.try_find(id));
+            let focused = found.filter(|found| found.focused() == Some(true));
+            focused.map(|found| found.bounds()).next()
+        });
+        if let Some(at) = at {
+            reached += 1;
+            let (top, end) = (f32::from(at.top()), f32::from(at.bottom()));
+            assert!(top > 90.0 && end < 800.0, "{at:?}");
+        }
+    }
+    assert_eq!(reached, 5);
+}
+
+#[gpui_kit::test]
+async fn sideways_scrolling_leaves_the_page_alone(cx: &mut TestAppContext) {
+    let database = Database::new("sideways");
+    let mut test = Test::sized(&database, (1440.0, 800.0), |_| {}, cx).await;
+    let before = test.top("card-total");
+    test.update(|window, cx| {
+        let event = ScrollEvent {
+            position: point(px(900.0), px(150.0)),
+            delta: ScrollDelta::Pixels(point(px(-300.0), px(0.0))),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::Scroll(event), cx);
+    });
+    assert_eq!(test.top("card-total"), before);
+}
+
+#[gpui_kit::test]
+async fn popups_close_from_the_keyboard(cx: &mut TestAppContext) {
+    let database = Database::new("popups");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    for id in ["folder", "date-select", "more"] {
+        for key in ["tab", "shift-tab", "escape"] {
+            test.click(id);
+            test.press(key);
+            // 清單還開著時，底下的遮罩會擋住快捷鍵以外的操作。
+            let open = test.update(|window, cx| {
+                window.render_frame(cx);
+                window.try_find("popup-shade").is_some()
+            });
+            assert!(!open, "{id} {key}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+async fn the_month_that_was_open_is_remembered(cx: &mut TestAppContext) {
+    let database = Database::new("month");
+    let mut test = Test::new(&database, |settings| settings.monthly = true, cx).await;
+    test.insert(&database, "2026-10-05T05:00:00Z", "autumn", "/work/a");
+    test.press("secondary-[");
+    test.press("secondary-[");
+    assert_eq!(test.period(), "2026-10");
+    test.click(("day", 0usize));
+    assert_eq!(test.period(), "2026-10-05");
+    test.click("period-monthly");
+    assert_eq!(test.period(), "2026-10");
+}
+
+#[gpui_kit::test]
+async fn a_long_paste_keeps_the_first_part(cx: &mut TestAppContext) {
+    let database = Database::new("paste");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.click("session-search");
+    test.update(|window, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("字".repeat(300)));
+        window.press("secondary-v", cx);
+    });
+    assert_eq!(test.label("session-count").unwrap(), "Searching…");
+}
+
+#[gpui_kit::test]
+async fn opened_sessions_stay_where_they_were_after_a_refresh(cx: &mut TestAppContext) {
+    let database = Database::new("drill");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    for ix in 0..40 {
+        let at = format!("2026-12-02T00:{ix:02}:00Z");
+        test.insert(&database, &at, &format!("many{ix:02}"), "/work/many");
+    }
+    test.press("secondary-r");
+    // 用量第二大的是 gpt-5.5，有 42 個會話。
+    test.click(("model-toggle", 1usize));
+    test.until(|test| test.label(("session", 3usize)).is_some());
+    let first = |test: &mut Test| {
+        test.update(|window, cx| {
+            window.render_frame(cx);
+            let seen = |ix: &usize| {
+                let row = window.try_find(("session", *ix));
+                row.is_some_and(|row| row.visible())
+            };
+            (0usize..60).find(seen)
+        })
+    };
+    let start = first(&mut test);
+    test.update(|window, cx| {
+        let position = window.find(("session", 3usize)).bounds().center();
+        let event = ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-600.0))),
+            ..Default::default()
+        };
+        window.dispatch_event(PlatformInput::Scroll(event), cx);
+    });
+    let moved = first(&mut test);
+    assert!(moved > start);
+    test.press("secondary-r");
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(5));
+        test.cx.run_until_parked();
+    }
+    assert_eq!(first(&mut test), moved);
+}
+
+#[gpui_kit::test]
+async fn a_narrow_window_puts_the_sidebar_over_the_page(cx: &mut TestAppContext) {
+    let database = Database::new("narrow");
+    let mut test = Test::sized(&database, (960.0, 900.0), |_| {}, cx).await;
+    assert!(test.label("agent-all").is_none());
+    let left = |test: &mut Test| {
+        test.update(|window, cx| {
+            window.render_frame(cx);
+            f32::from(window.find("card-total").bounds().origin.x)
+        })
+    };
+    assert_eq!(left(&mut test), 20.0);
+    test.click("sidebar-toggle");
+    test.cx.executor().advance_clock(Duration::from_millis(400));
+    assert!(test.label("agent-all").is_some());
+    // 內容留在原位，側欄蓋在上面。
+    assert_eq!(left(&mut test), 20.0);
+    test.press("escape");
+    test.cx.executor().advance_clock(Duration::from_millis(400));
+    assert!(test.label("agent-all").is_none());
+    // 寬視窗的設定不受影響。
+    assert!(!database.store().load().collapsed);
+}
+
+#[gpui_kit::test]
+async fn a_failed_agent_is_not_remembered(cx: &mut TestAppContext) {
+    let database = Database::new("agent");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute_batch("ALTER TABLE usage_entries RENAME TO gone")
+        .unwrap();
+    test.click((gpui_kit::ElementId::from("agent"), "claude"));
+    assert_eq!(database.store().load().agent, "all");
+    conn.execute_batch("ALTER TABLE gone RENAME TO usage_entries")
+        .unwrap();
+    test.click((gpui_kit::ElementId::from("agent"), "claude"));
+    assert_eq!(database.store().load().agent, "claude");
+}
+
+#[gpui_kit::test]
+async fn a_computer_that_disappeared_falls_back_to_all(cx: &mut TestAppContext) {
+    let database = Database::new("device");
+    let conn = Connection::open(&database.0).unwrap();
+    let id = "0190a0a0-0000-7000-8000-000000000001";
+    conn.execute_batch(&format!(
+        "INSERT INTO sync_devices VALUES ('{id}', 'Office', 'macos', '1.0', '2026-12-01T00:00:00Z');
+         INSERT INTO remote_usage_entries (device_id, month, assistant_type, timestamp, date,
+            session_id, session_name, turn_no, source_kind, model, delta_input, delta_output,
+            delta_total)
+         VALUES ('{id}', '2026-12', 'codex', '2026-12-02T02:30:00Z', '2026-12-02', 'far', 'far',
+            1, 'legacy', 'gpt-5.5', 70000, 0, 70000)"
+    ))
+    .unwrap();
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.click("device");
+    test.click(("choice", 2usize));
+    assert!(test.label("card-total").unwrap().contains("70k"));
+    conn.execute_batch("DELETE FROM sync_devices; DELETE FROM remote_usage_entries;")
+        .unwrap();
+    test.press("secondary-r");
+    assert!(test.label("card-total").unwrap().contains("840k"));
 }
