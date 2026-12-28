@@ -82,10 +82,18 @@ test('an announced price that never happened is taken back', () => {
   const last = { ...book([{ rates: flat(1, 5) }, later(8)]), generated_at: '2026-12-31T12:00:00Z' };
   const after = Date.parse('2027-01-01T12:00:00Z');
   const february = later(8, '2027-02-01T08:00:00Z');
-  // 只有官方頁面能確認沒有漲價；models.dev 可能只是暫時漏掉。
+  // 頁面仍是舊價可能只是晚更新或換了寫法，隔幾天也不會自己收回；頁面換成新價後就恢復正常。
   const held = update(last, { 'openai/gpt-x': offer(flat(1, 5)) }, never, after);
-  assert.deepEqual(held.book.models, last.models);
-  assert.match(held.report.held[0].problem, /已經到期/);
+  for (const [confirm, updated] of [[never], [always], [() => 'LiteLLM'], [confirmer(official(1, 5), {}), confirmer(official(1, 8), {})]]) {
+    let state = { book: last, pending: {} };
+    for (const day of [0, 1, 2, 40]) {
+      state = update(state.book, { 'openai/gpt-x': offer(flat(1, 5)) }, confirm, after + day * DAY, state.pending);
+      assert.deepEqual(state.book.models, last.models);
+      assert.match(state.report.held[0].problem, day ? /又變回原價|沒有第二個來源/ : /已經到期/);
+    }
+    const caught = update(state.book, { 'openai/gpt-x': offer(flat(1, 8)) }, updated ?? confirm, after + 41 * DAY, state.pending);
+    assert.deepEqual([caught.book.models, caught.report.held, caught.pending], [last.models, [], {}]);
+  }
   // 官方頁面沒有列出的部分，只有基本價格相同不算確認。
   const write = { from: '2027-01-01T08:00:00Z', rates: [{ ...flat(1, 5)[0], cache_write: { default: 1.25 } }], source: 'models.dev' };
   const charged = { ...book([{ rates: flat(1, 5) }, write]), generated_at: '2026-12-31T12:00:00Z' };
@@ -95,16 +103,22 @@ test('an announced price that never happened is taken back', () => {
   const corrected = update(held.book, { 'openai/gpt-x': offer(flat(1, 5)) }, never, after + 3 * DAY, held.pending, ['openai/gpt-x']);
   assert.equal(corrected.book.models['openai/gpt-x'].periods.at(-1).from, '2027-01-01T12:00:00Z');
   validate(corrected.book, held.book);
-  for (const [future, confirm] of [[[], always], [[february], promised(flat(1, 5), flat(1, 8), 'January 31, 2027')]]) {
+  for (const [future, confirm] of [[[february], promised(flat(1, 5), flat(1, 8), 'January 31, 2027')]]) {
     const { book: next, report } = update(last, { 'openai/gpt-x': offer(flat(1, 5), future) }, confirm, after);
     assert.deepEqual(next.models['openai/gpt-x'].periods.map((period) => period.from), [undefined, ...future.map((period) => period.from)]);
     assert.deepEqual(report.held, []);
     validate(next, last);
   }
-  // 核對時確實生效過的，就是歷史。
+  // 核對時確實生效過的，就是歷史。剛生效不久又變回原價要由人確認，很久之後才改回來則不用。
   const settled = { ...last, generated_at: '2027-01-01T12:00:00Z' };
-  const { book: next } = update(settled, { 'openai/gpt-x': offer(flat(1, 5)) }, always, after + DAY);
-  assert.deepEqual(next.models['openai/gpt-x'].periods.map((period) => period.rates), [flat(1, 5), flat(1, 8), flat(1, 5)]);
+  const feed = { 'openai/gpt-x': offer(flat(1, 5)) };
+  const soon = update(settled, feed, always, after + DAY);
+  assert.deepEqual([soon.book.models, soon.report.held.length], [last.models, 1]);
+  const accepted = update(soon.book, feed, always, after + 2 * DAY, soon.pending, ['openai/gpt-x']);
+  for (const next of [accepted, update(settled, feed, always, after + 60 * DAY)]) {
+    const rates = next.book.models['openai/gpt-x'].periods.map((period) => period.rates);
+    assert.deepEqual(rates, [flat(1, 5), flat(1, 8), flat(1, 5)]);
+  }
 });
 
 const official = (input, output, read, more = {}) => ({
@@ -126,6 +140,32 @@ test('a change confirmed days later starts when it was first seen', () => {
   assert.deepEqual(pending, {});
   // 價格檔不放待確認的紀錄。
   assert.equal(second.book.pending, undefined);
+});
+
+test('a price that shows up shortly before its date still starts on that date', () => {
+  const start = { ...book([{ rates: flat(2, 10) }, later(20)]), generated_at: '2026-12-30T09:37:00Z' };
+  start.models['openai/gpt-x'].periods[1].rates = flat(4, 20);
+  const early = Date.parse('2026-12-31T09:37:00Z');
+  for (const confirm of [always, confirmer(official(4, 20), {})]) {
+    const { book: next, report } = update(start, { 'openai/gpt-x': offer(flat(4, 20)) }, confirm, early, {}, ['all']);
+    assert.deepEqual([next.models, report.held], [start.models, []]);
+  }
+  // 提早很多天就不是同一件事。
+  const sooner = { ...start, generated_at: YESTERDAY };
+  assert.equal(update(sooner, { 'openai/gpt-x': offer(flat(4, 20)) }, always, NOW).report.changed.length, 1);
+});
+
+test('a new model waits when the official page and the feed disagree', () => {
+  const usual = { input: 9, output: 45, cache_read: 0.45 };
+  const fast = (input, output, read) => ({ mode: 'fast', input, output, cache_read: read });
+  const confirm = confirmer(official(9, 45, 0.45, { rates: [usual, { mode: 'fast', input: 1.8, output: 90 }] }), {});
+  const start = book([{ rates: flat(1, 10) }]);
+  const feed = { 'openai/gpt-x': offer([usual, fast(18, 90, 0.9)]) };
+  const empty = { ...start, models: {} };
+  const held = update(empty, feed, confirm, NOW);
+  assert.deepEqual([held.book.models, held.report.held.map(({ key }) => key)], [{}, ['openai/gpt-x']]);
+  const accepted = update(held.book, feed, confirm, NOW + DAY, held.pending, ['openai/gpt-x']);
+  assert.deepEqual(accepted.report.added, ['openai/gpt-x']);
 });
 
 test('a second change while waiting does not start on the day of the first', () => {
@@ -289,15 +329,15 @@ test('a new fast price also changes its cache prices', () => {
 test('the Copilot notes announce prices and take over when the table is late', () => {
   const md = `## Pricing tables
 
-| Model | Tier | Threshold (input tokens) | Input | Cached input | Cache write | Output |
-| --- | --- | --- | --: | --: | --: | --: |
-| GPT-X | Default | ≤ 272K | $2.00 | $0.10 | $2.50 | $10.00 |
-| GPT-X | Long context | > 272K | $4.00 | $0.20 | $5.00 | $15.00 |
+| Model | Release status | Category | Tier | Threshold (input tokens) | Input | Cached input | Cache write | Output |
+| --- | --- | --- | --- | --- | --: | --: | --: | --: |
+| GPT-X | GA | Powerful | Default | ≤ 272K | $2.00 | $0.10 | $2.50 | $10.00 |
+| GPT-X | GA | Powerful | Long context | > 272K | $4.00 | $0.20 | $5.00 | $15.00 |
 
-| Model | Input | Cached input | Output |
-| --- | --: | --: | --: |
-| MAI Code 2[^promo] | $0.50 | $0.025 | $2.50 |
-| Other | $1.00 | $0.10 | $5.00 |
+| Model | Release status | Category | Input | Cached input | Output |
+| --- | --- | --- | --: | --: | --: |
+| MAI Code 2[^promo] | GA | Powerful | $0.50 | $0.025 | $2.50 |
+| Other | GA | Powerful | $1.00 | $0.10 | $5.00 |
 
 [^promo]: MAI Code 2 is available at $0.50 per 1M input tokens until May 17, 2027. Starting May 17, 2027, pricing is $1.00 per 1M input tokens, $0.05 per 1M cached input tokens, and $5.00 per 1M output tokens.
 `;
@@ -308,7 +348,12 @@ test('the Copilot notes announce prices and take over when the table is late', (
   assert.deepEqual([entry('2027-05-17T06:59:00Z').rates, entry('2027-05-17T06:59:00Z').next], [start, { from: '2027-05-17T07:00:00Z', rates: after }]);
   assert.deepEqual([entry('2027-05-17T07:00:00Z').rates, entry('2027-05-17T07:00:00Z').next], [after, undefined]);
   assert.deepEqual([...parse(md, NOW).values()][0].rates.map((rate) => rate.min_prompt_tokens), [undefined, 272_001]);
-  assert.throws(() => parse(md.replace('> 272K', 'larger'), NOW), /門檻/);
+  for (const [text, from] of [['1M', 1_000_001], ['1.05M', 1_050_001], ['0.4M', 400_001], ['1,050,000', 1_050_001]]) {
+    assert.equal([...parse(md.replace('> 272K', `> ${text}`), NOW).values()][0].rates[1].min_prompt_tokens, from);
+  }
+  for (const text of ['larger', '1', '1.0000001K']) assert.throws(() => parse(md.replace('> 272K', `> ${text}`), NOW), /門檻/);
+  // 只有其中一張表改了欄名。
+  assert.throws(() => parse(md.replace('| Category | Input |', '| Category | Prompt |'), NOW), /欄位改了/);
 });
 
 test('the xAI page lists its own long prompt price for fast mode', () => {
@@ -341,11 +386,18 @@ test('old prices and finished promotions on a page are not read as the price', (
 });
 
 test('a renamed column stops the check', () => {
-  const md = '## Models\n\n| Model | Input | Cached Input | Output |\n| --- | --- | --- | --- |\n| GLM | $1 | $0.1 | $2 |\n';
-  requireColumns(md, '## Models', ['Input', 'Cached Input', 'Output']);
-  assert.throws(() => requireColumns(md.replace('Cached Input', 'Cache reads'), '## Models', ['Input', 'Cached Input']), /少了欄位：Cached Input/);
-  assert.throws(() => requireColumns(md, '## Prices', []), /找不到/);
-  assert.throws(() => OFFICIAL.zai[1](md.replace('Cached Input', 'Cache reads')), /Cached Input/);
+  const columns = ['Model', 'Input', 'Cached Input', 'Cached Input Storage', 'Output'];
+  const table = (names) => `| ${names.join(' | ')} |\n|${' --- |'.repeat(names.length)}\n| GLM |${' $1 |'.repeat(names.length - 1)}\n`;
+  const page = (names) => `## Models\n\n${table(columns)}\n${table(names)}\n| Tool | Cost |\n| --- | --- |\n| Search | $1 |\n`;
+  requireColumns(page(columns), '## Models', [columns]);
+  OFFICIAL.zai[1](page(columns));
+  // 第二張表少一欄、多一欄、改名或對調都要停止；不是 Token 價格的表不用管。
+  const [model, input, cached, storage, output] = columns;
+  for (const names of [[model, input, cached, output], [...columns, 'Batch input'], [model, input, 'Cache reads', storage, output], [model, cached, input, storage, output]]) {
+    assert.throws(() => OFFICIAL.zai[1](page(names)), /欄位改了/, names.join());
+  }
+  assert.throws(() => requireColumns(page(columns), '## Prices', [columns]), /找不到/);
+  assert.throws(() => requireColumns('## Models\n\nNothing here.\n', '## Models', [columns]), /沒有價格表/);
 });
 
 test('a newer bundled file adds to the published history and never replaces it', () => {
@@ -377,6 +429,11 @@ test('a file that every dashboard would reject is not published', () => {
   for (const periods of [[first], [{ rates: flat(2, 10) }, second], [first, second, { ...second, from: '2026-11-01T00:00:00Z' }], [first, { ...second, rates: [{ ...flat(1, 5)[0], mode: 'fast' }] }]]) {
     assert.throws(() => validate(book(periods), start), JSON.stringify(periods));
   }
+  // 看板讀不懂的門檻、時段或價格。
+  for (const odd of [{ min_prompt_tokens: 2.05 }, { min_prompt_tokens: 2 }, { weekday_hours_utc: [[12.5, 18]] }, { weekday_hours_utc: [[18, 12]] }, { input: 0.00000012 }, { mode: 'turbo' }, { cache_write: { default: -1 } }]) {
+    const rates = [...second.rates, { ...flat(1, 5)[0], ...odd }];
+    assert.throws(() => validate(book([first, second, { from: '2027-01-01T00:00:00Z', rates }]), start), /讀不懂/, JSON.stringify(odd));
+  }
 });
 
 test('a second row for long prompts is not mistaken for the base price', () => {
@@ -386,6 +443,8 @@ test('a second row for long prompts is not mistaken for the base price', () => {
 | :---- | :---- | :---- | :---- | :---- | :---- |
 | Claude Haiku 5.5 (for prompts up to 100,000 tokens) | $0.10 / MTok | $0.125 / MTok | $0.20 / MTok | $0.01 / MTok | $0.50 / MTok |
 | Claude Haiku 5.5 (for prompts over 100,000 tokens) | $0.50 / MTok | $0.625 / MTok | $1 / MTok | $0.05 / MTok | $2.50 / MTok |
+
+## Feature pricing
 
 ### Fast mode pricing
 

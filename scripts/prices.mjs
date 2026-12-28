@@ -6,7 +6,8 @@
 // 官方頁面列出的每一個價格都以官方頁面為準，models.dev 還沒更新時也會發現。長提示的門檻、
 // 尖峰時段，以及頁面有列而價格檔沒有的價格也一樣。
 // 兩次核對之間才開始的預告價格，要等核對時確實生效才算歷史。預告消失、改期或改金額時，
-// 官方頁面沒有寫明就保留原本的預告，並列為待確認。
+// 官方頁面沒有寫明就保留原本的預告，並列為待確認。到期後頁面仍是舊價也一樣：可能只是晚更新或
+// 換了寫法，只有頁面寫出更晚的日期才會自動收回。
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -51,7 +52,7 @@ function googleCells(table) {
 // 現在的價格，以及頁面上寫著之後要改成的價格。
 function googleRates(cells, mode) {
   const long = (text) => text?.match(/\$[^$]*prompts > [^$]*/)?.[0];
-  const threshold = long(cells.input)?.match(/prompts > ([\d,]+k?)/i)?.[1];
+  const threshold = long(cells.input)?.match(/prompts > ([\d,.]+\s*[km]?)/i)?.[1];
   return ['now', 'after'].map((when) => [false, ...(threshold ? [true] : [])].map((isLong) => {
     const price = (text) => { const found = parsePrice(isLong ? long(text) : text); return found?.[when] ?? found?.now; };
     return compact({
@@ -127,13 +128,17 @@ function tableRows(md, heading) {
   return rows;
 }
 
-// 欄名改了就讀不到那一欄，卻不會有任何錯誤，所以少了必要的欄位時整次核對要失敗。
-export function requireColumns(md, heading, names) {
-  const start = md.split('\n').findIndex((line) => line.trim() === heading);
-  if (start < 0) throw new Error(`找不到「${heading}」`);
-  const headers = new Set(tableRows(md, heading).flatMap(Object.keys));
-  const missing = names.filter((name) => ![...headers].some((header) => header.replaceAll('*', '').startsWith(name)));
-  if (missing.length) throw new Error(`「${heading}」少了欄位：${missing.join('、')}`);
+// 欄名改了就讀不到那一欄，卻不會有任何錯誤。所以標題下每一張 Token 價格表的欄位都要和認得的
+// 其中一種完全相同，否則整次核對要失敗。`layouts` 是每一種表格的所有欄名，可以只寫開頭。
+export function requireColumns(md, heading, layouts) {
+  if (!md.split('\n').some((line) => line.trim() === heading)) throw new Error(`找不到「${heading}」`);
+  const tables = new Set(tableRows(md, heading).map((row) => JSON.stringify(Object.keys(row))));
+  const known = [...tables].map((table) => JSON.parse(table).map((name) => name.replaceAll('*', '')))
+    .filter((names) => names.some((name) => /input|output|cache/i.test(name)));
+  if (!known.length) throw new Error(`「${heading}」沒有價格表`);
+  const fits = (names, layout) => names.length === layout.length && layout.every((wanted, ix) => names[ix].startsWith(wanted));
+  const strange = known.find((names) => !layouts.some((layout) => fits(names, layout)));
+  if (strange) throw new Error(`「${heading}」的欄位改了：${strange.join('、')}`);
 }
 
 // 頁面在這個時間的內容：拿掉畫了刪除線的原價，並把已經到期的促銷換成之後的價格。
@@ -150,9 +155,10 @@ const listedPrice = (text) => parsePrice(text)?.now;
 const dayAfter = (text) => iso(pacificMidnight(new Date(Date.parse(lastDay(text)) + 86_400_000).toISOString().slice(0, 10)));
 // `272K`、`100,000` → 272000、100000。讀不到門檻時必須失敗，不能當成沒有長提示價格。
 function tokens(text) {
-  const [, number, thousands] = text?.match(/([\d,.]+)\s*(k)?/i) ?? [];
-  const count = Number(number?.replaceAll(',', '')) * (thousands ? 1000 : 1);
-  if (!(count > 0)) throw new Error(`讀不到長提示的門檻：${text}`);
+  const [, number, unit] = text?.match(/([\d,.]+)\s*([km])?/i) ?? [];
+  const exact = Number(number?.replaceAll(',', '')) * ({ k: 1e3, m: 1e6 }[unit?.toLowerCase()] ?? 1);
+  const count = Math.round(exact);
+  if (!(count >= 1000) || Math.abs(exact - count) > 1e-6) throw new Error(`讀不到長提示的門檻：${text}`);
   return count;
 }
 // 去掉沒有列出的欄位。
@@ -160,10 +166,12 @@ const compact = (rate) => Object.fromEntries(Object.entries(rate).filter(([, val
   && (typeof value !== 'object' || Object.keys(value).length)));
 
 function openaiRates(md) {
-  const threshold = tokens(md.match(/requests with up to ([\d,]+) input tokens/i)?.[1]) + 1;
+  const threshold = tokens(md.match(/requests with up to ([\d,.]+\s*[km]?) input tokens/i)?.[1]) + 1;
   return [['### Standard pricing data'], ['### Fast pricing data', 'fast']].flatMap(([heading, mode]) =>
     tableRows(md, heading).flatMap((row) => [['Short context'], ['Long context', true]].map(([band, long]) => {
-      const price = (name) => listedPrice(row[`${band} ${name}`]);
+      // 沒有長提示價格的模型另外列一張表，欄名沒有「Short context」。
+      const plain = (name) => (long ? undefined : row[name[0].toUpperCase() + name.slice(1)]);
+      const price = (name) => listedPrice(row[`${band} ${name}`] ?? plain(name));
       const write = compact({ '30m': price('30m write'), '12h': price('12h write') });
       return [row.Model, compact({ mode, min_prompt_tokens: long && threshold, input: price('input'), output: price('output'), cache_read: price('cached input'), cache_write: write })];
     })));
@@ -209,7 +217,7 @@ function copilotNotes(entries, md, now) {
 // Grok Build 的快速模式另外列一張表，長提示的倍率和一般的優先處理不同。
 function xaiRates(md) {
   const rate = (row, find, mode) => {
-    const long = Object.values(row)[0].match(/≥\s*([\d,]+k?)/i)?.[1];
+    const long = Object.values(row)[0].match(/≥\s*([\d,.]+\s*[km]?)/i)?.[1];
     return compact({ mode, min_prompt_tokens: long && tokens(long), input: find('Input'), output: find('Output'), cache_read: find('Cached input') });
   };
   const price = (row) => (name) => listedPrice(Object.entries(row).find(([header]) => header.startsWith(name))?.[1]);
@@ -231,7 +239,7 @@ export function attachRates(entries, rates) {
 const ANTHROPIC_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const bands = (...names) => ['Short context', 'Long context'].flatMap((band) => names.map((name) => `${band} ${name}`));
 const checked = (tables, parse) => (md, now) => {
-  for (const [heading, ...names] of tables) requireColumns(md, heading, names);
+  for (const [heading, ...layouts] of tables) requireColumns(md, heading, layouts);
   return parse(md, now);
 };
 const labelled = (labels, parse) => (page) => {
@@ -239,28 +247,37 @@ const labelled = (labels, parse) => (page) => {
   if (missing.length) throw new Error(`頁面少了：${missing.join('、')}`);
   return parse(page);
 };
+const OPENAI = [
+  ['Model', ...bands('input', 'output', 'cached input', '30m write', '12h write')],
+  ['Model', 'Input', 'Output', 'Cached input'],
+];
+const COPILOT = ['Model', 'Release status', 'Category'];
 
+// 每個平台的官方頁面、解析方式，以及至少要讀到幾個模型。頁面不完整時只會少讀到一些，要靠數量發現。
 export const OFFICIAL = {
   anthropic: [ANTHROPIC_PAGE, checked([
-    ['## Model pricing', 'Base input tokens', '5m cache writes', '1h cache writes', 'Cache hits and refreshes', 'Output tokens'],
-    ['### Fast mode pricing', 'Input', 'Output'],
-  ], (md) => attachRates(parseTableProvider(md, '## Model pricing'), anthropicRates(md)))],
+    ['## Model pricing', ['Model', 'Base input tokens', '5m cache writes', '1h cache writes', 'Cache hits and refreshes', 'Output tokens']],
+    ['### Fast mode pricing', ['Model', 'Input', 'Output']],
+  ], (md) => attachRates(parseTableProvider(md, '## Model pricing'), anthropicRates(md))), 16],
   openai: ['https://developers.openai.com/api/docs/pricing.md', checked(
-    ['### Standard pricing data', '### Fast pricing data'].map((heading) => [heading, ...bands('input', 'output', 'cached input', '30m write', '12h write')]),
+    [['### Standard pricing data', ...OPENAI], ['### Fast pricing data', ...OPENAI]],
     (md) => attachRates(parseTableProvider(md, '### Standard pricing data'), openaiRates(md)),
-  )],
-  google: ['https://aistudio.google.com/docs/pricing.md', labelled(['Input price', 'Output price', 'Context caching price'], parseGooglePage)],
-  minimax: ['https://platform.minimax.io/docs/guides/pricing-paygo.md', checked([['### Official Models', 'Input', 'Output', 'Prompt caching Read']], parsePlainTable('### Official Models'))],
-  'ollama-cloud': ['https://ollama.com/pricing', labelled(['Cached input'], parseOllamaPage)],
-  zai: ['https://docs.z.ai/guides/overview/pricing.md', checked([['## Models', 'Input', 'Cached Input', 'Output']], parsePlainTable('## Models'))],
+  ), 17],
+  google: ['https://aistudio.google.com/docs/pricing.md', labelled(['Input price', 'Output price', 'Context caching price'], parseGooglePage), 18],
+  minimax: ['https://platform.minimax.io/docs/guides/pricing-paygo.md', checked([['### Official Models', ['Model', 'Input', 'Output', 'Prompt caching Read']]], parsePlainTable('### Official Models')), 4],
+  'ollama-cloud': ['https://ollama.com/pricing', labelled(['Cached input'], parseOllamaPage), 18],
+  zai: ['https://docs.z.ai/guides/overview/pricing.md', checked([['## Models', ['Model', 'Input', 'Cached Input', 'Cached Input Storage', 'Output']]], parsePlainTable('## Models')), 7],
   xai: ['https://docs.x.ai/developers/pricing.md', checked(
-    [['### Text API Pricing', 'Input', 'Cached input', 'Output']],
+    [['### Text API Pricing', ['Model', 'Context', 'Input', 'Cached input', 'Output']]],
     (md) => attachRates(parseTableProvider(md, '### Text API Pricing'), xaiRates(md)),
-  )],
-  'github-copilot': ['https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.md', checked(
-    [['## Pricing tables', 'Tier', 'Threshold', 'Input', 'Cached input', 'Cache write', 'Output']],
-    (md, now) => copilotNotes(attachRates(parseCopilotPage(md), copilotRates(md)), md, now),
-  )],
+  ), 5],
+  'github-copilot': ['https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.md', checked([[
+    '## Pricing tables',
+    [...COPILOT, 'Tier', 'Threshold', 'Input', 'Cached input', 'Cache write', 'Output'],
+    [...COPILOT, 'Tier', 'Threshold', 'Input', 'Cached input', 'Output'],
+    [...COPILOT, 'Input', 'Cached input', 'Output'],
+    ['Model', 'Release status', 'Text input', 'Cached text input', 'Image input', 'Cached image input', 'Image output'],
+  ]], (md, now) => copilotNotes(attachRates(parseCopilotPage(md), copilotRates(md)), md, now)), 24],
 };
 
 const OPERATORS = {
@@ -440,6 +457,8 @@ const order = (rate) => (rate.mode ? 1e12 : 0) + (rate.min_prompt_tokens ?? 0) *
 const ordered = (rates) => [...rates].sort((a, b) => order(a) - order(b));
 const bandName = (rate) => [rate.mode === 'fast' ? '快速模式' : rate.mode, rate.min_prompt_tokens && '長提示', rate.weekday_hours_utc && '尖峰'].filter(Boolean).join('、') || '基本價格';
 
+const sameBase = (a, b) => ['input', 'output', 'cache_read'].every((field) => baseRate(a)[field] === baseRate(b)[field]);
+
 // 比例、差距與消失的價格。第二個來源沒有列出的部分只能靠這些檢查。
 function suspicious(before, after) {
   const base = baseRate(after);
@@ -562,6 +581,12 @@ function planned(previous, period, entry) {
     .some((listed) => isListed(listed, rate) && valueOf(listed, field) !== undefined));
 }
 
+// 剛改過的價格（包含剛到期的預告）又變回原價時，常常只是來源晚更新、暫時出錯或換了寫法，所以這段
+// 時間內都要由人確認。
+const BACK = 30 * 86_400_000;
+// 預告前這段時間內就看到新價格時，仍從公告的時間開始。
+const EARLY = 2 * 86_400_000;
+
 // `confirm(key, rates)` 回傳第二個來源的名稱，沒有就回傳 null；`confirm.entry(key)` 是官方頁面
 // 上的那個模型；`confirm.lists(key, rate, field)` 是第二個來源有沒有列出這個價格。
 // `pending` 記住還沒確認的價格與第一次看到的時間，和價格檔分開存放。`accept` 是使用者看過通知後
@@ -597,33 +622,41 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
       ?? (rate === baseRate([rate]) && !field.startsWith('cache_write'));
     const offered = announced(ordered(offer.current), entry, current?.rates);
     const rates = entry ? preferOfficial(offered, entry, current?.rates) : offered;
+    const coming = plans[0];
+    if (coming && Date.parse(coming.from) - now <= EARLY && isDeepStrictEqual(ordered(coming.rates), rates)) continue;
     if (!current || !isDeepStrictEqual(ordered(current.rates), rates)) {
+      // 等待確認的期間，記住新價格是什麼時候出現的。途中又改成別的價格就重新計算。
+      const before = pending[key];
+      const seen = before && isDeepStrictEqual(before.rates, rates) ? before.seen : [book.generated_at, iso(now)];
+      const earlier = started.at(-2);
+      const isBack = Boolean(earlier) && Date.parse(seen[1]) - Date.parse(current.from) < BACK
+        && sameBase(earlier.rates, rates) && !sameBase(current.rates, rates);
+      // 官方頁面寫明目前是原價，之後的某一天才改。
+      const isPostponed = Date.parse(announcement(entry)?.from ?? 0) > now;
       // 上次核對之後才到期的預告沒有成真，改看它之前的價格。
       const announcedRates = current?.rates;
       started = started.filter(isSettled);
       const settled = started.at(-1);
       if (settled && isDeepStrictEqual(ordered(settled.rates), rates)) {
-        // 只有官方頁面可以確認沒有改價；其他來源可能只是還沒更新。
-        const doubt = confirm(key, rates) === '官方頁面'
+        const doubt = isPostponed
           ? suspicious(announcedRates, rates) ?? unverified(announcedRates, rates, lists)
-          : 'models.dev 仍是原價';
+          : `${entry ? '官方頁面' : 'models.dev '}仍是原價，也沒有寫新的日期`;
         if (doubt && !isAccepted(key, rates)) {
           hold(key, `預告的價格已經到期，${doubt}`, announcedRates, rates);
           continue;
         }
       } else {
-        // 等待確認的期間，記住新價格是什麼時候出現的。途中又改成別的價格就重新計算。
-        const before = pending[key];
-        const seen = before && isDeepStrictEqual(before.rates, rates) ? before.seen : [book.generated_at, iso(now)];
         const second = confirm(key, rates);
-        // 新模型的基本價格兩邊相同時，其餘的以官方頁面為準。
-        const isAgreed = isDeepStrictEqual(rates, offered) || (!known && confirm(key, offered));
+        const isAgreed = isDeepStrictEqual(rates, offered);
         const problem = suspicious(current?.rates, rates)
           ?? (isAgreed ? null : 'models.dev 與官方頁面不同，以官方頁面為準')
+          ?? (isBack && !isPostponed ? `${current.from} 才改的價格又變回原價，可能是來源還沒更新` : null)
           ?? (second ? null : '沒有第二個來源確認')
           ?? (current ? unverified(current.rates, rates, lists) : null);
-        if (problem && !(known && isAccepted(key, rates))) {
-          if (known) hold(key, problem, current.rates, rates, seen);
+        // 官方頁面有列的新模型，兩邊不同時也要通知；只有一個來源的很多，不逐一詢問。
+        const isAsked = known || (entry && !isAgreed);
+        if (problem && !(isAsked && isAccepted(key, rates))) {
+          if (isAsked) hold(key, problem, current?.rates ?? [], rates, seen);
           else report.unconfirmed.push(key);
           continue;
         }
@@ -684,6 +717,14 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
   return { book: next, report, pending: waiting };
 }
 
+const isPrice = (value) => value >= 0 && value <= 10_000 && Math.abs(value * 1e6 - Math.round(value * 1e6)) <= 1e-3;
+const isWhole = (value, least, most) => Number.isSafeInteger(value) && value >= least && value <= most;
+function isReadable({ mode, min_prompt_tokens: from, weekday_hours_utc: hours = [], input, output, cache_read: read, cache_write: write = {} }) {
+  return [undefined, 'fast'].includes(mode) && (from === undefined || isWhole(from, 1000, 1e9))
+    && hours.every(([start, end]) => isWhole(start, 0, 23) && isWhole(end, start + 1, 24))
+    && [input, output, read ?? 0, ...Object.values(write)].every(isPrice);
+}
+
 // 和看板的檢查相同。不合格的檔案會被每一台電腦整份拒絕，所以發布前先擋下來。
 export function validate(book, previous) {
   // 上次核對之後才到期的預告可能延後，不算歷史。
@@ -694,6 +735,8 @@ export function validate(book, previous) {
       throw new Error(`${key}: 時段沒有依時間排列`);
     }
     if (!periods.every((period) => baseRate(period.rates))) throw new Error(`${key}: 缺少基本價格`);
+    const strange = periods.flatMap((period) => period.rates).find((rate) => !isReadable(rate));
+    if (strange) throw new Error(`${key}: 看板讀不懂這一列 ${JSON.stringify(strange)}`);
   }
   for (const [key, { periods }] of Object.entries(previous.models)) {
     const history = periods.filter(isSettled).map(content);
@@ -770,6 +813,8 @@ export async function loadSources(now, errors = []) {
   const feed = {};
   for (const platform of Object.keys(PLATFORMS)) {
     const { models } = JSON.parse(await download(feedUrl(platform)));
+    // 清單變成空的時沒有東西可以比對，看起來會像一切正常。
+    if (!(Object.keys(models ?? {}).length >= 3)) throw new Error(`models.dev 的 ${platform} 幾乎是空的`);
     for (const [id, model] of Object.entries(models)) {
       try {
         const offer = expand(model.cost, now);
@@ -780,7 +825,7 @@ export async function loadSources(now, errors = []) {
     }
   }
   const official = {};
-  for (const [platform, [url, parse]] of Object.entries(OFFICIAL)) {
+  for (const [platform, [url, parse, least]] of Object.entries(OFFICIAL)) {
     const page = asOf(await download(url), now);
     try {
       official[platform] = parse(page, now);
@@ -789,9 +834,11 @@ export async function loadSources(now, errors = []) {
     }
     if (url === ANTHROPIC_PAGE) addFastMode(feed, page);
     // 頁面改版後解析不到價格時必須失敗，不能默默改用其他來源。
-    if (official[platform].size < 3) throw new Error(`解析不到 ${platform} 的官方價格: ${url}`);
+    if (official[platform].size < least) throw new Error(`${platform} 的官方頁面只讀到 ${official[platform].size} 個模型，至少要有 ${least} 個: ${url}`);
   }
-  return { feed, official, litellm: JSON.parse(await download(LITELLM_URL)) };
+  const litellm = JSON.parse(await download(LITELLM_URL));
+  if (Object.keys(litellm).length < 1000) throw new Error('LiteLLM 的價格不完整');
+  return { feed, official, litellm };
 }
 
 // 每個模型一行，讓 Git 差異看得出哪個模型新增了時段。
