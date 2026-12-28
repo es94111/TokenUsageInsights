@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_date_empty": "年/月/日",
   "panel_not_ready": "この機能はまだ作成中です。今はウェブ版をご利用ください",
   "panel_copy_link": "このレポートの URL をコピー",
   "panel_open_link": "クリップボードの URL を開く",

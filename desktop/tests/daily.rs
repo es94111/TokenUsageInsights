@@ -183,6 +183,12 @@ impl<'a> Test<'a> {
         });
     }
 
+    /// 停止輸入後才會開始搜尋。
+    fn search_ready(&mut self) {
+        self.cx.executor().advance_clock(Duration::from_millis(300));
+        self.until(|test| !test.view.read_with(test.cx, |view, _| view.is_searching()));
+    }
+
     fn label(&mut self, id: impl Into<gpui_kit::ElementId>) -> Option<String> {
         let id = id.into();
         self.cx
@@ -985,4 +991,122 @@ async fn a_conversation_opens_and_gives_the_focus_back(cx: &mut TestAppContext) 
         }
     });
     assert_eq!(test.label("chat-title"), None);
+}
+
+/// 全域搜尋：輸入、範圍、時間、方向鍵、載入更多，以及開啟結果。
+#[gpui_kit::test]
+async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppContext) {
+    let database = Database::new("finder");
+    let conn = Connection::open(&database.0).unwrap();
+    for ix in 0..45 {
+        let (kind, day) = match ix {
+            0 => ("agent_reply", "2026-12-02"),
+            1 => ("user_prompt", "2026-10-01"),
+            _ => ("user_prompt", "2026-12-01"),
+        };
+        conn.execute(
+            "INSERT INTO search_documents (session_key, assistant_type, session_id, source_kind,
+                date, timestamp, turn_no, item_index, content_kind, content)
+             VALUES (?1, 'codex', ?1, 'legacy', ?2, ?2 || 'T01:00:00Z', 1, 0, ?3, ?4)",
+            (
+                format!("s{ix:02}"),
+                day,
+                kind,
+                format!("find the Needle {ix}"),
+            ),
+        )
+        .unwrap();
+    }
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    let status = |test: &mut Test| test.label("finder-status").unwrap();
+    test.press("secondary-k");
+    assert!(status(&mut test).starts_with("Type keywords"));
+    // 最後一個範圍不能取消。
+    test.click(("finder-scope", 0usize));
+    assert_eq!(status(&mut test), "Select at least one search scope");
+    test.click("finder-input");
+    test.update(|window, cx| window.input("needle", cx));
+    test.search_ready();
+    assert_eq!(status(&mut test), "Found 44 matching results");
+    test.click(("finder-scope", 1usize));
+    test.search_ready();
+    assert_eq!(status(&mut test), "Found 45 matching results");
+    let first = test.label(("finder-hit", 0usize)).unwrap();
+    assert!(
+        first.contains("AI Reply") && first.contains("s00"),
+        "{first}"
+    );
+
+    // 選「最近 7 天」，只剩十二月的。
+    test.click(("finder-select", 10usize));
+    test.click(("choice", 1usize));
+    test.search_ready();
+    assert_eq!(status(&mut test), "Found 44 matching results");
+
+    // 往上會繞到最後一筆；載入更多後接在後面。
+    test.click("finder-input");
+    test.press("up");
+    assert!(test.label(("finder-hit", 39usize)).is_some());
+    test.press("end");
+    test.update(|window, cx| {
+        let event = ScrollEvent {
+            position: point(px(720.0), px(600.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-9000.0))),
+            ..Default::default()
+        };
+        window.render_frame(cx);
+        window.dispatch_event(PlatformInput::Scroll(event), cx);
+    });
+    test.click("finder-more");
+    test.search_ready();
+    assert_eq!(test.label("finder-more"), None);
+    test.update(|window, cx| {
+        let event = ScrollEvent {
+            position: point(px(720.0), px(600.0)),
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-9000.0))),
+            ..Default::default()
+        };
+        window.render_frame(cx);
+        window.dispatch_event(PlatformInput::Scroll(event), cx);
+    });
+    assert!(test.label(("finder-hit", 43usize)).is_some());
+
+    // 後面的報表不受影響。
+    let period = test.period();
+    test.press("secondary-[");
+    assert_eq!(test.period(), period);
+
+    // 開啟結果後關閉對話，再搜尋時文字與結果都還在。
+    test.click(("finder-hit", 43usize));
+    test.chat_ready();
+    assert_eq!(test.label("finder"), None);
+    assert!(test.label("chat-title").is_some());
+    test.press("secondary-k");
+    assert_eq!(test.label("chat-title"), None);
+    assert_eq!(status(&mut test), "Found 44 matching results");
+    // 第一次 Esc 清除文字，第二次關閉。
+    test.press("escape");
+    test.search_ready();
+    assert!(status(&mut test).starts_with("Type keywords"));
+    test.press("escape");
+    assert_eq!(test.label("finder"), None);
+}
+
+/// 看板正在建索引時說明進度，建完就不再顯示。
+#[gpui_kit::test]
+async fn searching_says_when_the_index_is_not_finished(cx: &mut TestAppContext) {
+    let database = Database::new("index");
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute("INSERT INTO search_index_progress VALUES (1, 84, 1213)", [])
+        .unwrap();
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    test.press("secondary-k");
+    test.update(|window, cx| window.input("needle", cx));
+    test.search_ready();
+    assert!(test.label("finder-retry").is_some());
+    conn.execute("UPDATE search_index_progress SET indexed = total", [])
+        .unwrap();
+    test.click("finder-retry");
+    test.search_ready();
+    assert_eq!(test.label("finder-retry"), None);
 }

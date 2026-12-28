@@ -1560,6 +1560,12 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             index_version INTEGER NOT NULL DEFAULT 1
         );
 
+        CREATE TABLE IF NOT EXISTS search_index_progress (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            indexed INTEGER NOT NULL,
+            total INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS search_documents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_key TEXT NOT NULL,
@@ -1607,6 +1613,15 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
         END;",
     )
     .map_err(|error| format!("建立全域搜尋索引表失敗: {error}"))?;
+
+    // 以前略過沒有文字的回覆，之後每一則的位置都會差一點。只重建受影響的工具。
+    run_once(conn, "search_positions_v1", |conn| {
+        conn.execute(
+            "UPDATE search_indexed_files SET index_version = 0
+             WHERE assistant_type IN ('pi', 'omp', 'grok', 'mcode')",
+            [],
+        )
+    })?;
 
     track_usage_changes(conn)
 }
@@ -9159,7 +9174,8 @@ pub(crate) struct SearchableSessionMeta {
     pub source_kind: String,
     pub source_dir_key: Option<String>,
     pub parent_session_id: Option<String>,
-    pub transcript_path: Option<String>,
+    /// 由舊到新；續接的 Codex 對話才會有好幾個。
+    pub transcripts: Vec<String>,
     pub session_name: Option<String>,
     pub cwd: Option<String>,
     pub agent_nickname: Option<String>,
@@ -9235,9 +9251,7 @@ pub(crate) fn list_all_searchable_sessions(
         };
 
         if let Some(existing) = map.get_mut(&key) {
-            if existing.transcript_path.is_none() && transcript_path.is_some() {
-                existing.transcript_path = transcript_path;
-            }
+            add_transcript(&mut existing.transcripts, &assistant_type, transcript_path);
             if session_name.is_some() {
                 existing.session_name = session_name;
             }
@@ -9261,7 +9275,7 @@ pub(crate) fn list_all_searchable_sessions(
                     source_kind,
                     source_dir_key,
                     parent_session_id,
-                    transcript_path,
+                    transcripts: transcript_path.into_iter().collect(),
                     session_name,
                     cwd,
                     agent_nickname,
@@ -9281,6 +9295,14 @@ pub(crate) fn list_all_searchable_sessions(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     Ok(sessions)
+}
+
+/// 記下新的記錄檔。只有 Codex 續接的對話需要讀好幾個。
+pub(crate) fn add_transcript(paths: &mut Vec<String>, assistant: &str, path: Option<String>) {
+    let wanted = paths.is_empty() || assistant == "codex";
+    if let Some(path) = path.filter(|path| wanted && !paths.contains(path)) {
+        paths.push(path);
+    }
 }
 
 fn entry_date_from_timestamp(timestamp: &str) -> Option<&str> {
@@ -10211,6 +10233,56 @@ pub struct SessionData {
 }
 
 impl SessionLookup {
+    /// 這段對話的記錄檔，由舊到新。Codex 每次續接都會換一個新檔案，內容不重複。
+    pub(crate) fn transcripts(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        parent_scope: ParentSessionScope<'_>,
+    ) -> Result<Vec<String>, String> {
+        if self.assistant_type != "codex" {
+            return Ok(self.transcript_path.clone().into_iter().collect());
+        }
+        let mut sql = String::from(
+            "SELECT transcript_path FROM usage_entries
+             WHERE assistant_type = ? AND session_id = ? AND source_kind = ?
+               AND source_dir_key IS ? AND transcript_path <> ''",
+        );
+        let text = |text: &str| rusqlite::types::Value::Text(text.to_string());
+        let mut values = vec![
+            text(&self.assistant_type),
+            text(session_id),
+            text(&self.source_kind),
+            self.source_dir_key.clone().into(),
+        ];
+        parent_scope.push_filter(&mut sql, &mut values);
+        sql.push_str(" GROUP BY transcript_path ORDER BY MIN(timestamp), transcript_path");
+        let describe = |error: rusqlite::Error| format!("查詢會話的記錄檔失敗: {error}");
+        let mut query = conn.prepare(&sql).map_err(describe)?;
+        let paths = query
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(0))
+            .map_err(describe)?;
+        paths.collect::<Result<_, _>>().map_err(describe)
+    }
+
+    /// 某一個記錄檔裡每個回合的用量。
+    pub(crate) fn transcript_stats(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        parent_scope: ParentSessionScope<'_>,
+        transcript: &str,
+    ) -> Result<HashMap<u32, (TokenStats, String)>, String> {
+        turn_token_stats(
+            conn,
+            (&self.assistant_type, session_id),
+            Some(&self.source_kind),
+            self.source_dir_key.as_deref(),
+            parent_scope,
+            Some(transcript),
+        )
+    }
+
     /// Legacy entry point preserving the pre-existing behaviour for callers
     /// that do not pass a parent ([`ParentSessionScope::Unfiltered`]).
     #[allow(dead_code)] // 保留既有 load_data 呼叫介面（既有測試仍在使用）；正式路徑一律改走 load_data_in_parent_scope。
@@ -10845,6 +10917,25 @@ pub fn get_session_turns_token_stats_in_parent_scope(
     source_dir_key: Option<&str>,
     parent_scope: ParentSessionScope<'_>,
 ) -> Result<HashMap<u32, (TokenStats, String)>, String> {
+    turn_token_stats(
+        conn,
+        (assistant, session_id),
+        source_kind,
+        source_dir_key,
+        parent_scope,
+        None,
+    )
+}
+
+/// `transcript` 只計算某一個記錄檔的回合。續接的對話每個檔案都從第 1 回合算起。
+fn turn_token_stats(
+    conn: &rusqlite::Connection,
+    (assistant, session_id): (&str, &str),
+    source_kind: Option<&str>,
+    source_dir_key: Option<&str>,
+    parent_scope: ParentSessionScope<'_>,
+    transcript: Option<&str>,
+) -> Result<HashMap<u32, (TokenStats, String)>, String> {
     let mut map: HashMap<u32, (TokenStats, String)> = HashMap::new();
     // None means source_dir_key IS NULL (non-App rows only), not "any source".
     // The legacy `source_kind = None` path MUST resolve a single
@@ -10886,6 +10977,10 @@ pub fn get_session_turns_token_stats_in_parent_scope(
         sql.push_str(" AND source_dir_key IS NULL");
     }
     parent_scope.push_filter(&mut sql, &mut params_vec);
+    if let Some(transcript) = transcript {
+        sql.push_str(" AND transcript_path = ?");
+        params_vec.push(rusqlite::types::Value::Text(transcript.to_string()));
+    }
     // Order by turn_no first so the per-turn map mirrors natural turn order.
     // Within the same turn_no, prefer main agent rows
     // (`(parent_session_id IS NULL) DESC` puts NULL/main rows ahead of

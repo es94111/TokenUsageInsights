@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::UNIX_EPOCH,
 };
@@ -11,8 +11,8 @@ use std::{
 use crate::{
     db,
     reporting::group_sessions,
-    session_details::parse_session_timeline_file,
-    session_files::{resolve_session_file_path, SessionFileResolutionContext},
+    session_details::{read_transcripts, TurnStats},
+    session_files::{resolve_session_files, SessionFileResolutionContext},
     timeline::TimelineItem,
 };
 
@@ -38,7 +38,7 @@ pub struct SessionSearchResponse {
 struct SearchableSession {
     session_id: String,
     assistant_type: String,
-    transcript_path: Option<String>,
+    transcripts: Vec<String>,
     source_kind: String,
     source_dir_key: Option<String>,
     parent_session_id: Option<String>,
@@ -66,13 +66,12 @@ fn build_searchable_sessions(
     )
     .into_iter()
     .map(|(identity, entries)| {
-        let mut transcript_path = None;
+        let mut transcripts = Vec::new();
         let mut agent_nickname = None;
         let mut model = None;
         for entry in entries {
-            if transcript_path.is_none() {
-                transcript_path = entry.transcript_path.clone();
-            }
+            let path = entry.transcript_path.clone();
+            db::add_transcript(&mut transcripts, &identity.assistant_type, path);
             if entry.agent_nickname.is_some() {
                 agent_nickname = entry.agent_nickname.clone();
             }
@@ -83,7 +82,7 @@ fn build_searchable_sessions(
         SearchableSession {
             session_id: identity.session_id,
             assistant_type: identity.assistant_type,
-            transcript_path,
+            transcripts,
             source_kind: identity.source_kind,
             source_dir_key: identity.source_dir_key,
             // 身分鍵（SessionIdentity）已含父層，直接沿用同一組欄位，
@@ -94,6 +93,17 @@ fn build_searchable_sessions(
         }
     })
     .collect()
+}
+
+/// 只看文字時不需要用量。
+fn without_stats<'a>(
+    files: &'a [(Option<&str>, PathBuf)],
+    none: &'a TurnStats,
+) -> Vec<(&'a Path, &'a TurnStats)> {
+    files
+        .iter()
+        .map(|(_, path)| (path.as_path(), none))
+        .collect()
 }
 
 /// 要逐一讀取對話檔案，可能很久。`stop` 回傳 `true` 時不再讀下一個，結果不完整。
@@ -147,10 +157,9 @@ pub(crate) fn search_user_prompts(
             continue;
         }
 
-        let filepath = match resolve_session_file_path(
-            &session.assistant_type,
-            &session.session_id,
-            session.transcript_path.as_deref(),
+        let files = match resolve_session_files(
+            (&session.assistant_type, &session.session_id),
+            &session.transcripts,
             &session.source_kind,
             SessionFileResolutionContext {
                 copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -158,18 +167,17 @@ pub(crate) fn search_user_prompts(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(path) if path.exists() => path,
+            Ok(files) if files.iter().any(|(_, path)| path.exists()) => files,
             _ => {
                 unavailable_sessions += 1;
                 continue;
             }
         };
-        let db_entries = HashMap::new();
-        let (timeline, _) = match parse_session_timeline_file(
+        let no_stats = TurnStats::new();
+        let (timeline, _) = match read_transcripts(
             &session.assistant_type,
             &session.source_kind,
-            &filepath,
-            &db_entries,
+            &without_stats(&files, &no_stats),
             None,
             session.agent_nickname.as_deref(),
             session.model.as_deref(),
@@ -220,7 +228,7 @@ static SEARCH_INDEXED_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 static SEARCH_TOTAL_SESSIONS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Debug, Clone, Copy, Serialize)]
-pub(crate) struct SearchIndexStatus {
+pub struct SearchIndexStatus {
     pub indexing: bool,
     pub indexed_sessions: usize,
     pub total_sessions: usize,
@@ -234,7 +242,18 @@ pub(crate) fn get_search_index_status() -> SearchIndexStatus {
     }
 }
 
-pub(crate) fn is_valid_search_scope(scope: &str) -> bool {
+/// 索引還沒建完時，處理到第幾個對話與總數。
+///
+/// 上面的數字只有正在建索引的程式自己知道，桌面程式從資料庫讀。
+pub fn index_progress(conn: &Connection) -> Option<(u64, u64)> {
+    let query = "SELECT indexed, total FROM search_index_progress WHERE indexed < total";
+    let read = |row: &rusqlite::Row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?));
+    // 看板還沒更新到會記錄進度的版本時，沒有這個表。
+    let (indexed, total) = conn.query_row(query, [], read).ok()?;
+    Some((indexed.max(0) as u64, total.max(0) as u64))
+}
+
+pub fn is_valid_search_scope(scope: &str) -> bool {
     matches!(
         scope,
         "user_prompt" | "agent_reply" | "tool_request" | "tool_response"
@@ -242,7 +261,7 @@ pub(crate) fn is_valid_search_scope(scope: &str) -> bool {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) struct GlobalSearchParams {
+pub struct GlobalSearchParams {
     pub assistant: String,
     pub query: String,
     pub scopes: Vec<String>,
@@ -253,7 +272,7 @@ pub(crate) struct GlobalSearchParams {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub(crate) struct GlobalSearchHit {
+pub struct GlobalSearchHit {
     pub session_id: String,
     pub session_name: Option<String>,
     pub assistant_type: String,
@@ -274,7 +293,7 @@ pub(crate) struct GlobalSearchHit {
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct GlobalSearchResponse {
+pub struct GlobalSearchResponse {
     pub query: String,
     pub scopes: Vec<String>,
     pub total_matches: usize,
@@ -610,7 +629,8 @@ pub fn sync_search_index_with_cancel(
     };
 
     let sessions = db::list_all_searchable_sessions(conn)?;
-    SEARCH_TOTAL_SESSIONS.store(sessions.len(), Ordering::Relaxed);
+    let total = sessions.len();
+    SEARCH_TOTAL_SESSIONS.store(total, Ordering::Relaxed);
     SEARCH_INDEXED_SESSIONS.store(0, Ordering::Relaxed);
 
     let existing_map = load_indexed_files_map(conn)?;
@@ -624,6 +644,11 @@ pub fn sync_search_index_with_cancel(
 
         processed += 1;
         SEARCH_INDEXED_SESSIONS.store(processed, Ordering::Relaxed);
+
+        // 其他電腦的對話內容沒有同步，不可拿這台電腦上同名的檔案來建索引。
+        if crate::sync::remote_device_id(session.source_dir_key.as_deref()).is_some() {
+            continue;
+        }
 
         let session_key = build_session_key(
             &session.assistant_type,
@@ -651,10 +676,9 @@ pub fn sync_search_index_with_cancel(
             continue;
         }
 
-        let filepath = match resolve_session_file_path(
-            &session.assistant_type,
-            &session.session_id,
-            session.transcript_path.as_deref(),
+        let files = match resolve_session_files(
+            (&session.assistant_type, &session.session_id),
+            &session.transcripts,
             &session.source_kind,
             SessionFileResolutionContext {
                 copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -662,15 +686,24 @@ pub fn sync_search_index_with_cancel(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(path) if path.exists() => path,
+            Ok(files) if files.iter().any(|(_, path)| path.exists()) => files,
             _ => continue,
         };
 
-        let Some((file_size, file_mtime)) = compute_file_signature(&session.source_kind, &filepath)
-        else {
+        let signatures =
+            (files.iter()).map(|(_, path)| compute_file_signature(&session.source_kind, path));
+        let Some(signatures) = signatures.collect::<Option<Vec<_>>>() else {
             continue;
         };
-        let file_path_str = filepath.to_string_lossy().into_owned();
+        let file_size = signatures
+            .iter()
+            .fold(0i64, |sum, file| sum.saturating_add(file.0));
+        let file_mtime = signatures.iter().map(|file| file.1).max().unwrap_or(0);
+        let paths: Vec<_> = files
+            .iter()
+            .map(|(_, path)| path.to_string_lossy())
+            .collect();
+        let file_path_str = paths.join("\n");
 
         if let Some(existing) = existing_map.get(&session_key) {
             if existing.index_version == SEARCH_INDEX_VERSION
@@ -701,12 +734,11 @@ pub fn sync_search_index_with_cancel(
             }
         }
 
-        let db_entries = HashMap::new();
-        let Ok((timeline, _)) = parse_session_timeline_file(
+        let no_stats = TurnStats::new();
+        let Ok((timeline, _)) = read_transcripts(
             &session.assistant_type,
             &session.source_kind,
-            &filepath,
-            &db_entries,
+            &without_stats(&files, &no_stats),
             None,
             session.agent_nickname.as_deref(),
             session.model.as_deref(),
@@ -784,11 +816,22 @@ pub fn sync_search_index_with_cancel(
         )
         .map_err(|e| format!("更新搜尋檔案索引狀態失敗: {e}"))?;
 
+        // 和內容一起寫入，沒有要更新的對話時就不多寫一次。
+        tx.execute(
+            "INSERT OR REPLACE INTO search_index_progress (id, indexed, total) VALUES (1, ?1, ?2)",
+            params![processed as i64, total as i64],
+        )
+        .map_err(|e| format!("記錄搜尋索引進度失敗: {e}"))?;
+
         tx.commit()
             .map_err(|e| format!("提交搜尋索引交易失敗: {e}"))?;
     }
 
     if !is_cancelled() {
+        if index_progress(conn).is_some() {
+            conn.execute("UPDATE search_index_progress SET indexed = total", [])
+                .map_err(|e| format!("記錄搜尋索引進度失敗: {e}"))?;
+        }
         let stale_keys: Vec<String> = existing_map
             .keys()
             .filter(|k| !seen_keys.contains(*k))
@@ -910,7 +953,7 @@ fn format_fts5_phrase_literal(query: &str) -> String {
 }
 
 /// 執行跨全歷史的 SQLite 全文關鍵字搜尋。
-pub(crate) fn search_global_content(
+pub fn search_global_content(
     conn: &Connection,
     params: &GlobalSearchParams,
 ) -> Result<GlobalSearchResponse, String> {
@@ -1653,7 +1696,13 @@ mod tests {
         )
         .unwrap();
 
+        // 中途停止時，其他程式看得到還沒建完。
+        let checks = std::cell::Cell::new(0);
+        super::sync_search_index_with_cancel(&mut conn, &|| checks.replace(checks.get() + 1) > 0)
+            .unwrap();
+        assert_eq!(super::index_progress(&conn), Some((1, 2)));
         super::sync_search_index_with_cancel(&mut conn, &|| false).expect("建索引必須成功");
+        assert_eq!(super::index_progress(&conn), None);
 
         // 1. 預設只搜 user_prompt 不會命中 agent_reply / tool_request / tool_response
         let default_res = super::search_global_content(
@@ -1814,5 +1863,80 @@ mod tests {
         )
         .unwrap();
         assert_eq!(orphan_hit.total_matches, 0);
+
+        // 8. 續接的對話有兩個檔案：接成一條，搜尋到的位置要指到同一則。
+        let continued = rollout_dir.join("rollout-s1_next.jsonl");
+        write_rich_codex_rollout(
+            &continued,
+            "2026-10-06",
+            "續接後的提示詞 LaterNeedle",
+            "續接後的回應",
+            "ls",
+            "ok",
+        );
+        conn.execute(
+            "INSERT INTO usage_entries (
+                assistant_type, source_kind, timestamp, date, transcript_path,
+                session_id, turn_no, model, usage_identity, delta_input, delta_output, delta_total
+            ) VALUES (
+                'codex', 'codex-cli', '2026-10-06 10:00:05', '2026-10-06', ?,
+                's1', 1, 'gpt-5', 'next:1', 700, 7, 707
+            )",
+            params![continued.to_str().unwrap()],
+        )
+        .unwrap();
+        super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+        let session = crate::session_details::SessionRef {
+            assistant: "codex".into(),
+            session_id: "s1".into(),
+            source_kind: Some("codex-cli".into()),
+            source_dir_key: None,
+            parent_session_id: Some(String::new()),
+        };
+        let details = crate::session_details::read_session(&conn, &session).unwrap();
+        let starts = details
+            .timeline
+            .iter()
+            .filter(|event| event.event_data["status_type"].as_str() == Some("session_start"));
+        assert_eq!(starts.count(), 1);
+        for (word, turn, tokens) in [("UpdatedNeedle", 1, 110), ("LaterNeedle", 2, 707)] {
+            let hits = super::search_global_content(
+                &conn,
+                &super::GlobalSearchParams {
+                    assistant: "codex".to_string(),
+                    query: word.to_string(),
+                    scopes: vec!["user_prompt".to_string()],
+                    date_from: None,
+                    date_to: None,
+                    limit: 50,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(hits.total_matches, 1);
+            let hit = &hits.results[0];
+            assert_eq!(hit.turn_no, turn);
+            let after = &details.timeline[hit.item_index..];
+            assert!(after[0].event_data["prompt"]
+                .as_str()
+                .unwrap()
+                .contains(word));
+            // 每個檔案都從第 1 輪算起，用量不可以混在一起。
+            let reply = after
+                .iter()
+                .find(|event| event.event_type == "AssistantReply");
+            assert_eq!(reply.unwrap().event_data["total_tokens"], tokens);
+        }
+
+        // 舊檔案被清掉後，剩下的仍讀得到。
+        fs::remove_file(&rollout_1).unwrap();
+        let details = crate::session_details::read_session(&conn, &session).unwrap();
+        assert!(details.timeline.iter().any(|event| {
+            let prompt = event.event_data["prompt"].as_str().unwrap_or_default();
+            prompt.contains("LaterNeedle")
+        }));
+        fs::remove_file(&continued).unwrap();
+        let error = crate::session_details::read_session(&conn, &session).unwrap_err();
+        assert_eq!(error.reason(), Some("file_missing"));
     }
 }

@@ -10,6 +10,7 @@ mod models;
 mod monthly;
 mod notice;
 pub mod popup;
+pub mod search;
 mod sessions;
 mod share;
 mod sidebar;
@@ -35,8 +36,8 @@ use chrono::NaiveDate;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    WindowControlArea, actions,
+    Stateful, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    TestSupportExt as _, Window, WindowControlArea, actions,
     base::{
         Scrollbar, ScrollbarHandle, ScrollbarMode, ScrollbarThumbStyle, ScrollbarTrackStyle,
         Transition, transition,
@@ -154,6 +155,7 @@ pub struct Panel {
     chat: Option<chat::Chat>,
     /// 讀記錄檔可能很慢，所以有自己的執行緒。
     chats: Lane,
+    finder: search::Finder,
     toasts: Vec<Toast>,
     toast_count: usize,
     scroll: ScrollHandle,
@@ -199,6 +201,7 @@ impl Panel {
             _ => (time::today(), time::today()),
         };
         let chats = lane.beside("chats");
+        let finder = search::Finder::new(&lane, window, cx);
         let day = daily::Day::new(&lane, &settings, window, cx);
         let live = settings.live && period.is_day();
         // 還沒有自己收合過時，視窗較窄就先收起來。
@@ -235,6 +238,7 @@ impl Panel {
             popup: None,
             chat: None,
             chats,
+            finder,
             toasts: Vec::new(),
             toast_count: 0,
             scroll: ScrollHandle::new(),
@@ -248,13 +252,15 @@ impl Panel {
                     // 圖表留著上一個語言的「未計價」。
                     this.rebuild_day_chart(cx);
                     this.relabel_chat();
+                    this.finder.relabel();
                     cx.notify();
                 }),
                 // 剛按過的按鈕消失或停用時，快捷鍵仍要有反應。
                 // 對話開著時留在對話裡，否則 Esc 與捲動都會失效。
                 cx.on_focus_lost(window, |this, window, cx| {
                     let chat = this.chat.as_ref().map(|chat| chat.focus());
-                    let next = chat.unwrap_or(this.focus.clone());
+                    let finder = this.finder.open.then(|| this.finder.input_focus(cx));
+                    let next = finder.or(chat).unwrap_or(this.focus.clone());
                     next.focus(window, cx);
                 }),
             ],
@@ -605,7 +611,8 @@ impl Panel {
     fn scroll_page(&self, to: impl Fn(f32, f32) -> f32, window: &Window, cx: &mut Context<Self>) {
         let search = self.day.search.read(cx).presentation();
         let typing = search.focus_handle().is_focused(window);
-        if self.popup.is_some() || self.chat.is_some() || typing {
+        let covered = self.popup.is_some() || self.chat.is_some() || self.finder.open;
+        if covered || typing {
             cx.propagate();
             return;
         }
@@ -892,6 +899,16 @@ impl Panel {
     }
 }
 
+/// 蓋在報表上面的對話框。滑鼠與快捷鍵都不可以動到後面的報表。
+fn modal(sheet: Stateful<Div>) -> Stateful<Div> {
+    sheet
+        .occlude()
+        .on_action(|_: &Older, _, _| {})
+        .on_action(|_: &Newer, _, _| {})
+        .on_action(|_: &Reload, _, _| {})
+        .on_action(|_: &ToggleSidebar, _, _| {})
+}
+
 /// 等速旋轉。由視窗在每一格畫面前更新，不會重新排版。
 fn spin(icon: gpui_kit::Svg, ms: u64) -> gpui_kit::Svg {
     use gpui_kit::{TimedTransformation, Transformation};
@@ -1040,6 +1057,7 @@ impl Render for Panel {
             })
             .children(self.popups(window, cx))
             .children(self.chat_drawer(window, cx))
+            .children(self.search_dialog(window, cx))
             // 通知要在抽屜上面才看得到。
             .child(deferred(self.toast_list(window, cx)).with_priority(6));
 
@@ -1084,7 +1102,7 @@ impl Render for Panel {
             .on_action(
                 cx.listener(|this, _: &SpaceUp, window, cx| this.scroll_by_space(-1.0, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &Search, _, cx| this.not_ready(cx)))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.open_search(window, cx)))
             .text_color(colors.text)
             .child(ui::note_input())
             .child(backdrop(cx))

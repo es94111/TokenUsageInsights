@@ -9,9 +9,8 @@ use crate::{
 use gpui_kit::{App, FontWeight, Hsla, ShapedLine, SharedString, TextRun, Window, px};
 use std::ops::Range;
 
-/// 行內程式碼的字級，以及左右各多出的寬度。
+/// 行內程式碼的字級。
 const CODE: f32 = 0.84;
-const PAD: f32 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
@@ -24,6 +23,8 @@ pub struct Look {
     pub mono: bool,
     /// 搜尋符合的文字。
     pub marked: bool,
+    /// 搜尋結果裡符合的文字：半粗，左右有留白。
+    pub found: bool,
     /// 第幾個連結。
     pub link: Option<usize>,
 }
@@ -114,6 +115,17 @@ pub fn baseline(style: Style) -> f32 {
     ((style.height - above - below) / 2.0).floor() + above
 }
 
+/// 左右各多出的寬度。
+pub fn pad(look: Look) -> f32 {
+    if look.code {
+        4.0
+    } else if look.found {
+        3.0
+    } else {
+        0.0
+    }
+}
+
 fn size_of(look: Look, style: Style) -> f32 {
     if look.code {
         style.size * CODE
@@ -124,7 +136,13 @@ fn size_of(look: Look, style: Style) -> f32 {
 
 fn shape(text: &str, look: Look, size: f32, window: &Window, cx: &App) -> ShapedLine {
     let family = if look.mono || look.code { MONO } else { SANS };
-    let weight: FontWeight = if look.bold { ui::BOLD } else { ui::REGULAR };
+    let weight: FontWeight = if look.bold {
+        ui::BOLD
+    } else if look.found {
+        ui::SEMIBOLD
+    } else {
+        ui::REGULAR
+    };
     let run = TextRun {
         len: text.len(),
         font: i18n::font(family, weight, cx),
@@ -150,9 +168,7 @@ impl Ruler {
         let mut marks = vec![(range.start, 0.0)];
         let mut x = 0.0;
         for (part, look) in inline.runs(range) {
-            if look.code {
-                x += PAD;
-            }
+            x += pad(look);
             let size = size_of(look, style);
             for (from, text) in tabs(&inline.text[part.clone()]) {
                 let from = part.start + from;
@@ -185,8 +201,8 @@ impl Ruler {
                 }
                 x += f32::from(line.width);
             }
-            if look.code {
-                x += PAD;
+            if pad(look) > 0.0 {
+                x += pad(look);
                 if let Some(last) = marks.last_mut() {
                     last.1 = x;
                 }
@@ -407,8 +423,8 @@ fn row(
             .map(|run| run.0)
             .find(|run| run.contains(&part.start))
             .unwrap_or(part.clone());
-        if look.code && part.start == span.start {
-            x += PAD;
+        if part.start == span.start {
+            x += pad(look);
         }
         for (from, text) in cuts(&inline.text, part.clone(), range.start, look) {
             if text == "\t" {
@@ -437,8 +453,8 @@ fn row(
             });
             x += wide;
         }
-        if look.code && part.end == span.end {
-            x += PAD;
+        if pad(look) > 0.0 && part.end == span.end {
+            x += pad(look);
             width = x;
         }
     }

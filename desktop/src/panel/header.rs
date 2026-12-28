@@ -121,7 +121,7 @@ impl Panel {
                         "search",
                         "search-header",
                         t(k::GLOBAL_SEARCH_BTN_TITLE, cx),
-                        Box::new(cx.listener(|this, _, _, cx| this.not_ready(cx))),
+                        Box::new(cx.listener(|this, _, window, cx| this.open_search(window, cx))),
                         window,
                         cx,
                     ))

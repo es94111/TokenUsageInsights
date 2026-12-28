@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_date_empty": "年/月/日",
   "panel_not_ready": "此功能仍在制作中，请先使用网页版",
   "panel_copy_link": "复制这份报表的网址",
   "panel_open_link": "打开剪贴板里的网址",

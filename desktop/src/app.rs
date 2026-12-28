@@ -2,7 +2,7 @@
 
 use crate::{
     assets, chart, i18n, panel,
-    panel::{chat, popup},
+    panel::{chat, popup, search},
     settings::Settings,
     theme,
 };
@@ -25,6 +25,7 @@ pub fn init(settings: &Settings, cx: &mut App) {
     let (page, list) = (Some(panel::CONTEXT), Some(popup::CONTEXT));
     // 搜尋框裡的按鍵屬於文字。
     let talk = Some("Chat && !Input");
+    let (find, words) = (Some(search::CONTEXT), Some("Finder > Input"));
     let keys = [
         bind("secondary-q", Quit, None, cx),
         bind("secondary-r", panel::Reload, page, cx),
@@ -63,6 +64,12 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("pagedown", chat::PageDown, talk, cx),
         bind("home", chat::Top, talk, cx),
         bind("end", chat::Bottom, talk, cx),
+        // 方向鍵在搜尋框裡也是選結果。
+        bind("up", search::Previous, find, cx),
+        bind("down", search::Next, find, cx),
+        bind("up", search::Previous, words, cx),
+        bind("down", search::Next, words, cx),
+        bind("escape", search::Close, find, cx),
         bind("escape", popup::Close, Some(popup::DATES), cx),
         bind("tab", popup::Close, Some(popup::DATES), cx),
         bind("shift-tab", popup::Close, Some(popup::DATES), cx),

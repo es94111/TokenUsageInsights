@@ -33,7 +33,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::{HashMap, HashSet},
     rc::Rc,
     time::Duration,
@@ -283,6 +283,8 @@ pub(super) struct Chat {
     selection: Shared,
     /// 剛複製的訊息，以及成不成功。
     copied: Option<(usize, Task<()>)>,
+    /// 剛跳到某一則。前一則有多高要畫過才知道，下一次畫面再往上移，露出前文。
+    lift: Cell<bool>,
     /// 從搜尋結果跳過來時，標示那一則幾秒。
     marked: Option<(usize, Task<()>)>,
     focus: FocusHandle,
@@ -347,6 +349,7 @@ impl Panel {
             pages: RefCell::default(),
             selection: Rc::new(RefCell::new(Selection::default())),
             copied: None,
+            lift: Cell::default(),
             marked: None,
             focus: cx.focus_handle(),
             inside: cx.focus_handle(),
@@ -381,7 +384,7 @@ impl Panel {
         cx.notify();
     }
 
-    fn home_dir(&self) -> String {
+    pub(super) fn home_dir(&self) -> String {
         let report = self.page.as_ref().and_then(|page| page.day());
         report.map_or_else(
             || {
@@ -472,8 +475,9 @@ impl Panel {
         if let Some(row) = row {
             chat.list.scroll_to(ListOffset {
                 item_ix: row,
-                offset_in_item: px(-120.0),
+                offset_in_item: px(0.0),
             });
+            chat.lift.set(true);
         }
         let clear = cx.spawn(async move |this, cx| {
             let wait = Duration::from_millis(3000);
@@ -654,10 +658,16 @@ impl Panel {
         let tools = self.chat_tools(gutter, inner, window, cx);
         let body = self.chat_body(gutter, inner, window, cx);
         let chat = self.chat.as_ref()?;
-        let sheet = ui::column()
-            .id("chat")
+        let sheet = super::modal(ui::column().id("chat"))
             .test_support()
-            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    if let Some(chat) = &mut this.chat {
+                        chat.outside = false;
+                    }
+                }),
+            )
             .w(px(width))
             .h_full()
             .bg(colors.drawer)
@@ -992,7 +1002,7 @@ impl Panel {
         &self,
         gutter: f32,
         inner: f32,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Div> {
         let chat = self.chat.as_ref()?;
@@ -1000,6 +1010,13 @@ impl Panel {
         let room = inner - gutter * 2.0 - GUTTER;
         let column = room.min(COLUMN);
         let side = gutter + (room - column) / 2.0;
+        if chat.lift.take() {
+            let scroll = chat.list.clone();
+            window.defer(cx, move |window, _| {
+                scroll.scroll_by(px(-120.0));
+                window.refresh();
+            });
+        }
         let panel = cx.entity();
         let rows = list(chat.list.clone(), move |ix, window, cx| {
             panel.update(cx, |panel, cx| {
@@ -1235,9 +1252,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let colors = palette(cx);
-        let marked = (self.chat.as_ref())
-            .and_then(|chat| chat.marked.as_ref())
-            .is_some_and(|(marked, _)| *marked == ix);
+        let marked = self.is_marked(ix);
         match &entry.content {
             Content::Message(message) => {
                 let most = if message.user {
@@ -1383,11 +1398,13 @@ impl Panel {
                 };
                 let page = self.page(ix, Part::Line, &line, style, room - 80.0, window, cx);
                 ui::row()
+                    .relative()
                     .px(px(8.0))
                     .gap(px(8.0))
                     .items_start()
                     .child(self.view(ix, Part::Line, page, colors.secondary, cx))
                     .children(self.chat_time(entry, 12.8, ui::REGULAR, false, cx))
+                    .children(marked.then(|| ui::ring(4.0, cx)))
                     .into_any_element()
             }
             Content::Usage => ui::column()
@@ -1472,6 +1489,7 @@ impl Panel {
     ) -> AnyElement {
         let colors = palette(cx);
         let open = self.opened(ix).detail;
+        let marked = self.is_marked(ix);
         let most = REPLY.min(room) - 2.0;
         let summary = summary(("chat-fold", ix), name, open, window, cx)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -1484,6 +1502,7 @@ impl Panel {
             .child(
                 ui::column()
                     .id(("chat-row", ix))
+                    .relative()
                     .max_w(px(most + 2.0))
                     .rounded(px(8.0))
                     .border_1()
@@ -1499,9 +1518,16 @@ impl Panel {
                             .pt(px(4.0))
                             .pb(px(12.0))
                             .children(parts)
-                    })),
+                    }))
+                    .children(marked.then(|| ui::ring(8.0, cx).m(px(-1.0)))),
             )
             .into_any_element()
+    }
+
+    /// 是不是剛從搜尋結果跳過來的那一則。
+    fn is_marked(&self, ix: usize) -> bool {
+        let marked = self.chat.as_ref().and_then(|chat| chat.marked.as_ref());
+        marked.is_some_and(|marked| marked.0 == ix)
     }
 
     fn opened(&self, ix: usize) -> Opened {

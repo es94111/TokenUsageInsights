@@ -1,5 +1,6 @@
 //! 記錄檔的時間與日期。沒有寫時區的時間是 UTC。
 
+use crate::i18n::Lang;
 use chrono::{DateTime, Days, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
 use std::cell::Cell;
 
@@ -42,6 +43,16 @@ pub fn parse(timestamp: &str) -> Option<DateTime<Utc>> {
 /// 轉成這台電腦的時間。
 pub fn local(timestamp: &str, format: &str) -> Option<String> {
     Some(show(parse(timestamp)?, format))
+}
+
+/// 日期與時間的寫法，和瀏覽器各語言的習慣相同。
+pub fn moment(timestamp: &str, language: Lang) -> Option<String> {
+    let format = match language {
+        Lang::En => "%m/%d/%Y %H:%M:%S",
+        Lang::Ko => "%Y. %m. %d. %H:%M:%S",
+        _ => "%Y/%m/%d %H:%M:%S",
+    };
+    local(timestamp, format)
 }
 
 fn show(time: DateTime<Utc>, format: &str) -> String {

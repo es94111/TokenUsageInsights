@@ -189,6 +189,8 @@ impl Day {
                 match (day, kind) {
                     (Some(day), Some(Which::Start)) => this.set_range(day, this.range.1, cx),
                     (Some(day), Some(Which::End)) => this.set_range(this.range.0, day, cx),
+                    (Some(day), Some(Which::From)) => this.set_search_day(0, Some(day), cx),
+                    (Some(day), Some(Which::To)) => this.set_search_day(1, Some(day), cx),
                     (Some(day), _) => this.show_period(Period::Day(Some(day)), cx),
                     (None, _) => {}
                 }
@@ -513,6 +515,8 @@ impl Panel {
         let chosen = match kind {
             Which::Start => civil(&self.range.0.to_string()),
             Which::End => civil(&self.range.1.to_string()),
+            Which::From => self.finder.days[0].and_then(|day| civil(&day.to_string())),
+            Which::To => self.finder.days[1].and_then(|day| civil(&day.to_string())),
             _ => self.wanted.period.text().and_then(|day| civil(&day)),
         };
         self.day.calendar.update(cx, |calendar, cx| {

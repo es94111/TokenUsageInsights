@@ -1,6 +1,6 @@
 //! 更多選單、月曆，以及月份、電腦、語言等下拉清單。
 
-use super::{GUTTER, Panel, header, margin, scrollbar};
+use super::{GUTTER, Panel, header, margin, scrollbar, search::When};
 use crate::{
     agents,
     i18n::{self, Key, Lang, k, t},
@@ -53,13 +53,21 @@ pub(super) enum Which {
     Folder,
     /// 自動刷新的間隔。
     Every,
+    /// 全域搜尋的 Agent、時間，以及自訂區間的開始與結束。
+    Agent,
+    When,
+    From,
+    To,
 }
 
 impl Which {
-    pub const COUNT: usize = 9;
+    pub const COUNT: usize = 13;
 
     pub fn is_calendar(self) -> bool {
-        matches!(self, Self::Date | Self::Start | Self::End)
+        matches!(
+            self,
+            Self::Date | Self::Start | Self::End | Self::From | Self::To
+        )
     }
 }
 
@@ -191,9 +199,21 @@ impl Panel {
         open.map_or(&self.day.folders, |popup| &popup.folders)
     }
 
-    fn choices(&self, kind: Which, cx: &App) -> Vec<(SharedString, bool)> {
+    pub(super) fn choices(&self, kind: Which, cx: &App) -> Vec<(SharedString, bool)> {
         match kind {
-            Which::Menu | Which::Date | Which::Start | Which::End => Vec::new(),
+            Which::Menu | Which::Date | Which::Start | Which::End | Which::From | Which::To => {
+                Vec::new()
+            }
+            Which::Agent => {
+                let chosen = &self.finder.agent;
+                let all = t(k::ALL_AGENTS_LABEL, cx).into();
+                std::iter::once((all, chosen == agents::ALL))
+                    .chain(agents::ids().map(|id| (agents::name(id).into(), chosen == id)))
+                    .collect()
+            }
+            Which::When => When::ALL
+                .map(|when| (t(when.name(), cx).into(), when == self.finder.when))
+                .into(),
             Which::Folder => {
                 let all = t(k::SESSION_CWD_FILTER_ALL, cx).into();
                 let chosen = &self.day.folder;
@@ -261,7 +281,18 @@ impl Panel {
                     self.show_period(period, cx);
                 }
             }
-            Which::Date | Which::Start | Which::End => {}
+            Which::Date | Which::Start | Which::End | Which::From | Which::To => {}
+            Which::Agent => {
+                self.close(window, cx);
+                let agent = ix.checked_sub(1).and_then(|ix| agents::ids().nth(ix));
+                self.finder.agent = agent.unwrap_or(agents::ALL).into();
+                self.search_again(cx);
+            }
+            Which::When => {
+                self.close(window, cx);
+                self.finder.when = When::ALL[ix];
+                self.search_again(cx);
+            }
             Which::Folder => {
                 let folder = ix
                     .checked_sub(1)
@@ -391,16 +422,19 @@ impl Panel {
             if dates {
                 // 高度固定，下方放不下時往上移。
                 let top = below.min(room - 330.0).max(strip);
+                // 全域搜尋的日期欄比較窄。
+                let width = place.size.width.max(px(251.0));
+                let most = window.viewport_size().width - width - px(12.0);
                 let sheet = floating(&palette(cx)).child(
                     Calendar::new(&self.day.calendar)
                         .border_0()
-                        .w(place.size.width - px(2.0)),
+                        .w(width - px(2.0)),
                 );
                 panels.push(
                     sheet
                         .absolute()
                         .top(px(top - strip))
-                        .left(origin.x)
+                        .left(origin.x.min(most))
                         .into_any_element(),
                 );
             } else {
@@ -439,7 +473,8 @@ impl Panel {
                     .child(shade)
                     .child(keys.children(panels)),
             )
-            .with_priority(3)
+            // 從全域搜尋展開時要在它上面。
+            .with_priority(if self.finder.open { 5 } else { 3 })
             .into_any_element(),
         ]
     }

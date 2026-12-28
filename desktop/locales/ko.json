@@ -30,6 +30,7 @@
   "assistant_muse": "Muse",
   "assistant_mcode": "MiniMax Code",
   "col_assistant": "Agent",
+  "panel_date_empty": "연도/월/일",
   "panel_not_ready": "이 기능은 아직 만드는 중입니다. 지금은 웹 버전을 이용해 주세요",
   "panel_copy_link": "이 보고서의 URL 복사",
   "panel_open_link": "클립보드의 URL 열기",

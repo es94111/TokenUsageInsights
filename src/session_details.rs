@@ -5,8 +5,7 @@ use std::{collections::HashMap, path::Path};
 use crate::{
     db::{self, TokenStats},
     session_files::{
-        resolve_session_file_path, SessionFileError, SessionFileReason,
-        SessionFileResolutionContext,
+        resolve_session_files, SessionFileError, SessionFileReason, SessionFileResolutionContext,
     },
     timeline::{
         parse_antigravity_timeline, parse_claude_timeline, parse_codex_timeline,
@@ -16,6 +15,8 @@ use crate::{
     },
 };
 
+/// 每一輪的用量與模型。
+pub(crate) type TurnStats = HashMap<u32, (TokenStats, String)>;
 type TimelineMetadata = HashMap<String, serde_json::Value>;
 type SessionTimelineResult = Result<(Vec<TimelineItem>, TimelineMetadata), (StatusCode, String)>;
 
@@ -84,7 +85,7 @@ impl From<SessionFileError> for SessionDetailsError {
     }
 }
 
-pub(crate) fn parse_session_timeline_file(
+fn parse_session_timeline_file(
     assistant: &str,
     source_kind: &str,
     filepath: &Path,
@@ -151,6 +152,54 @@ pub(crate) fn parse_session_timeline_file(
     }
 
     Ok((timeline, metadata))
+}
+
+/// 依序讀取一段對話的所有記錄檔，接成一條時間軸。
+///
+/// 搜尋索引記的是這裡的位置，所以建索引與顯示對話都要走這裡。
+pub(crate) fn read_transcripts(
+    assistant: &str,
+    source_kind: &str,
+    files: &[(&Path, &TurnStats)],
+    copilot_turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
+    copilot_agent_filter: Option<&str>,
+    copilot_session_model: Option<&str>,
+) -> SessionTimelineResult {
+    let mut whole = Vec::new();
+    let mut facts = HashMap::new();
+    let mut turns = 0;
+    for (ix, (path, stats)) in files.iter().enumerate() {
+        let (mut timeline, metadata) = parse_session_timeline_file(
+            assistant,
+            source_kind,
+            path,
+            stats,
+            copilot_turn_call_checkpoints,
+            copilot_agent_filter,
+            copilot_session_model,
+        )?;
+        if ix > 0 {
+            // 續接的檔案會再寫一次開頭與系統指示。
+            timeline.retain(|item| match item {
+                TimelineItem::SystemStatus { status_type, .. } => {
+                    !matches!(status_type.as_str(), "session_start" | "system_prompt")
+                }
+                _ => true,
+            });
+        }
+        let before = turns;
+        for item in &mut timeline {
+            if let TimelineItem::UserPrompt { turn_no, .. }
+            | TimelineItem::AgentReply { turn_no, .. } = item
+            {
+                *turn_no += before;
+                turns = turns.max(*turn_no);
+            }
+        }
+        whole.append(&mut timeline);
+        facts.extend(metadata);
+    }
+    Ok((whole, facts))
 }
 
 fn get_git_info(cwd: &str) -> (Option<String>, Option<String>) {
@@ -399,10 +448,12 @@ pub fn read_session(
         None
     };
 
-    let filepath = resolve_session_file_path(
-        &lookup.assistant_type,
-        session_id,
-        lookup.transcript_path.as_deref(),
+    let transcripts = lookup
+        .transcripts(conn, session_id, parent_scope)
+        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let files = resolve_session_files(
+        (&lookup.assistant_type, session_id),
+        &transcripts,
         &lookup.source_kind,
         SessionFileResolutionContext {
             copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -410,7 +461,7 @@ pub fn read_session(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if !filepath.exists() {
+    if !files.iter().any(|(_, path)| path.exists()) {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -451,11 +502,24 @@ pub fn read_session(
         && matches!(lookup.source_kind.as_str(), "copilot-app" | "copilot-cli"))
     .then_some(lookup.agent_nickname.as_deref())
     .flatten();
-    let (timeline, mut metadata) = parse_session_timeline_file(
+    // 續接的檔案各自從第 1 輪算起，用量也要分開。
+    let mut stats = Vec::new();
+    if files.len() > 1 {
+        for (path, _) in &files {
+            let path = path.unwrap_or_default();
+            let found = lookup.transcript_stats(conn, session_id, parent_scope, path);
+            stats.push(found.map_err(|error| {
+                SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+            })?);
+        }
+    }
+    let files: Vec<_> = (files.iter().enumerate())
+        .map(|(ix, (_, path))| (path.as_path(), stats.get(ix).unwrap_or(&db_entries)))
+        .collect();
+    let (timeline, mut metadata) = read_transcripts(
         &lookup.assistant_type,
         &lookup.source_kind,
-        &filepath,
-        &db_entries,
+        &files,
         Some(&session_data.turn_call_checkpoints),
         agent_filter,
         session_model.as_deref(),

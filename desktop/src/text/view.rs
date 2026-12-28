@@ -88,6 +88,8 @@ pub struct View {
     slid: Rc<RefCell<Vec<f32>>>,
     ink: Ink,
     open: Option<OpenLink>,
+    /// 只顯示，不能選取；滑鼠的動作屬於外層。
+    still: bool,
 }
 
 impl View {
@@ -106,6 +108,14 @@ impl View {
             slid,
             ink,
             open: None,
+            still: false,
+        }
+    }
+
+    pub fn still(page: Rc<Page>, ink: Ink) -> Self {
+        Self {
+            still: true,
+            ..Self::new(page, 0, Shared::default(), Rc::default(), ink)
         }
     }
 
@@ -269,7 +279,9 @@ impl Element for View {
             });
         }
         self.bars(origin, window, cx);
-        self.listen(origin, hitbox, window);
+        if !self.still {
+            self.listen(origin, hitbox, window);
+        }
     }
 }
 
@@ -327,10 +339,12 @@ impl View {
         let colors = palette(cx);
         let (above, below) = flow::edges(piece.size);
         let (pad, ends, ground, radius) = if piece.look.code {
-            (4.0, 2.0, colors.surface_2, 4.0)
+            (flow::pad(piece.look), 2.0, colors.surface_2, 4.0)
         } else if piece.look.marked {
             let ground = colors.is(color(0x4a4230, 1.0), color(0xe4cfc0, 1.0));
             (1.5, 0.0, ground, 4.0)
+        } else if piece.look.found {
+            (flow::pad(piece.look), 0.0, colors.gold.alpha(0.32), 4.0)
         } else {
             return;
         };
@@ -414,6 +428,7 @@ impl View {
             slid: self.slid.clone(),
             ink: self.ink,
             open: self.open.clone(),
+            still: false,
         });
         let on_link = view.link_at(window.mouse_position(), origin).is_some();
         let cursor = if on_link {

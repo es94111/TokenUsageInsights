@@ -552,6 +552,36 @@ fn resolve_hook_transcript(
     })
 }
 
+/// 一段對話的所有記錄檔，保留 `transcripts` 的順序並略過已經不在的。
+///
+/// 至少回傳一個；全部都不在時是第一個，由呼叫端說明原因。
+pub(crate) fn resolve_session_files<'a>(
+    (assistant, session_id): (&str, &str),
+    transcripts: &'a [String],
+    source_kind: &str,
+    context: SessionFileResolutionContext<'_>,
+) -> Result<Vec<(Option<&'a str>, PathBuf)>, SessionFileError> {
+    let resolve =
+        |path| resolve_session_file_path(assistant, session_id, path, source_kind, context);
+    let found: Vec<_> = (transcripts.iter())
+        .filter_map(|path| Some((Some(path.as_str()), resolve(Some(path)).ok()?)))
+        .filter(|(_, file)| file.exists())
+        .collect();
+    if !found.is_empty() {
+        return Ok(found);
+    }
+    let first = transcripts.first().map(String::as_str);
+    let file = resolve(first).map_err(|error| match first {
+        // 記錄檔被清掉了。寫明原因，各種語言才能用自己的說法。
+        Some(path) if error.reason.is_none() && !StdPath::new(path).exists() => {
+            let reason = SessionFileReason::FileMissing;
+            SessionFileError::with_reason(StatusCode::NOT_FOUND, error.error, reason)
+        }
+        _ => error,
+    })?;
+    Ok(vec![(first, file)])
+}
+
 pub(crate) fn resolve_session_file_path(
     assistant: &str,
     session_id: &str,

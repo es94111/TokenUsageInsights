@@ -388,7 +388,9 @@ fn main() {
                 _ => 1600,
             };
             settle(any, pause, &mut cx);
-            let busy = |panel: &Panel| panel.is_loading() || panel.is_chat_loading();
+            let busy = |panel: &Panel| {
+                panel.is_loading() || panel.is_chat_loading() || panel.is_searching()
+            };
             while cx.update(|cx| busy(panel.read(cx))) {
                 settle(any, 1600, &mut cx);
             }
