@@ -40,6 +40,9 @@ pub(super) struct Popup {
 pub(super) enum Which {
     Menu,
     Date,
+    /// 區間的開始與結束。
+    Start,
+    End,
     /// 月份或年份。
     Period,
     Device,
@@ -51,7 +54,11 @@ pub(super) enum Which {
 }
 
 impl Which {
-    pub const COUNT: usize = 7;
+    pub const COUNT: usize = 9;
+
+    pub fn is_calendar(self) -> bool {
+        matches!(self, Self::Date | Self::Start | Self::End)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -96,8 +103,8 @@ impl Panel {
             Some(popup) => popup.before,
             None => window.focused(cx),
         };
-        let focus = if kind == Which::Date {
-            self.prepare_calendar(window, cx);
+        let focus = if kind.is_calendar() {
+            self.prepare_calendar(kind, window, cx);
             self.day.calendar.read(cx).focus_handle.clone()
         } else {
             cx.focus_handle()
@@ -171,7 +178,7 @@ impl Panel {
 
     fn choices(&self, kind: Which, cx: &App) -> Vec<(SharedString, bool)> {
         match kind {
-            Which::Menu | Which::Date => Vec::new(),
+            Which::Menu | Which::Date | Which::Start | Which::End => Vec::new(),
             Which::Folder => {
                 let all = t(k::SESSION_CWD_FILTER_ALL, cx).into();
                 let chosen = &self.day.folder;
@@ -239,7 +246,7 @@ impl Panel {
                     self.show_period(period, cx);
                 }
             }
-            Which::Date => {}
+            Which::Date | Which::Start | Which::End => {}
             Which::Folder => {
                 let folder = ix.checked_sub(1).and_then(|ix| self.day.folders.get(ix));
                 let folder = folder.map(|(id, _)| id.clone());
@@ -326,7 +333,7 @@ impl Panel {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| this.close(window, cx)),
             );
-        let dates = popup.kind == Which::Date;
+        let dates = popup.kind.is_calendar();
         let keys = div()
             .key_context(if dates { DATES } else { CONTEXT })
             .when(!dates, |keys| keys.track_focus(&popup.focus))

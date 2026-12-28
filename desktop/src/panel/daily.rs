@@ -4,6 +4,7 @@ use super::{
     Kind, Panel,
     cards::{self, Stat, TABLE_INSET, card, heading},
     notice::prose,
+    popup::Which,
 };
 use crate::{
     calc::{
@@ -176,10 +177,14 @@ impl Day {
             window,
             |this: &mut Panel, _, event, window, cx| {
                 let CalendarEvent::Selected(date) = event;
+                let kind = this.popup.as_ref().map(|popup| popup.kind);
                 this.close(window, cx);
                 let day = date.start().and_then(|day| time::date(&day.to_string()));
-                if let Some(day) = day {
-                    this.show_period(Period::Day(Some(day)), cx);
+                match (day, kind) {
+                    (Some(day), Some(Which::Start)) => this.set_range(day, this.range.1, cx),
+                    (Some(day), Some(Which::End)) => this.set_range(this.range.0, day, cx),
+                    (Some(day), _) => this.show_period(Period::Day(Some(day)), cx),
+                    (None, _) => {}
                 }
             },
         );
@@ -445,15 +450,28 @@ impl Panel {
         cx.notify();
     }
 
-    /// 月曆只能選有記錄以來到今天的日期。
-    pub(super) fn prepare_calendar(&self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 日報的月曆只能選有記錄以來到今天的日期；區間沒有限制，本週的最後一天可能還沒到。
+    pub(super) fn prepare_calendar(
+        &self,
+        kind: Which,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let civil = |text: &str| text.parse::<jiff::civil::Date>().ok();
         let known = (self.page.as_ref()).filter(|page| page.query.period.is_day());
         let oldest = known.and_then(|page| civil(page.known.last()?));
         let today = civil(&time::today().to_string());
-        let chosen = self.wanted.period.text().and_then(|day| civil(&day));
+        let chosen = match kind {
+            Which::Start => civil(&self.range.0.to_string()),
+            Which::End => civil(&self.range.1.to_string()),
+            _ => self.wanted.period.text().and_then(|day| civil(&day)),
+        };
         self.day.calendar.update(cx, |calendar, cx| {
-            let shut = Matcher::interval(oldest, today);
+            let shut = if kind == Which::Date {
+                Matcher::interval(oldest, today)
+            } else {
+                Matcher::custom(|_| false)
+            };
             calendar.set_disabled_matcher(Matcher::custom(|_| false), window, cx);
             calendar.set_date(Date::Single(chosen.or(today)), window, cx);
             calendar.set_disabled_matcher(shut, window, cx);

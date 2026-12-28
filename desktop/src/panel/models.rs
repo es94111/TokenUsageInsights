@@ -103,7 +103,7 @@ impl Line {
 pub(super) fn title(period: &Period) -> i18n::Key {
     match period {
         Period::Day(_) => k::DAILY_MODELS_TITLE,
-        Period::Month(_) => k::MONTHLY_MODELS_TITLE,
+        Period::Month(_) | Period::Range(..) => k::MONTHLY_MODELS_TITLE,
         Period::Year(_) => k::YEARLY_MODELS_TITLE,
     }
 }

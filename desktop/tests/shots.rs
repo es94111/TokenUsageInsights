@@ -18,6 +18,7 @@ use token_panel::{
     assets::Assets,
     calc::time::set_clock,
     lane::Lane,
+    link::Link,
     panel::Panel,
     settings::{Settings, Store},
 };
@@ -39,6 +40,7 @@ struct Scene {
     name: &'static str,
     monthly: bool,
     yearly: bool,
+    range: bool,
     dark: bool,
     agent: &'static str,
     language: &'static str,
@@ -51,6 +53,7 @@ const fn scene(name: &'static str, size: (f32, f32), steps: &'static [Do]) -> Sc
         name,
         monthly: true,
         yearly: false,
+        range: false,
         dark: true,
         agent: "all",
         language: "zh-TW",
@@ -254,6 +257,7 @@ fn custom(text: &str) -> Scene {
                 "light" => made.dark = false,
                 "monthly" => made.monthly = true,
                 "yearly" => made.yearly = true,
+                "range" => made.range = true,
                 "zh-TW" | "zh-CN" | "en" | "ja" | "ko" => made.language = leak(part),
                 _ if part.starts_with(|c: char| c.is_ascii_digit()) => made.size = numbers(part),
                 _ => made.agent = leak(part),
@@ -291,6 +295,7 @@ fn main() {
             dark: scene.dark,
             monthly: scene.monthly,
             yearly: scene.yearly,
+            range: scene.range,
             language: Some(scene.language.into()),
             agent: scene.agent.into(),
             ..Settings::default()
@@ -316,6 +321,13 @@ fn main() {
             .unwrap();
         let any: AnyWindowHandle = window.into();
         let panel: Entity<Panel> = made.borrow_mut().take().unwrap();
+        // 用網址指定要看的報表，例如某個區間。
+        if let Some(link) = std::env::var("LINK")
+            .ok()
+            .and_then(|text| Link::parse(&text))
+        {
+            cx.update(|cx| panel.update(cx, |panel, cx| panel.open_link(&link, cx)));
+        }
         let started = Instant::now();
         if scene.name.starts_with("loading") {
             settle(any, 200, &mut cx);

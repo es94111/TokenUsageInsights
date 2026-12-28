@@ -96,7 +96,7 @@ impl Panel {
         let stats = if report.yearly {
             year_stats(report.summary, cx)
         } else {
-            month_stats(report.summary, cx)
+            month_stats(report, cx)
         };
         let stats = cards::stats(stats, room, window, cx);
         let mut parts = vec![stats.into_any_element()];
@@ -221,6 +221,11 @@ impl Panel {
                 .child(self.months.clone());
         }
         let sessions = format::number(report.summary.total_sessions as u64);
+        let (title, count) = if report.ranged {
+            (k::CHART_RANGE_TITLE, k::RANGE_SESSIONS_LABEL)
+        } else {
+            (k::CHART_MONTHLY_TITLE, k::MONTHLY_SESSIONS_LABEL)
+        };
         card(cx)
             .gap(px(16.0))
             .child(
@@ -228,14 +233,14 @@ impl Panel {
                     .h(px(33.0))
                     .justify_between()
                     .gap(px(16.0))
-                    .child(heading(t(k::CHART_MONTHLY_TITLE, cx), cx))
+                    .child(heading(t(title, cx), cx))
                     .child(
                         pill(cx)
                             .h(px(33.0))
                             .gap(px(8.0))
                             // 原版兩段文字的基線對齊。
                             .child(div().mt(px(2.0)).child(label(
-                                t(k::MONTHLY_SESSIONS_LABEL, cx),
+                                t(count, cx),
                                 11.52,
                                 ui::BOLD,
                                 colors.secondary,
@@ -369,6 +374,8 @@ impl Panel {
         let name = t(
             if report.yearly {
                 k::YEARLY_MONTHLY_SUMMARY_TITLE
+            } else if report.ranged {
+                k::RANGE_DAILY_SUMMARY_TITLE
             } else {
                 k::MONTHLY_DAILY_SUMMARY_TITLE
             },
@@ -570,28 +577,44 @@ fn year_stats(sum: &DaySummary, cx: &App) -> [Stat; 5] {
     ]
 }
 
-fn month_stats(sum: &DaySummary, cx: &App) -> [Stat; 5] {
+fn month_stats(report: &Overview, cx: &App) -> [Stat; 5] {
+    let sum = report.summary;
+    let [total, input, cache, output] = if report.ranged {
+        [
+            k::RANGE_TOKENS_LABEL,
+            k::RANGE_INPUT_LABEL,
+            k::RANGE_CACHE_INPUT_LABEL,
+            k::RANGE_OUTPUT_LABEL,
+        ]
+    } else {
+        [
+            k::MONTHLY_TOKENS_LABEL,
+            k::MONTHLY_INPUT_LABEL,
+            k::MONTHLY_CACHE_INPUT_LABEL,
+            k::MONTHLY_OUTPUT_LABEL,
+        ]
+    };
     [
         Stat::new(
             "card-total",
             "calendar",
-            t(k::MONTHLY_TOKENS_LABEL, cx),
+            t(total, cx),
             format::token(sum.total_tokens as f64),
         ),
         share(
-            ("card-input", "input", k::MONTHLY_INPUT_LABEL),
+            ("card-input", "input", input),
             sum.total_input_tokens,
             sum,
             cx,
         ),
         share(
-            ("card-cache", "cache", k::MONTHLY_CACHE_INPUT_LABEL),
+            ("card-cache", "cache", cache),
             sum.total_cache_read_tokens,
             sum,
             cx,
         ),
         share(
-            ("card-output", "output", k::MONTHLY_OUTPUT_LABEL),
+            ("card-output", "output", output),
             sum.total_output_tokens,
             sum,
             cx,

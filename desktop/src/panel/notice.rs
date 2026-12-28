@@ -33,7 +33,7 @@ impl Panel {
                     m::no_data_for_date(language, name, period),
                     k::NO_DATA_FOR_DATE_DESC,
                 ),
-                Period::Month(_) => (
+                Period::Month(_) | Period::Range(..) => (
                     m::no_data_for_month(language, name, period),
                     k::NO_DATA_FOR_MONTH_DESC,
                 ),

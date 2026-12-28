@@ -4,16 +4,16 @@ use super::{Click, GUTTER, Kind, Panel, SIDEBAR, popup::Which, scrollbar, spin};
 use crate::{
     agents,
     calc::{format, time},
-    i18n::{self, k, m, t},
+    i18n::{self, Key, k, m, t},
     report::{self, Body, Period, is_all},
     theme::{color, mix, palette},
     ui::{self, Hot, Label, Place, icon, label, logo, mono},
 };
 use gpui_kit::{
     AnyElement, App, BoxShadow, Context, Div, ElementId, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Transformation, Window, deferred, div, point, prelude::FluentBuilder as _,
-    px, radians,
+    ParentElement as _, Role, SharedString, Stateful, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Transformation, Window, base::ObservedElement, deferred, div, point,
+    prelude::FluentBuilder as _, px, radians,
 };
 use std::f32::consts::PI;
 use token_usage_insights::{
@@ -361,6 +361,7 @@ impl Panel {
                     Period::Day(_) => "period-daily",
                     Period::Month(_) => "period-monthly",
                     Period::Year(_) => "period-yearly",
+                    Period::Range(..) => "period-range",
                 };
             let hot = Hot::new(id, 0, window, cx);
             let name = t(name, cx);
@@ -389,7 +390,12 @@ impl Panel {
                     "period-yearly" => {
                         this.show_period(Period::Year(this.year.clone()), cx);
                     }
-                    _ => this.not_ready(cx),
+                    // 日期不正確時欄位會留著，這時回到本週。
+                    _ => {
+                        let (start, end) = this.range;
+                        let range = Period::range(start, end).unwrap_or(Period::week(0));
+                        this.show_period(range, cx);
+                    }
                 }))
                 .relative()
                 .flex_1()
@@ -533,12 +539,16 @@ impl Panel {
 
     /// 日期、月份或年份：選單、前後切換與重新整理。
     fn when_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let colors = palette(cx);
+        if self.wanted.period.is_range() {
+            return self.range_picker(window, cx);
+        }
         let (daily, yearly) = (self.wanted.period.is_day(), self.wanted.period.is_year());
         let locked = self.live.is_on();
         let (name, picker) = if daily {
             let name = t(k::SELECT_DATE, cx);
-            (name, self.date_box(locked, window, cx).into_any_element())
+            let day = self.wanted.period.text();
+            let field = self.date_box(Which::Date, name, day, locked, window, cx);
+            (name, field.into_any_element())
         } else {
             let (id, name, nothing) = if yearly {
                 ("year-select", k::SELECT_YEAR, k::NO_YEAR_LOGS)
@@ -558,35 +568,6 @@ impl Panel {
             let picker = select(id, shown, name, place, Box::new(open), window, cx);
             (name, picker.into_any_element())
         };
-        let accent = colors.is(color(0x00d2e0, 0.18), color(0x0284c7, 0.18));
-        let ground = colors.is(colors.surface_selected, color(0x0284c7, 0.08));
-        let raised = colors.is(colors.surface_hover, color(0x0284c7, 0.12));
-        let button = |id, name: &'static str, window: &mut Window, cx: &mut App| {
-            let hot = Hot::new(id, 180, window, cx);
-            let lit = if locked { 0.0 } else { hot.t };
-            let tint = mix(colors.text, colors.accent, lit);
-            let face = if locked {
-                hot.watch(div()).opacity(0.5)
-            } else {
-                hot.bind(div())
-            };
-            let face = face
-                .role(Role::Button)
-                .aria_label(name)
-                .relative()
-                .top(px(if locked { 0.0 } else { -hot.lift() }))
-                .h(px(40.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(8.0))
-                .border_1()
-                .border_color(mix(accent, colors.accent, lit))
-                .bg(mix(ground, raised, lit))
-                .active(|style| style.top(px(0.0)))
-                .children(hot.outer_ring(8.0, cx));
-            (face, tint)
-        };
         let names = if daily {
             [k::PREV_DAY_BTN, k::TODAY_BTN, k::NEXT_DAY_BTN]
         } else if yearly {
@@ -594,20 +575,89 @@ impl Panel {
         } else {
             [k::PREV_MONTH_BTN, k::THIS_MONTH_BTN, k::NEXT_MONTH_BTN]
         };
+        ui::column()
+            .gap(px(if daily { 9.0 } else { 12.0 }))
+            .child(title(name, cx))
+            .child(
+                ui::column()
+                    .gap(px(7.0))
+                    .child(picker)
+                    .child(self.steps(names, locked, window, cx)),
+            )
+            .when(daily, |column| column.child(self.live_box(window, cx)))
+    }
+
+    /// 自訂區間：兩個日期、四個常用的範圍，以及整段平移。
+    fn range_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let colors = palette(cx);
+        let mut fields = Vec::new();
+        for (kind, name, day) in [
+            (Which::Start, k::RANGE_START_LABEL, self.range.0),
+            (Which::End, k::RANGE_END_LABEL, self.range.1),
+        ] {
+            let name = t(name, cx);
+            let field = self.date_box(kind, name, Some(day.to_string()), false, window, cx);
+            fields.push(
+                ui::column()
+                    .gap(px(6.0))
+                    .child(label(name, 12.0, ui::REGULAR, colors.secondary).height(17.0))
+                    .child(field),
+            );
+        }
+        let mut choices = Vec::new();
+        for (id, name, period) in [
+            ("this-week", k::RANGE_THIS_WEEK_BTN, Period::week(0)),
+            ("last-week", k::RANGE_LAST_WEEK_BTN, Period::week(-1)),
+            ("last-2w", k::RANGE_LAST_2W_BTN, Period::weeks(2)),
+            ("last-4w", k::RANGE_LAST_4W_BTN, Period::weeks(4)),
+        ] {
+            let name = t(name, cx);
+            let (face, tint) = side_button(id, name, false, window, cx);
+            choices.push(
+                face.w(px((INNER - 6.0) / 2.0))
+                    .h(px(36.0))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.show_period(period.clone(), cx);
+                    }))
+                    .child(label(name, 12.5, ui::SEMIBOLD, tint).cut()),
+            );
+        }
+        let names = [k::RANGE_PREV_BTN, k::RANGE_APPLY_BTN, k::RANGE_NEXT_BTN];
+        ui::column()
+            .gap(px(12.0))
+            .child(title(t(k::SELECT_RANGE, cx), cx))
+            .child(
+                ui::column()
+                    .gap(px(7.0))
+                    .children(fields)
+                    .child(ui::row().flex_wrap().gap(px(6.0)).children(choices))
+                    .child(self.steps(names, false, window, cx)),
+            )
+    }
+
+    /// 前後切換、中間的按鈕與重新整理。
+    fn steps(
+        &self,
+        names: [Key; 3],
+        locked: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let colors = palette(cx);
         let names = names.map(|name| t(name, cx));
-        let (older, tint) = button("older", names[0], window, cx);
+        let (older, tint) = side_button("older", names[0], locked, window, cx);
         let older = older
             .flex_1()
             .tooltip(ui::hint(names[0].into()))
             .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx)))
             .child(icon("chevron-left", 16.8, tint));
-        let (now, tint) = button("now", names[1], window, cx);
+        let (now, tint) = side_button("now", names[1], locked, window, cx);
         // 原版是 1 : 2 : 1，但各自先扣掉 7 的內距。
         let now = now
             .w(px(89.5))
             .on_click(cx.listener(|this, _, _, cx| this.show_now(cx)))
             .child(label(names[1], 12.5, ui::SEMIBOLD, tint));
-        let (newer, tint) = button("newer", names[2], window, cx);
+        let (newer, tint) = side_button("newer", names[2], locked, window, cx);
         let newer = newer
             .flex_1()
             .tooltip(ui::hint(names[2].into()))
@@ -641,22 +691,14 @@ impl Panel {
                 glyph
             })
             .children(hot.outer_ring(8.0, cx));
-        ui::column()
-            .gap(px(if daily { 9.0 } else { 12.0 }))
-            .child(title(name, cx))
-            .child(
-                ui::column().gap(px(7.0)).child(picker).child(
-                    div()
-                        .flex()
-                        .w(px(INNER))
-                        .gap(px(6.0))
-                        .child(older)
-                        .child(now)
-                        .child(newer)
-                        .child(reload),
-                ),
-            )
-            .when(daily, |column| column.child(self.live_box(window, cx)))
+        div()
+            .flex()
+            .w(px(INNER))
+            .gap(px(6.0))
+            .child(older)
+            .child(now)
+            .child(newer)
+            .child(reload)
     }
 
     fn show_now(&mut self, cx: &mut Context<Self>) {
@@ -668,6 +710,12 @@ impl Panel {
             Period::Day(_) => (k::TODAY_BTN, Period::Day(Some(time::today()))),
             Period::Month(_) => (k::THIS_MONTH_BTN, Period::Month(Some(report::this_month()))),
             Period::Year(_) => (k::THIS_YEAR_BTN, Period::Year(Some(report::this_year()))),
+            // 中間的按鈕是「套用區間」。
+            Period::Range(..) => {
+                let (start, end) = self.range;
+                self.set_range(start, end, cx);
+                return;
+            }
         };
         let text = format!("{} {}", t(name, cx), period.text().unwrap_or_default());
         self.show_period(period, cx);
@@ -676,13 +724,20 @@ impl Panel {
 
     fn date_box(
         &self,
+        kind: Which,
+        name: &'static str,
+        day: Option<String>,
         locked: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        let hot = Hot::new("date-select", 180, window, cx);
-        let day = self.wanted.period.text();
+        let id = match kind {
+            Which::Start => "range-start",
+            Which::End => "range-end",
+            _ => "date-select",
+        };
+        let hot = Hot::new(id, 180, window, cx);
         let shown = day.map_or_else(|| "----/--/--".into(), |day| day.replace('-', "/"));
         let lit = if locked { 0.0 } else { hot.t };
         let edge = if hot.focused && !locked {
@@ -694,10 +749,10 @@ impl Panel {
             hot.watch(ui::row()).opacity(0.6)
         } else {
             hot.bind(ui::row())
-                .on_click(cx.listener(|this, _, window, cx| this.open(Which::Date, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| this.open(kind, window, cx)))
         };
         face.role(Role::ComboBox)
-            .aria_label(format!("{}: {shown}", t(k::SELECT_DATE, cx)))
+            .aria_label(format!("{name}: {shown}"))
             .relative()
             .w(px(INNER))
             .h(px(40.0))
@@ -715,9 +770,47 @@ impl Panel {
                 let tint = colors.text.alpha(0.7 + 0.3 * lit);
                 field.child(icon("calendar", 14.0, tint))
             })
-            .child(ui::remember(self.boxes[Which::Date as usize].clone()))
+            .child(ui::remember(self.boxes[kind as usize].clone()))
             .children(hot.outer_ring(8.0, cx))
     }
+}
+
+/// 側欄的按鈕與上面文字的顏色。
+fn side_button(
+    id: &'static str,
+    name: &'static str,
+    locked: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> (ObservedElement<Stateful<Div>>, gpui_kit::Hsla) {
+    let colors = palette(cx);
+    let accent = colors.is(color(0x00d2e0, 0.18), color(0x0284c7, 0.18));
+    let ground = colors.is(colors.surface_selected, color(0x0284c7, 0.08));
+    let raised = colors.is(colors.surface_hover, color(0x0284c7, 0.12));
+    let hot = Hot::new(id, 180, window, cx);
+    let lit = if locked { 0.0 } else { hot.t };
+    let tint = mix(colors.text, colors.accent, lit);
+    let face = if locked {
+        hot.watch(div()).opacity(0.5)
+    } else {
+        hot.bind(div())
+    };
+    let face = face
+        .role(Role::Button)
+        .aria_label(name)
+        .relative()
+        .top(px(if locked { 0.0 } else { -hot.lift() }))
+        .h(px(40.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(mix(accent, colors.accent, lit))
+        .bg(mix(ground, raised, lit))
+        .active(|style| style.top(px(0.0)))
+        .children(hot.outer_ring(8.0, cx));
+    (face, tint)
 }
 
 /// 太久沒收到某一台的資料時要標示，否則舊數字看起來和最新的一樣。

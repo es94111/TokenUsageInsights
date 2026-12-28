@@ -602,3 +602,67 @@ async fn the_whole_menu_can_be_reached_in_a_short_window(cx: &mut TestAppContext
     assert!(shown.0.bottom() <= px(600.0), "{shown:?}");
     assert!(shown.1.bottom() <= shown.0.bottom(), "{shown:?}");
 }
+
+/// 區間沿用月報的內容，日期可以平移、選常用範圍，也會記得。
+#[gpui_kit::test]
+async fn a_range_adds_up_its_days_and_moves_as_a_whole(cx: &mut TestAppContext) {
+    set_clock(|| "2026-12-02T03:00:00Z".parse().unwrap());
+    let database = Database::new("range");
+    let store = || Store(Some(database.0.with_extension("json")));
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
+    // 2026-12-02 是週三，本週從 11-30 開始。
+    click(window, "period-range", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11-30~2026-12-06");
+    assert!(label(window, "card-total", cx).contains("800k"));
+    assert!(label(window, "card-total", cx).contains("Range"));
+    assert!(store().load().range && !store().load().monthly);
+
+    click(window, "last-2w", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11-19~2026-12-02");
+    assert!(label(window, "card-total", cx).contains("900k"));
+    assert_eq!(
+        row(window, ("day", 2), cx).unwrap(),
+        "2026-11-20 · 100k · $0.50"
+    );
+    press(window, "secondary-[", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11-05~2026-11-18");
+    assert!(label(window, "notice", cx).contains("2026-11-05~2026-11-18"));
+
+    // 展開模型後可以開啟某一天，再切回來仍是同一個區間。
+    click(window, "last-4w", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    click_row(window, ("day", 0), cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-12-02");
+    click(window, "period-range", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11-05~2026-12-02");
+}
+
+/// 日期不正確時說明原因，畫面與欄位都留著。
+#[gpui_kit::test]
+async fn a_wrong_range_is_explained_and_can_be_corrected(cx: &mut TestAppContext) {
+    set_clock(|| "2026-12-02T03:00:00Z".parse().unwrap());
+    let database = Database::new("wrong-range");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
+    click(window, "period-range", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    let day = |text: &str| token_panel::calc::time::date(text).unwrap();
+    view.update(cx, |view, cx| {
+        view.set_range(day("2026-12-09"), day("2026-12-06"), cx)
+    });
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11-30~2026-12-06");
+    assert!(label(window, "range-start", cx).contains("2026/12/09"));
+    assert!(row(window, ("toast-box", 1), cx).unwrap().contains("366"));
+    view.update(cx, |view, cx| {
+        view.set_range(day("2026-12-01"), day("2026-12-06"), cx)
+    });
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-12-01~2026-12-06");
+}

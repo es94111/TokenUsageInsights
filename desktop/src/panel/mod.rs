@@ -30,6 +30,7 @@ use crate::{
     theme::{self, palette},
     ui::{self, icon, label, mono, quart},
 };
+use chrono::NaiveDate;
 use gpui_kit::{
     App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
@@ -132,6 +133,8 @@ pub struct Panel {
     /// 上次看的月份與年份，切回來時沿用。
     month: Option<String>,
     year: Option<String>,
+    /// 區間欄位目前的日期；不正確時還沒有套用。
+    range: (NaiveDate, NaiveDate),
     /// 視窗很窄時，側欄有沒有打開。
     drawer: bool,
     /// 側欄是否收合。
@@ -175,7 +178,9 @@ impl Panel {
         focus.focus(window, cx);
         let settings = store.load();
         let open = Self::opener(cx);
-        let period = if settings.yearly {
+        let period = if settings.range {
+            Period::week(0)
+        } else if settings.yearly {
             Period::Year(None)
         } else if settings.monthly {
             Period::Month(None)
@@ -183,6 +188,10 @@ impl Panel {
             Period::Day(Some(time::today()))
         } else {
             Period::Day(None)
+        };
+        let range = match Period::week(0) {
+            Period::Range(start, end) => (start, end),
+            _ => (time::today(), time::today()),
         };
         let day = daily::Day::new(&lane, &settings, window, cx);
         let live = settings.live && period.is_day();
@@ -206,6 +215,7 @@ impl Panel {
             asked: false,
             month: None,
             year: None,
+            range,
             drawer: false,
             collapsed,
             stacked: None,
@@ -283,13 +293,10 @@ impl Panel {
             Period::Day(_) => Tab::Day,
             Period::Month(_) => Tab::Month,
             Period::Year(_) => Tab::Year,
+            Period::Range(..) => Tab::Range,
         };
         let tab = link.tab.unwrap_or(now);
-        if tab == Tab::Range {
-            self.not_ready(cx);
-            return;
-        }
-        let period = if tab == now && link.date.is_none() {
+        let period = if tab == now && link.date.is_none() && link.range.is_none() {
             self.wanted.period.clone()
         } else {
             link.period(tab)
@@ -321,8 +328,13 @@ impl Panel {
                 Period::Day(_) => Tab::Day,
                 Period::Month(_) => Tab::Month,
                 Period::Year(_) => Tab::Year,
+                Period::Range(..) => Tab::Range,
             }),
-            date: query.period.text(),
+            date: query.period.text().filter(|_| !query.period.is_range()),
+            range: match query.period {
+                Period::Range(start, end) => Some((start, end)),
+                _ => None,
+            },
             device: (query.device != DeviceScope::All).then(|| query.device.clone()),
             folder: self.day.folder().filter(|_| is_day),
             trend: is_day.then_some(self.settings.trend),
@@ -403,6 +415,7 @@ impl Panel {
                     agent: page.query.agent.clone(),
                     monthly: matches!(period, Period::Month(_)),
                     yearly: period.is_year(),
+                    range: period.is_range(),
                     ..self.settings.clone()
                 };
                 if self.settings != settings {
@@ -422,6 +435,7 @@ impl Panel {
                     Period::Day(_) => {}
                     Period::Month(month) => self.month = month.clone(),
                     Period::Year(year) => self.year = year.clone(),
+                    Period::Range(start, end) => self.range = (*start, *end),
                 }
                 self.page = Some(page);
                 if !gone && std::mem::take(&mut self.asked) {
@@ -429,6 +443,7 @@ impl Panel {
                         Period::Day(_) => k::RELOAD_SUCCESS,
                         Period::Month(_) => k::MONTHLY_RELOAD_SUCCESS,
                         Period::Year(_) => k::YEARLY_RELOAD_SUCCESS,
+                        Period::Range(..) => k::RANGE_RELOAD_SUCCESS,
                     };
                     self.notify(Kind::Done, t(done, cx), cx);
                 }
@@ -485,6 +500,16 @@ impl Panel {
             Period::Day(_) => k::LOAD_FAILED,
             Period::Month(_) => k::MONTHLY_LOAD_FAILED,
             Period::Year(_) => k::YEARLY_LOAD_FAILED,
+            Period::Range(..) => k::RANGE_LOAD_FAILED,
+        }
+    }
+
+    /// 改了區間的日期。不正確時留著欄位的內容，讓使用者接著改另一個。
+    pub fn set_range(&mut self, start: NaiveDate, end: NaiveDate, cx: &mut Context<Self>) {
+        self.range = (start, end);
+        match Period::range(start, end) {
+            Some(range) => self.show_period(range, cx),
+            None => self.notify(Kind::Error, t(k::RANGE_INVALID, cx), cx),
         }
     }
 

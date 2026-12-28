@@ -2,6 +2,7 @@
 //! `http://localhost:3003/?agent=claude&tab=daily&date=2026-12-23&dir=~/work&chart=trend`
 
 use crate::{agents, calc::time, report::Period};
+use chrono::NaiveDate;
 use token_usage_insights::{
     handlers::normalize_assistant_name,
     sync::{DeviceScope, device},
@@ -22,6 +23,8 @@ pub struct Link {
     pub folder: Option<String>,
     /// 日報顯示會話趨勢，否則是 K 線。
     pub trend: Option<bool>,
+    /// 區間報表的開始與結束。
+    pub range: Option<(NaiveDate, NaiveDate)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -45,6 +48,7 @@ impl Link {
         }
         let query = query.split('#').next().unwrap_or(query);
         let mut link = Self::default();
+        let (mut start, mut end) = (None, None);
         for (key, value) in form_urlencoded::parse(query.as_bytes()) {
             let value = value.trim();
             match &*key {
@@ -67,6 +71,8 @@ impl Link {
                     let own = device::load().ok().flatten().map(|own| own.id);
                     link.device = DeviceScope::parse(Some(value), own.as_deref()).ok();
                 }
+                "start" => start = time::date(value),
+                "end" => end = time::date(value),
                 "dir" => link.folder = (!value.is_empty()).then(|| value.to_string()),
                 "chart" => {
                     link.trend = match value {
@@ -78,6 +84,7 @@ impl Link {
                 _ => {}
             }
         }
+        link.range = start.zip(end);
         (link != Self::default()).then_some(link)
     }
 
@@ -88,7 +95,11 @@ impl Link {
         match tab {
             Tab::Month => Period::Month(part(7)),
             Tab::Year => Period::Year(part(4)),
-            Tab::Day | Tab::Range => Period::Day(date.and_then(time::date)),
+            Tab::Day => Period::Day(date.and_then(time::date)),
+            // 沒有寫明或不正確時看本週，和網頁相同。
+            Tab::Range => (self.range)
+                .and_then(|(start, end)| Period::range(start, end))
+                .unwrap_or(Period::week(0)),
         }
     }
 
@@ -115,6 +126,12 @@ impl Link {
         });
         add("device", device);
         add("date", self.date.as_deref());
+        let range = self.range;
+        let range = range.map(|(start, end)| (start.to_string(), end.to_string()));
+        if let Some((start, end)) = &range {
+            add("start", Some(start));
+            add("end", Some(end));
+        }
         add("dir", self.folder.as_deref());
         let chart = self
             .trend
@@ -173,6 +190,10 @@ mod tests {
         ] {
             assert_eq!(link.period(tab).text().as_deref(), Some(text));
         }
+        let range = Link::parse("?tab=range&start=2026-12-14&end=2026-12-23").unwrap();
+        let ten = range.period(Tab::Range);
+        assert_eq!(ten.text().unwrap(), "2026-12-14~2026-12-23");
+        assert_eq!(Link::parse(&range.url()), Some(range));
         // 月報的網址沒有日期，改看日報時就看最新的一天。
         let month = Link::parse("?date=2026-12").unwrap();
         assert_eq!(month.period(Tab::Day), Period::Day(None));

@@ -26,7 +26,12 @@ pub enum Period {
     Day(Option<NaiveDate>),
     Month(Option<String>),
     Year(Option<String>),
+    /// 開始與結束的 UTC 日期，都包含在內。
+    Range(NaiveDate, NaiveDate),
 }
+
+/// 區間最長的天數，和網頁相同。
+const LONGEST: i64 = 366;
 
 impl Period {
     pub fn is_day(&self) -> bool {
@@ -37,15 +42,43 @@ impl Period {
         matches!(self, Self::Year(_))
     }
 
-    /// `2026-12-23`、`2026-12` 或 `2026`；還不知道是哪一天時沒有。
+    /// 開始晚於結束，或超過 366 天時沒有。
+    pub fn range(start: NaiveDate, end: NaiveDate) -> Option<Self> {
+        let days = (end - start).num_days();
+        (0..LONGEST)
+            .contains(&days)
+            .then_some(Self::Range(start, end))
+    }
+
+    /// 本週是 0，上週是 -1；週一開始，週日結束。
+    pub fn week(offset: i32) -> Self {
+        let today = time::today();
+        let monday = -(today.weekday().num_days_from_monday() as i32) + offset * 7;
+        let day = |by| time::shift(today, by).unwrap_or(today);
+        Self::Range(day(monday), day(monday + 6))
+    }
+
+    /// 最近幾週，今天是最後一天。
+    pub fn weeks(count: i32) -> Self {
+        let today = time::today();
+        let start = time::shift(today, 1 - count * 7).unwrap_or(today);
+        Self::Range(start, today)
+    }
+
+    pub fn is_range(&self) -> bool {
+        matches!(self, Self::Range(..))
+    }
+
+    /// `2026-12-23`、`2026-12`、`2026` 或 `2026-12-14~2026-12-23`；還不知道是哪一天時沒有。
     pub fn text(&self) -> Option<String> {
         match self {
             Self::Day(day) => day.map(|day| day.to_string()),
             Self::Month(text) | Self::Year(text) => text.clone(),
+            Self::Range(start, end) => Some(format!("{start}~{end}")),
         }
     }
 
-    /// 往前或往後幾天、幾個月或幾年。
+    /// 往前或往後幾天、幾個月或幾年。區間依自己的天數整段移動。
     pub fn shift(&self, by: i32) -> Option<Self> {
         match self {
             Self::Day(day) => time::shift((*day)?, by).map(|day| Self::Day(Some(day))),
@@ -57,6 +90,11 @@ impl Period {
                 (1..=9999)
                     .contains(&year)
                     .then(|| Self::Year(Some(format!("{year:04}"))))
+            }
+            Self::Range(start, end) => {
+                let days = i32::try_from((*end - *start).num_days()).ok()? + 1;
+                let day = |day| time::shift(day, by * days);
+                Some(Self::Range(day(*start)?, day(*end)?))
             }
         }
     }
@@ -141,6 +179,8 @@ impl<'a> From<&'a YearlyMonthlyBreakdown> for Part<'a> {
 /// 月報與年報共同的內容，兩者的版面幾乎相同。
 pub struct Overview<'a> {
     pub yearly: bool,
+    /// 自訂區間，內容和月報相同，只有文字不同。
+    pub ranged: bool,
     pub summary: &'a DaySummary,
     pub parts: Vec<Part<'a>>,
     pub projects: &'a [MonthlyProjectSummary],
@@ -174,6 +214,7 @@ impl Page {
             Body::Day(_) => return None,
             Body::Month(report) => Overview {
                 yearly: false,
+                ranged: self.query.period.is_range(),
                 summary: &report.summary,
                 parts: report.daily_breakdown.iter().map(Part::from).collect(),
                 projects: &report.projects,
@@ -182,6 +223,7 @@ impl Page {
             },
             Body::Year(report) => Overview {
                 yearly: true,
+                ranged: false,
                 summary: &report.summary,
                 parts: report.monthly_breakdown.iter().map(Part::from).collect(),
                 projects: &report.projects,
@@ -226,6 +268,12 @@ pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
                 None => None,
             };
             (known, Period::Year(year), report.map(Body::Year))
+        }
+        Period::Range(start, end) => {
+            let known = reports::dates(conn, agent, device)?;
+            let (from, to) = (start.to_string(), end.to_string());
+            let report = reports::range(conn, &from, &to, agent, device)?;
+            (known, query.period.clone(), report.map(Body::Month))
         }
     };
     Ok(Page {
@@ -304,5 +352,24 @@ mod tests {
         assert_eq!(year("2026").shift(-1), Some(year("2025")));
         assert_eq!(year("9999").shift(1), None);
         assert_eq!(year("soon").shift(1), None);
+    }
+
+    #[test]
+    fn ranges_move_by_their_own_length() {
+        let day = |text| time::date(text).unwrap();
+        let range = |start, end| Period::range(day(start), day(end));
+        let ten = range("2026-12-14", "2026-12-23").unwrap();
+        assert_eq!(ten.shift(-1), range("2026-12-04", "2026-12-13"));
+        assert_eq!(ten.shift(1), range("2026-12-24", "2027-01-02"));
+        assert_eq!(ten.text().unwrap(), "2026-12-14~2026-12-23");
+        // 最長 366 天，開始不可以晚於結束。
+        assert!(range("2026-01-01", "2027-01-01").is_some());
+        assert_eq!(range("2026-01-01", "2027-01-02"), None);
+        assert_eq!(range("2026-01-02", "2026-01-01"), None);
+        // 2026-12-27 是週日，仍屬於 12-21 開始的那一週。
+        time::set_clock(|| "2026-12-27T23:00:00Z".parse().unwrap());
+        assert_eq!(Some(Period::week(0)), range("2026-12-21", "2026-12-27"));
+        assert_eq!(Some(Period::week(-1)), range("2026-12-14", "2026-12-20"));
+        assert_eq!(Some(Period::weeks(2)), range("2026-12-14", "2026-12-27"));
     }
 }
