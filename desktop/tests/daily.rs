@@ -240,6 +240,15 @@ impl<'a> Test<'a> {
         self.label("period").unwrap()
     }
 
+    fn height(&mut self, id: impl Into<gpui_kit::ElementId>) -> f32 {
+        let id = id.into();
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            f32::from(window.find(id).bounds().size.height)
+        })
+    }
+
     fn top(&mut self, id: impl Into<gpui_kit::ElementId>) -> f32 {
         let id = id.into();
         self.update(|window, cx| {
@@ -1109,4 +1118,36 @@ async fn searching_says_when_the_index_is_not_finished(cx: &mut TestAppContext) 
     test.click("finder-retry");
     test.search_ready();
     assert_eq!(test.label("finder-retry"), None);
+}
+
+/// 費用標準：搜尋、展開改價紀錄，以及 Esc 與焦點。
+#[gpui_kit::test]
+async fn the_price_list_can_be_searched_and_opened(cx: &mut TestAppContext) {
+    let database = Database::new("prices");
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    test.click("more");
+    for key in ["end", "up", "up", "enter"] {
+        test.press(key);
+    }
+    assert_eq!(
+        test.label("sheet-title").as_deref(),
+        Some("AI Model Pricing Rates")
+    );
+    test.until(|test| test.label(("price-row", 0usize)).is_some());
+    test.update(|window, cx| window.input("OPUS 5.6", cx));
+    let row = test.label(("price-row", 0usize)).unwrap();
+    assert!(row.starts_with("claude-opus-5-6"), "{row}");
+    let before = test.height(("price-row", 0usize));
+    test.click(("price-more", 0usize));
+    assert!(test.height(("price-row", 0usize)) > before + 30.0);
+    // 後面的報表不受影響。
+    let period = test.period();
+    test.press("secondary-[");
+    assert_eq!(test.period(), period);
+    // 第一次 Esc 清除搜尋，第二次關閉。
+    test.click("prices-search");
+    test.press("escape");
+    assert!(test.label(("price-row", 5usize)).is_some());
+    test.press("escape");
+    assert_eq!(test.label("sheet-title"), None);
 }

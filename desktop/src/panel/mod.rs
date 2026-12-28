@@ -10,9 +10,11 @@ mod models;
 mod monthly;
 mod notice;
 pub mod popup;
+mod prices;
 pub mod search;
 mod sessions;
 mod share;
+pub mod sheet;
 mod sidebar;
 mod table;
 
@@ -50,7 +52,7 @@ use gpui_kit::{
 };
 use popup::Popup;
 use std::{mem::discriminant, rc::Rc, sync::Arc, time::Duration};
-use token_usage_insights::{prices, reader::Connection, sync::DeviceScope};
+use token_usage_insights::{prices::feed, reader::Connection, sync::DeviceScope};
 
 actions!(
     panel,
@@ -156,6 +158,8 @@ pub struct Panel {
     /// 讀記錄檔可能很慢，所以有自己的執行緒。
     chats: Lane,
     finder: search::Finder,
+    /// 開著的對話框。
+    sheet: Option<sheet::Sheet>,
     toasts: Vec<Toast>,
     toast_count: usize,
     scroll: ScrollHandle,
@@ -239,6 +243,7 @@ impl Panel {
             chat: None,
             chats,
             finder,
+            sheet: None,
             toasts: Vec::new(),
             toast_count: 0,
             scroll: ScrollHandle::new(),
@@ -253,6 +258,9 @@ impl Panel {
                     this.rebuild_day_chart(cx);
                     this.relabel_chat();
                     this.finder.relabel();
+                    if let Some(sheet) = &this.sheet {
+                        sheet.relabel();
+                    }
                     cx.notify();
                 }),
                 // 剛按過的按鈕消失或停用時，快捷鍵仍要有反應。
@@ -260,7 +268,9 @@ impl Panel {
                 cx.on_focus_lost(window, |this, window, cx| {
                     let chat = this.chat.as_ref().map(|chat| chat.focus());
                     let finder = this.finder.open.then(|| this.finder.input_focus(cx));
-                    let next = finder.or(chat).unwrap_or(this.focus.clone());
+                    let sheet = this.sheet.as_ref().map(sheet::Sheet::focus);
+                    let next = finder.or(chat).or(sheet);
+                    let next = next.unwrap_or(this.focus.clone());
                     next.focus(window, cx);
                 }),
             ],
@@ -416,7 +426,7 @@ impl Panel {
         let (load, wanted) = (self.load.clone(), self.wanted.clone());
         let pending = self.lane.read(move |conn| {
             // 自動刷新與手動重新整理也要用看板最新下載的價格。
-            prices::feed::reload();
+            feed::reload();
             load(conn, &wanted)
         });
         self.query = Some(cx.spawn(async move |this, cx| {
@@ -611,7 +621,8 @@ impl Panel {
     fn scroll_page(&self, to: impl Fn(f32, f32) -> f32, window: &Window, cx: &mut Context<Self>) {
         let search = self.day.search.read(cx).presentation();
         let typing = search.focus_handle().is_focused(window);
-        let covered = self.popup.is_some() || self.chat.is_some() || self.finder.open;
+        let covered =
+            self.popup.is_some() || self.chat.is_some() || self.sheet.is_some() || self.finder.open;
         if covered || typing {
             cx.propagate();
             return;
@@ -1058,6 +1069,7 @@ impl Render for Panel {
             .children(self.popups(window, cx))
             .children(self.chat_drawer(window, cx))
             .children(self.search_dialog(window, cx))
+            .children(self.sheet_layer(window, cx))
             // 通知要在抽屜上面才看得到。
             .child(deferred(self.toast_list(window, cx)).with_priority(6));
 

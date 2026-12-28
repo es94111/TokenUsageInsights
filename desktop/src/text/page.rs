@@ -19,6 +19,7 @@ pub const BODY: Style = Style {
     size: 15.0,
     height: 24.0,
     keep: false,
+    code: flow::CODE,
 };
 const HEADING: Style = Style {
     height: 20.25,
@@ -29,11 +30,13 @@ pub const CODE: Style = Style {
     // Chrome 的版面以 1/64 為單位。
     height: 19.1875,
     keep: true,
+    code: flow::CODE,
 };
 const CELL: Style = Style {
     size: 14.0,
     height: 17.5,
     keep: false,
+    code: flow::CODE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]

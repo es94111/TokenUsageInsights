@@ -216,7 +216,16 @@ pub(crate) fn search_user_prompts(
     })
 }
 
-pub(crate) const SEARCH_INDEX_VERSION: i64 = 1;
+/// 讀取記錄檔的規則改變時加一，看板會重建那個工具的索引。
+///
+/// 舊版看板會改回舊的版本與內容，之後新版又會重建，所以不可以只重建一次。
+fn index_version(assistant: &str) -> i64 {
+    match assistant {
+        // 第 2 版：沒有文字的回覆也占一個位置。
+        "pi" | "omp" | "grok" | "mcode" => 2,
+        _ => 1,
+    }
+}
 const MAX_PROMPT_CHARS: usize = 32_768;
 const MAX_REPLY_CHARS: usize = 32_768;
 const MAX_TOOL_REQUEST_CHARS: usize = 16_384;
@@ -706,7 +715,7 @@ pub fn sync_search_index_with_cancel(
         let file_path_str = paths.join("\n");
 
         if let Some(existing) = existing_map.get(&session_key) {
-            if existing.index_version == SEARCH_INDEX_VERSION
+            if existing.index_version == index_version(&session.assistant_type)
                 && existing.file_path == file_path_str
                 && existing.file_size == file_size
                 && existing.file_mtime == file_mtime
@@ -811,7 +820,7 @@ pub fn sync_search_index_with_cancel(
                 file_path_str,
                 file_size,
                 file_mtime,
-                SEARCH_INDEX_VERSION,
+                index_version(&session.assistant_type),
             ],
         )
         .map_err(|e| format!("更新搜尋檔案索引狀態失敗: {e}"))?;

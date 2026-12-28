@@ -1614,15 +1614,6 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("建立全域搜尋索引表失敗: {error}"))?;
 
-    // 以前略過沒有文字的回覆，之後每一則的位置都會差一點。只重建受影響的工具。
-    run_once(conn, "search_positions_v1", |conn| {
-        conn.execute(
-            "UPDATE search_indexed_files SET index_version = 0
-             WHERE assistant_type IN ('pi', 'omp', 'grok', 'mcode')",
-            [],
-        )
-    })?;
-
     track_usage_changes(conn)
 }
 

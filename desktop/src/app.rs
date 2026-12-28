@@ -2,7 +2,7 @@
 
 use crate::{
     assets, chart, i18n, panel,
-    panel::{chat, popup, search},
+    panel::{chat, popup, search, sheet},
     settings::Settings,
     theme,
 };
@@ -25,6 +25,7 @@ pub fn init(settings: &Settings, cx: &mut App) {
     let (page, list) = (Some(panel::CONTEXT), Some(popup::CONTEXT));
     // 搜尋框裡的按鍵屬於文字。
     let talk = Some("Chat && !Input");
+    let (dialog, field) = (Some("Sheet && !Input"), Some("Sheet > Input"));
     let (find, words) = (Some(search::CONTEXT), Some("Finder > Input"));
     let keys = [
         bind("secondary-q", Quit, None, cx),
@@ -70,6 +71,19 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("up", search::Previous, words, cx),
         bind("down", search::Next, words, cx),
         bind("escape", search::Close, find, cx),
+        bind("escape", sheet::Close, dialog, cx),
+        bind("secondary-c", sheet::Copy, dialog, cx),
+        bind("up", sheet::LineUp, dialog, cx),
+        bind("down", sheet::LineDown, dialog, cx),
+        bind("pageup", sheet::PageUp, dialog, cx),
+        bind("pagedown", sheet::PageDown, dialog, cx),
+        bind("home", sheet::Top, dialog, cx),
+        bind("end", sheet::Bottom, dialog, cx),
+        // 游標在搜尋框裡時，上下鍵也是捲動清單。
+        bind("up", sheet::LineUp, field, cx),
+        bind("down", sheet::LineDown, field, cx),
+        bind("pageup", sheet::PageUp, field, cx),
+        bind("pagedown", sheet::PageDown, field, cx),
         bind("escape", popup::Close, Some(popup::DATES), cx),
         bind("tab", popup::Close, Some(popup::DATES), cx),
         bind("shift-tab", popup::Close, Some(popup::DATES), cx),

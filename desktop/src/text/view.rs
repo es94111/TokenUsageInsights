@@ -75,6 +75,14 @@ impl Selection {
 #[derive(Clone, Copy)]
 pub struct Ink {
     pub text: Hsla,
+    /// 行內程式碼與粗體。
+    pub strong: Hsla,
+}
+
+impl Ink {
+    pub fn new(text: Hsla) -> Self {
+        Self { text, strong: text }
+    }
 }
 
 pub type OpenLink = Rc<dyn Fn(&str, &mut Window, &mut App)>;
@@ -339,12 +347,12 @@ impl View {
         let colors = palette(cx);
         let (above, below) = flow::edges(piece.size);
         let (pad, ends, ground, radius) = if piece.look.code {
-            (flow::pad(piece.look), 2.0, colors.surface_2, 4.0)
+            (piece.pad, 2.0, colors.surface_2, 4.0)
         } else if piece.look.marked {
             let ground = colors.is(color(0x4a4230, 1.0), color(0xe4cfc0, 1.0));
             (1.5, 0.0, ground, 4.0)
         } else if piece.look.found {
-            (flow::pad(piece.look), 0.0, colors.gold.alpha(0.32), 4.0)
+            (piece.pad, 0.0, colors.gold.alpha(0.32), 4.0)
         } else {
             return;
         };
@@ -368,7 +376,11 @@ impl View {
 
     fn paint_piece(&self, piece: &Piece, top: Point<Pixels>, window: &mut Window, cx: &mut App) {
         let base = top + point(px(piece.x), px(piece.baseline));
-        let ink = self.ink.text;
+        let ink = if piece.look.code || piece.look.bold {
+            self.ink.strong
+        } else {
+            self.ink.text
+        };
         if piece.look.italic {
             self.paint_slanted(piece, base, window, cx);
         } else {

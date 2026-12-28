@@ -9,7 +9,7 @@ use crate::{
     i18n::{self, Key, Lang, k, m, t},
     lane::Lane,
     text::{
-        flow::{Inline, Look, Style},
+        flow::{self, Inline, Look, Style},
         markdown::visible,
         page::Page,
         view::{Ink, View},
@@ -64,6 +64,7 @@ const SNIPPET: Style = Style {
     size: 13.44,
     height: 20.832,
     keep: false,
+    code: flow::CODE,
 };
 
 /// 搜尋範圍：後端的代號、選項與結果標籤的名稱。
@@ -432,6 +433,7 @@ impl Panel {
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.popup = None;
         self.close_chat(window, cx);
+        self.close_sheet(window, cx);
         if !self.finder.open {
             self.finder.before = window.focused(cx);
             self.finder.open = true;
@@ -1185,9 +1187,7 @@ impl Panel {
                     .child(mono(when, 11.84, ui::REGULAR, colors.muted).natural()),
             );
         let page = finder.page(ix, room - 30.0, window, cx);
-        let ink = Ink {
-            text: colors.secondary,
-        };
+        let ink = Ink::new(colors.secondary);
         let details = hit.details(cx);
         hot.watch(ui::column())
             .role(Role::ListBoxOption)

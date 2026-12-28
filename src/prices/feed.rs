@@ -40,6 +40,12 @@ pub fn status() -> FeedStatus {
         .clone()
 }
 
+/// 桌面程式自己不下載，要讀看板寫下的狀態。
+pub fn reload_status() {
+    let saved = load_status(&directory());
+    *STATUS.lock().unwrap_or_else(PoisonError::into_inner) = Some(saved);
+}
+
 fn load_status(dir: &Path) -> FeedStatus {
     fs::read(dir.join("status.json"))
         .ok()

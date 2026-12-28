@@ -2,7 +2,7 @@
 //!
 //! 一段對話可能有數千則訊息，所以每一則是清單的一列，看得到時才排版。
 
-use super::{GUTTER, Kind as Note, Panel, scrollbar, table};
+use super::{GUTTER, Kind as Note, Panel, prices::Line, scrollbar, table};
 use crate::{
     agents,
     calc::{
@@ -11,7 +11,7 @@ use crate::{
     },
     i18n::{self, Key, k, m, t},
     text::{
-        flow::{Inline, Style},
+        flow::{self, Inline, Style},
         page::{self, Page},
         view::{Ink, OpenLink, Selection, Shared, View},
     },
@@ -21,11 +21,9 @@ use crate::{
 use gpui_kit::{
     AnyElement, App, AppContext as _, BoxShadow, ClipboardItem, Context, Div, Entity, FocusHandle,
     Hsla, InteractiveElement as _, IntoElement, ListAlignment, ListOffset, ListState, MouseButton,
-    ParentElement as _, PathBuilder, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
-    actions,
+    ParentElement as _, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, TestSupportExt as _, Window, actions,
     base::FocusTrapElement as _,
-    canvas,
     component::input::{Escape, Input, InputEvent, InputState},
     deferred, div, list, point,
     prelude::FluentBuilder as _,
@@ -67,6 +65,7 @@ const SMALL: Style = Style {
     size: 12.8,
     height: 19.1875,
     keep: true,
+    code: flow::CODE,
 };
 
 /// 記住的顯示選項。
@@ -1181,11 +1180,15 @@ impl Panel {
                             .flex_wrap()
                             .items_center()
                             .gap(px(8.0))
-                            .children(
-                                wrapped(&text, half, colors.text, window, cx)
-                                    .into_iter()
-                                    .map(|lines| ui::column().children(lines)),
-                            )
+                            .children(Some(ui::column().children(
+                                Line::new(12.8, ui::SEMIBOLD, 18.56).wrap(
+                                    &text,
+                                    half,
+                                    colors.text,
+                                    window,
+                                    cx,
+                                ),
+                            )))
                             .children(tag),
                     )
             });
@@ -1395,6 +1398,7 @@ impl Panel {
                     size: 12.8,
                     height: 18.0,
                     keep: false,
+                    code: flow::CODE,
                 };
                 let page = self.page(ix, Part::Line, &line, style, room - 80.0, window, cx);
                 ui::row()
@@ -1984,7 +1988,7 @@ impl Panel {
             }
             None => Default::default(),
         };
-        View::new(page, ix * 3 + part.order(), selection, slid, Ink { text })
+        View::new(page, ix * 3 + part.order(), selection, slid, Ink::new(text))
     }
 }
 
@@ -2095,28 +2099,6 @@ fn summary(
     let colors = palette(cx);
     let hot = Hot::new(id, 0, window, cx);
     let tint = mix(colors.secondary, colors.text, hot.t);
-    let mark = canvas(
-        |_, _, _| {},
-        move |area, _, window, _| {
-            let (w, h) = if open { (8.4, 7.3) } else { (7.3, 8.5) };
-            let left = area.origin + point(px(0.0), (area.size.height - px(h)) / 2.0);
-            let mut path = PathBuilder::fill();
-            path.move_to(left);
-            if open {
-                path.line_to(left + point(px(w), px(0.0)));
-                path.line_to(left + point(px(w / 2.0), px(h)));
-            } else {
-                path.line_to(left + point(px(w), px(h / 2.0)));
-                path.line_to(left + point(px(0.0), px(h)));
-            }
-            if let Ok(path) = path.build() {
-                window.paint_path(path, tint);
-            }
-        },
-    )
-    .w(px(14.1))
-    .h(px(19.1875))
-    .flex_none();
     hot.bind(ui::row())
         .role(Role::Button)
         .aria_label(name.to_string())
@@ -2127,7 +2109,7 @@ fn summary(
         .rounded(px(6.0))
         .bg(colors.surface_hover.opacity(hot.t))
         .children(hot.ring(6.0, cx))
-        .child(mark)
+        .child(ui::triangle(open, 19.1875, tint))
 }
 
 /// 參數、輸出與推理文字的外框。放不下時在裡面捲動，右側留給捲軸。
@@ -2228,6 +2210,7 @@ fn two_lines(name: &str, room: f32, tint: Hsla, window: &Window, cx: &App) -> Ve
         size: 18.56,
         height: 24.125,
         keep: false,
+        code: flow::CODE,
     };
     let look = crate::text::flow::Look {
         bold: true,
@@ -2243,25 +2226,4 @@ fn two_lines(name: &str, room: f32, tint: Hsla, window: &Window, cx: &App) -> Ve
         .into_iter()
         .chain(rest.map(|text| made(text).cut()))
         .collect()
-}
-
-/// 詳細資料的內容可能很長，折成好幾行。
-fn wrapped(text: &str, room: f32, tint: Hsla, window: &Window, cx: &App) -> Option<Vec<Label>> {
-    let style = Style {
-        size: 12.8,
-        height: 18.56,
-        keep: false,
-    };
-    let look = crate::text::flow::Look {
-        mono: true,
-        bold: true,
-        ..Default::default()
-    };
-    let line = Inline::plain(text, look);
-    let flow = crate::text::flow::flow(&line, room, 0.0, style, window, cx);
-    let rows = flow.rows.iter().map(|row| {
-        let text = text[row.range.clone()].trim_end().to_string();
-        mono(text, 12.8, ui::SEMIBOLD, tint).height(18.56)
-    });
-    Some(rows.collect())
 }

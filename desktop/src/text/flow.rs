@@ -9,8 +9,8 @@ use crate::{
 use gpui_kit::{App, FontWeight, Hsla, ShapedLine, SharedString, TextRun, Window, px};
 use std::ops::Range;
 
-/// 行內程式碼的字級。
-const CODE: f32 = 0.84;
+/// 對話裡行內程式碼的字級比例，以及左右各多出的寬度。
+pub const CODE: (f32, f32) = (0.84, 4.0);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Look {
@@ -73,6 +73,8 @@ pub struct Style {
     pub height: f32,
     /// 保留連續的空白與 Tab。
     pub keep: bool,
+    /// 行內程式碼的字級比例，以及左右各多出的寬度。
+    pub code: (f32, f32),
 }
 
 /// 一行裡樣式相同的一段。
@@ -82,6 +84,8 @@ pub struct Piece {
     pub size: f32,
     pub x: f32,
     pub width: f32,
+    /// 底色在左右各多出的寬度。
+    pub pad: f32,
     /// 基線離這段文字頂端多遠。
     pub baseline: f32,
     /// 在原本文字裡的位置。
@@ -116,9 +120,9 @@ pub fn baseline(style: Style) -> f32 {
 }
 
 /// 左右各多出的寬度。
-pub fn pad(look: Look) -> f32 {
+fn pad(look: Look, style: Style) -> f32 {
     if look.code {
-        4.0
+        style.code.1
     } else if look.found {
         3.0
     } else {
@@ -128,7 +132,7 @@ pub fn pad(look: Look) -> f32 {
 
 fn size_of(look: Look, style: Style) -> f32 {
     if look.code {
-        style.size * CODE
+        style.size * style.code.0
     } else {
         style.size
     }
@@ -168,7 +172,7 @@ impl Ruler {
         let mut marks = vec![(range.start, 0.0)];
         let mut x = 0.0;
         for (part, look) in inline.runs(range) {
-            x += pad(look);
+            x += pad(look, style);
             let size = size_of(look, style);
             for (from, text) in tabs(&inline.text[part.clone()]) {
                 let from = part.start + from;
@@ -201,8 +205,8 @@ impl Ruler {
                 }
                 x += f32::from(line.width);
             }
-            if pad(look) > 0.0 {
-                x += pad(look);
+            if pad(look, style) > 0.0 {
+                x += pad(look, style);
                 if let Some(last) = marks.last_mut() {
                     last.1 = x;
                 }
@@ -424,7 +428,7 @@ fn row(
             .find(|run| run.contains(&part.start))
             .unwrap_or(part.clone());
         if part.start == span.start {
-            x += pad(look);
+            x += pad(look, style);
         }
         for (from, text) in cuts(&inline.text, part.clone(), range.start, look) {
             if text == "\t" {
@@ -448,13 +452,14 @@ fn row(
                 size,
                 x,
                 width: wide,
+                pad: pad(look, style),
                 baseline,
                 range: from..from + text.len(),
             });
             x += wide;
         }
-        if pad(look) > 0.0 && part.end == span.end {
-            x += pad(look);
+        if pad(look, style) > 0.0 && part.end == span.end {
+            x += pad(look, style);
             width = x;
         }
     }

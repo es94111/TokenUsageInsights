@@ -299,6 +299,32 @@ pub fn logo(agent: &str, side: u32, cx: &App) -> Img {
     .object_fit(gpui_kit::ObjectFit::Contain)
 }
 
+/// 可以展開的項目前面的三角形，和瀏覽器畫的相同。
+pub fn triangle(open: bool, height: f32, tint: Hsla) -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        move |area, _, window, _| {
+            let (w, h) = if open { (8.4, 7.3) } else { (7.3, 8.5) };
+            let left = area.origin + point(px(0.0), (area.size.height - px(h)) / 2.0);
+            let mut path = gpui_kit::PathBuilder::fill();
+            path.move_to(left);
+            if open {
+                path.line_to(left + point(px(w), px(0.0)));
+                path.line_to(left + point(px(w / 2.0), px(h)));
+            } else {
+                path.line_to(left + point(px(w), px(h / 2.0)));
+                path.line_to(left + point(px(0.0), px(h)));
+            }
+            if let Ok(path) = path.build() {
+                window.paint_path(path, tint);
+            }
+        },
+    )
+    .w(px(14.1))
+    .h(px(height))
+    .flex_none()
+}
+
 /// 瀏覽器畫的勾選方塊。
 pub fn check(on: bool, side: f32, cx: &App) -> impl IntoElement + use<> {
     let colors = palette(cx);

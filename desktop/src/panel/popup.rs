@@ -264,6 +264,7 @@ impl Panel {
                     Some(Item::Theme) => self.toggle_theme(cx),
                     Some(Item::CopyLink) => self.copy_link(cx),
                     Some(Item::OpenLink) => self.paste_link(cx),
+                    Some(Item::Prices) => self.open_prices(window, cx),
                     Some(Item::Repository) => cx.open_url(REPOSITORY),
                     Some(_) => self.not_ready(cx),
                     None => {}
@@ -370,6 +371,7 @@ impl Panel {
         let Some(popup) = &self.popup else {
             return Vec::new();
         };
+        let covered = self.finder.open || self.sheet.is_some();
         // 蓋住整個視窗，點外面只會關閉，不會同時按到底下的東西。
         let shade = div()
             .id("popup-shade")
@@ -473,8 +475,8 @@ impl Panel {
                     .child(shade)
                     .child(keys.children(panels)),
             )
-            // 從全域搜尋展開時要在它上面。
-            .with_priority(if self.finder.open { 5 } else { 3 })
+            // 從對話框展開時要在它上面。
+            .with_priority(if covered { 5 } else { 3 })
             .into_any_element(),
         ]
     }

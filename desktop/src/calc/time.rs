@@ -45,14 +45,22 @@ pub fn local(timestamp: &str, format: &str) -> Option<String> {
     Some(show(parse(timestamp)?, format))
 }
 
-/// 日期與時間的寫法，和瀏覽器各語言的習慣相同。
+/// 日期的寫法，和瀏覽器各語言的習慣相同。
+fn day_format(language: Lang) -> &'static str {
+    match language {
+        Lang::En => "%m/%d/%Y",
+        Lang::Ko => "%Y. %m. %d.",
+        _ => "%Y/%m/%d",
+    }
+}
+
 pub fn moment(timestamp: &str, language: Lang) -> Option<String> {
-    let format = match language {
-        Lang::En => "%m/%d/%Y %H:%M:%S",
-        Lang::Ko => "%Y. %m. %d. %H:%M:%S",
-        _ => "%Y/%m/%d %H:%M:%S",
-    };
-    local(timestamp, format)
+    local(timestamp, &format!("{} %H:%M:%S", day_format(language)))
+}
+
+/// 只到分鐘。
+pub fn short_moment(time: DateTime<Utc>, language: Lang) -> String {
+    show(time, &format!("{} %H:%M", day_format(language)))
 }
 
 fn show(time: DateTime<Utc>, format: &str) -> String {
