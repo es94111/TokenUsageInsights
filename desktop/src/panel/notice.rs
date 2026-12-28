@@ -186,7 +186,7 @@ fn big_button(
         .role(Role::Button)
         .aria_label(name)
         .relative()
-        .top(px(-hot.t))
+        .top(px(-hot.lift()))
         .h(px(46.0))
         .px(px(28.0))
         .rounded(px(8.0))

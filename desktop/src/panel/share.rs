@@ -230,7 +230,7 @@ impl Panel {
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| this.show_agent(&open, cx)))
                     .relative()
-                    .top(px(if hot.on { -1.0 } else { 0.0 }))
+                    .top(px(-hot.jump()))
                     .h(px(slot(top, 41.406, ix)))
                     .flex()
                     .pt(px(1.0))

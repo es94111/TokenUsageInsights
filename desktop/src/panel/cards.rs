@@ -165,7 +165,7 @@ fn stat_card(
         .role(Role::Group)
         .aria_label(spoken.trim_end().to_string())
         .relative()
-        .top(px(-hot.t))
+        .top(px(-hot.lift()))
         .flex_1()
         .min_w_0()
         .h(px((12.65 + 3.0 + size * 1.05 + extra).max(side) + 30.0))

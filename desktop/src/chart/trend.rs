@@ -669,6 +669,8 @@ impl Render for Trend {
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                 if let Some((_, day)) = this.pointer.now() {
                     let open = this.open.clone();
+                    // 回到這張圖時從頭選起，不留著上次點的那一個。
+                    this.point_to(None, cx);
                     open(day, window, cx);
                 }
             }))

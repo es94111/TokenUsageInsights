@@ -44,7 +44,7 @@ use gpui_kit::{
     px, size,
 };
 use popup::Popup;
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{mem::discriminant, rc::Rc, sync::Arc, time::Duration};
 use token_usage_insights::{reader::Connection, sync::DeviceScope};
 
 actions!(
@@ -322,6 +322,14 @@ impl Panel {
                 if self.settings != settings {
                     self.save(|old| *old = settings);
                 }
+                let kind = self
+                    .page
+                    .as_ref()
+                    .map(|page| discriminant(&page.query.period));
+                if kind.is_some_and(|kind| kind != discriminant(&period)) {
+                    // 工作目錄只有日報才有。
+                    self.close_choices(popup::Which::Folder);
+                }
                 let before = self.page.as_ref().map(|page| page.query.period.is_year());
                 if before != Some(period.is_year()) {
                     // 月報與年報共用一個表格，換報表時回到預設的排序。
@@ -333,18 +341,7 @@ impl Panel {
                     Period::Year(year) => self.year = year.clone(),
                 }
                 self.page = Some(page);
-                if gone {
-                    // 那台電腦的資料已經移除，選單也不見了，只能由程式換回全部。
-                    self.show(
-                        Query {
-                            device: DeviceScope::All,
-                            ..self.wanted.clone()
-                        },
-                        cx,
-                    );
-                    return;
-                }
-                if std::mem::take(&mut self.asked) {
+                if !gone && std::mem::take(&mut self.asked) {
                     let done = match period {
                         Period::Day(_) => k::RELOAD_SUCCESS,
                         Period::Month(_) => k::MONTHLY_RELOAD_SUCCESS,
@@ -355,6 +352,18 @@ impl Panel {
                 self.day_loaded(same_day, cx);
                 self.rebuild_charts(cx);
                 self.refresh_sessions(same, cx);
+                if gone {
+                    // 那台電腦的資料已經移除，選單也不見了，只能由程式換回全部。畫面上的列
+                    // 要先換成這一份的，否則重畫時會用舊的列去找新的會話。
+                    self.close_choices(popup::Which::Device);
+                    self.show(
+                        Query {
+                            device: DeviceScope::All,
+                            ..self.wanted.clone()
+                        },
+                        cx,
+                    );
+                }
             }
             Err(error) => {
                 let error = reason(&error, i18n::lang(cx)).to_string();
@@ -364,7 +373,12 @@ impl Panel {
                     // 退回還看得到的那一份，標題才不會配上別的月份的內容。
                     Some(page) => {
                         let text = format!("{}: {error}", t(self.failure(), cx));
-                        self.wanted = page.query.clone();
+                        let query = page.query.clone();
+                        if discriminant(&query.period) != discriminant(&self.wanted.period) {
+                            // 退回另一種報表，開著的月份或年份選單就不能再選。
+                            self.close_choices(popup::Which::Period);
+                        }
+                        self.wanted = query;
                         self.notify(Kind::Error, text, cx);
                     }
                     None => self.error = Some(error.into()),
@@ -372,6 +386,11 @@ impl Panel {
             }
         }
         cx.notify();
+    }
+
+    /// 欄位已經不在時關閉它的清單；焦點由 `on_focus_lost` 交還給頁面。
+    fn close_choices(&mut self, kind: popup::Which) {
+        self.popup.take_if(|popup| popup.kind == kind);
     }
 
     /// 讀取失敗時的說法。

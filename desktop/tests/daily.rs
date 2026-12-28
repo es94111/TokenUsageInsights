@@ -630,3 +630,95 @@ async fn a_computer_that_disappeared_falls_back_to_all(cx: &mut TestAppContext) 
     test.press("secondary-r");
     assert!(test.label("card-total").unwrap().contains("840k"));
 }
+
+/// 換回全部電腦之前會先重畫一次，那時的列要屬於新的一天。
+#[gpui_kit::test]
+async fn a_removed_computer_and_a_shorter_day_can_be_drawn(cx: &mut TestAppContext) {
+    let database = Database::new("shorter");
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sync_devices VALUES ('far', 'Office', 'macos', '1.0', '2026-12-01T00:00:00Z');
+         INSERT INTO remote_usage_entries (device_id, month, assistant_type, timestamp, date,
+            session_id, turn_no, source_kind, model, delta_input, delta_output, delta_total)
+         VALUES ('far', '2026-12', 'codex', '2026-12-02T02:30:00Z', '2026-12-02', 'far', 1,
+            'legacy', 'gpt-5.5', 70000, 0, 70000);",
+    )
+    .unwrap();
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.click("device");
+    test.click(("choice", 1usize));
+    assert_eq!(test.sessions().len(), 4);
+    conn.execute_batch("DELETE FROM sync_devices; DELETE FROM remote_usage_entries;")
+        .unwrap();
+    test.cx
+        .update_window(test.window, |_, window, cx| {
+            window.render_frame(cx);
+            window.press("secondary-[", cx);
+        })
+        .unwrap();
+    // 和真的視窗一樣，讀取期間也一直重畫。
+    test.until(|test| {
+        test.label("period");
+        test.view.read_with(test.cx, |view, _| !view.is_loading())
+    });
+    assert_eq!(test.sessions(), ["old"]);
+}
+
+/// 滑鼠停在會上移的元件下緣時，畫面要停得下來。
+#[gpui_kit::test]
+async fn resting_on_a_lower_edge_does_not_shake(cx: &mut TestAppContext) {
+    let database = Database::new("edge");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    for id in [
+        "card-input".into(),
+        "older".into(),
+        ("session-row", 0usize).into(),
+    ] {
+        let id: gpui_kit::ElementId = id;
+        let area = |test: &mut Test| {
+            test.cx
+                .update_window(test.window, |_, window, cx| {
+                    window.render_frame(cx);
+                    window.find(id.clone()).bounds()
+                })
+                .unwrap()
+        };
+        let at = area(&mut test);
+        let position = point(at.center().x, at.bottom() - px(0.4));
+        let event = MouseMoveEvent {
+            position,
+            ..Default::default()
+        };
+        test.cx
+            .update_window(test.window, |_, window, cx| {
+                window.dispatch_event(PlatformInput::MouseMove(event), cx);
+            })
+            .unwrap();
+        for _ in 0..40 {
+            test.cx.executor().advance_clock(Duration::from_millis(16));
+            assert_eq!(area(&mut test).origin.y, at.origin.y, "{id:?}");
+        }
+    }
+}
+
+/// 記錄檔的日期可能無法辨識。
+#[gpui_kit::test]
+async fn an_unreadable_date_is_never_opened_first(cx: &mut TestAppContext) {
+    let database = Database::new("unreadable");
+    let conn = Connection::open(&database.0).unwrap();
+    for date in ["unknown", "2026-13-45"] {
+        conn.execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                source_kind, model, delta_input, delta_output, delta_total)
+             VALUES ('codex', '', ?1, ?1, 1, 'legacy', 'gpt-5.5', 1000, 0, 1000)",
+            [date],
+        )
+        .unwrap();
+    }
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    assert_eq!(test.label("period").unwrap(), "2026-12-02");
+    test.click("period-monthly");
+    assert_eq!(test.label("period").unwrap(), "2026-12");
+    test.click("period-yearly");
+    assert_eq!(test.label("period").unwrap(), "2026");
+}

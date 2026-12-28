@@ -419,7 +419,7 @@ pub(super) fn plain_row(
     let colors = palette(cx);
     hot.watch(div())
         .relative()
-        .top(px(if hot.on { -1.0 } else { 0.0 }))
+        .top(px(-hot.jump()))
         .h(px(height))
         .flex()
         // 和下框線一樣寬，內容才會在整列的正中間。

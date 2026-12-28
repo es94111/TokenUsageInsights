@@ -460,3 +460,76 @@ async fn years_can_be_stepped_picked_and_left_empty(cx: &mut TestAppContext) {
     assert_eq!(label(window, "period", cx), "2026-12-02");
     assert!(!store().load().yearly);
 }
+
+/// 換報表失敗時會退回日報，這時不可以還開著年份選單。
+#[gpui_kit::test]
+async fn a_failed_switch_closes_the_list_of_the_other_report(cx: &mut TestAppContext) {
+    let database = Database::new("switch");
+    let (go, gate) = mpsc::channel::<()>();
+    let gate = Mutex::new(gate);
+    let load = Arc::new(move |conn: &Connection, query: &Query| {
+        if matches!(query.period, report::Period::Year(_)) {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(5));
+            return Err("disk I/O error".to_string());
+        }
+        report::load(conn, query)
+    });
+    let (window, view) = open(database.0.clone(), database.store(), load, cx).await;
+    click(window, "period-yearly", cx);
+    click(window, "year-select", cx);
+    assert!(has(window, "popup-shade", cx));
+    go.send(()).unwrap();
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-12");
+    assert!(!has(window, "popup-shade", cx));
+}
+
+/// 從圖表開啟某個月再回到年報，圖表要從頭選起。
+#[gpui_kit::test]
+async fn a_chart_forgets_the_month_it_opened(cx: &mut TestAppContext) {
+    let (database, store) = year("forget");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), store(), load, cx).await;
+    let enter = |keys: &[&str], cx: &mut TestAppContext| {
+        click(window, "period-yearly", cx);
+        settle(cx, |cx| is_ready(&view, cx));
+        let focused = |cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("yearly-trend").focused() == Some(true)
+            })
+            .unwrap()
+        };
+        for _ in 0..80 {
+            if focused(cx) {
+                break;
+            }
+            press(window, "tab", cx);
+        }
+        for key in keys {
+            press(window, key, cx);
+        }
+        settle(cx, |cx| is_ready(&view, cx));
+        label(window, "period", cx)
+    };
+    assert_eq!(enter(&["left", "enter"], cx), "2026-12");
+    assert_eq!(enter(&["enter"], cx), "2026");
+}
+
+/// 視窗較矮時清單往上展開，仍要在畫面裡。
+#[gpui_kit::test]
+async fn a_list_stays_inside_a_short_window(cx: &mut TestAppContext) {
+    let (database, store) = year("short");
+    let load = Arc::new(report::load);
+    let (window, _) = open(database.0.clone(), store(), load, cx).await;
+    cx.simulate_window_resize(window, size(px(1280.), px(600.)));
+    click(window, "year-select", cx);
+    let (field, first, last) = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            let choice = |ix: usize| window.find(("choice", ix)).bounds();
+            (window.find("year-select").bounds(), choice(0), choice(1))
+        })
+        .unwrap();
+    assert!(first.top() > px(0.0) && last.bottom() < field.top());
+}

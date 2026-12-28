@@ -83,6 +83,9 @@ impl Item {
     }
 }
 
+/// 清單每一項的高度。
+const ROW: f32 = 34.0;
+
 impl Panel {
     pub(super) fn open(&mut self, kind: Which, window: &mut Window, cx: &mut Context<Self>) {
         let before = match self.popup.take() {
@@ -300,6 +303,7 @@ impl Panel {
         // 蓋住整個視窗，點外面只會關閉，不會同時按到底下的東西。
         let shade = div()
             .id("popup-shade")
+            .test_support()
             .absolute()
             .inset_0()
             .occlude()
@@ -366,7 +370,8 @@ impl Panel {
                 let under = room - below;
                 let up = under < 200.0 && above > under;
                 let height = if up { above } else { under };
-                let list = self.list(popup, (height - 12.0).clamp(80.0, 330.0), window, cx);
+                let most_high = (height - 12.0).clamp(80.0, 330.0);
+                let list = self.list(popup, most_high, window, cx);
                 // 路徑很長時清單可以比欄位寬，否則每一項看起來都一樣。
                 let screen = f32::from(window.viewport_size().width);
                 let most = screen - f32::from(origin.x) - 24.0;
@@ -376,12 +381,15 @@ impl Panel {
                     .absolute()
                     .left(origin.x)
                     .w(px(wide.min(most).max(least)));
-                panels.push(if up {
-                    let bottom = room - f32::from(origin.y) + 4.0;
-                    list.bottom(px(bottom)).into_any_element()
+                // 外層沒有高度，不能從下緣定位，所以先算出清單有多高。
+                let count = self.choices(popup.kind, cx).len() as f32;
+                let rows = count * ROW + (count - 1.0).max(0.0) * 2.0 + 12.0;
+                let top = if up {
+                    f32::from(origin.y) - 4.0 - rows.min(most_high) - 2.0
                 } else {
-                    list.top(px(below - strip)).into_any_element()
-                });
+                    below
+                };
+                panels.push(list.top(px(top - strip)).into_any_element());
             }
         }
         vec![
@@ -426,7 +434,7 @@ impl Panel {
                     .aria_selected(chosen)
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| this.choose(ix, window, cx)))
-                    .h(px(34.0))
+                    .h(px(ROW))
                     .flex_none()
                     .px(px(10.0))
                     .gap(px(8.0))

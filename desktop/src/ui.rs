@@ -283,7 +283,19 @@ pub struct Hot {
     pub focused: bool,
     holds: bool,
     hovered: Entity<bool>,
+    edge: Rc<Edge>,
     focus: FocusHandle,
+}
+
+/// 滑過時會上移的元件。滑鼠停在最下緣時，上移就會離開滑鼠，移回來又碰到，畫面會抖個
+/// 不停；從那裡進入時就不上移。
+#[derive(Default)]
+struct Edge {
+    /// 沒有上移時的下緣。
+    bottom: Cell<f32>,
+    /// 這次畫面上移了多少。
+    lift: Cell<f32>,
+    still: Cell<bool>,
 }
 
 impl Hot {
@@ -294,6 +306,8 @@ impl Hot {
         let focus =
             window.use_keyed_state(key("focus"), cx, |_, cx| cx.focus_handle().tab_stop(true));
         let focus = focus.read(cx).clone();
+        let edge = window.use_keyed_state(key("edge"), cx, |_, _| Rc::<Edge>::default());
+        let edge = edge.read(cx).clone();
         let on = *hovered.read(cx);
         let policy = Transition::new(Duration::from_millis(ms)).ease(quart);
         let target = if on { 1.0 } else { 0.0 };
@@ -307,6 +321,7 @@ impl Hot {
             focused,
             holds,
             hovered,
+            edge,
             focus,
         }
     }
@@ -320,18 +335,58 @@ impl Hot {
 
     /// 只需要知道滑鼠在不在上面，不能點也不能聚焦。
     pub fn watch(&self, element: Div) -> ObservedElement<Stateful<Div>> {
-        let hovered = self.hovered.clone();
         element
+            .child(self.mark())
             .id(self.id.clone())
             .test_support()
-            .on_hover(move |on, _, cx| {
-                hovered.update(cx, |state, cx| {
-                    if *state != *on {
-                        *state = *on;
-                        cx.notify();
-                    }
-                })
+            .on_hover(self.listener())
+    }
+
+    /// 自己處理 `on_hover` 的元件，要另外呼叫這個並放入 [`Hot::mark`]。
+    pub fn listener(&self) -> impl Fn(&bool, &mut Window, &mut App) + 'static {
+        let (hovered, edge) = (self.hovered.clone(), self.edge.clone());
+        move |on, window, cx| {
+            if *on {
+                let mouse = f32::from(window.mouse_position().y);
+                edge.still.set(mouse > edge.bottom.get() - 1.0);
+            }
+            hovered.update(cx, |state, cx| {
+                if *state != *on {
+                    *state = *on;
+                    cx.notify();
+                }
             })
+        }
+    }
+
+    /// 上移多少，最多 1。
+    pub fn lift(&self) -> f32 {
+        self.raise(self.t)
+    }
+
+    /// 沒有動畫，滑過就直接上移 1。
+    pub fn jump(&self) -> f32 {
+        self.raise(if self.on { 1.0 } else { 0.0 })
+    }
+
+    fn raise(&self, by: f32) -> f32 {
+        let by = if self.edge.still.get() { 0.0 } else { by };
+        self.edge.lift.set(by);
+        by
+    }
+
+    /// 記住沒有上移時的下緣。
+    pub fn mark(&self) -> impl IntoElement + use<> {
+        let edge = self.edge.clone();
+        canvas(
+            move |bounds, _, _| {
+                edge.bottom
+                    .set(f32::from(bounds.bottom()) + edge.lift.get())
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .inset_0()
     }
 
     /// 鍵盤焦點：元件外 2px 處的 2px 主色線。

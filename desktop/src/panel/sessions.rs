@@ -751,6 +751,8 @@ impl Panel {
             })
             .collect();
         let root = row.root;
+        let hot = Hot::new(("session-lift", ix), 0, window, cx);
+        let hover = hot.listener();
         div()
             .id(("session-row", ix))
             .test_support()
@@ -767,7 +769,8 @@ impl Panel {
             .h(px(place.height))
             .flex()
             .flex_none()
-            .hover(|row| row.top(px(-1.0)))
+            .top(px(-hot.jump()))
+            .child(hot.mark())
             .border_b_1()
             .border_color(if place.last {
                 gpui_kit::transparent_black()
@@ -787,7 +790,8 @@ impl Panel {
                     inset: true,
                 }])
             })
-            .on_hover(cx.listener(move |this, on: &bool, _, cx| {
+            .on_hover(cx.listener(move |this, on: &bool, window, cx| {
+                hover(on, window, cx);
                 let next = on.then_some(root);
                 // 移到下一列時，離開上一列的事件可能比較晚到。
                 if *on || this.day.hovered == Some(root) {

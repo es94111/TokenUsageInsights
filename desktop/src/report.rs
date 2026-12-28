@@ -198,7 +198,9 @@ pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
     let (known, period, body) = match &query.period {
         Period::Day(day) => {
             let known = reports::dates(conn, agent, device)?;
-            let day = day.or_else(|| known.first().and_then(|day| time::date(day)));
+            // 記錄檔的日期可能是 `unknown`，開啟時略過，但仍留在選單裡。
+            let latest = || known.iter().find_map(|day| time::date(day));
+            let day = day.or_else(latest);
             let report = match day {
                 Some(day) => reports::daily(conn, &day.to_string(), agent, device)?,
                 None => None,
@@ -207,7 +209,8 @@ pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
         }
         Period::Month(month) => {
             let known = reports::months(conn, agent, device)?;
-            let month = month.clone().or_else(|| known.first().cloned());
+            let latest = || known.iter().find(|month| is_month(month)).or(known.first());
+            let month = month.clone().or_else(|| latest().cloned());
             let report = match &month {
                 Some(month) => reports::monthly(conn, month, agent, device)?,
                 None => None,
@@ -216,7 +219,8 @@ pub fn load(conn: &Connection, query: &Query) -> Result<Page, String> {
         }
         Period::Year(year) => {
             let known = reports::years(conn, agent, device)?;
-            let year = year.clone().or_else(|| known.first().cloned());
+            let latest = || known.iter().find(|year| is_year(year)).or(known.first());
+            let year = year.clone().or_else(|| latest().cloned());
             let report = match &year {
                 Some(year) => reports::yearly(conn, year, agent, device)?,
                 None => None,
@@ -263,6 +267,10 @@ fn shift_month(month: &str, by: i32) -> Option<String> {
 /// 格式是 `2026-12` 而且真的有這個月。
 pub fn is_month(text: &str) -> bool {
     shift_month(text, 0).is_some_and(|month| month == text)
+}
+
+fn is_year(text: &str) -> bool {
+    text.len() == 4 && text.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// 這台電腦的時區現在是哪個月或哪一年。

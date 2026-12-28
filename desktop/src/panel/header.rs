@@ -156,7 +156,7 @@ fn square(
         .aria_label(name)
         .on_click(click)
         .relative()
-        .top(px(-hot.t))
+        .top(px(-hot.lift()))
         .size(px(42.0))
         .flex()
         .items_center()
