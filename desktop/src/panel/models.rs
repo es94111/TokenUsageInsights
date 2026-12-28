@@ -1,7 +1,9 @@
 //! 模型表格，以及展開後依日期分組的會話。
 
 use super::{
-    Panel, scrollbar,
+    Panel,
+    chat::Target,
+    scrollbar,
     table::{
         self, Columns, Cost, badge, badge_width, cell_label, frame, head_label, placeholder,
         plain_head, plain_row, text_width, tinted,
@@ -517,7 +519,7 @@ impl Panel {
                 )
             }
             Line::Session(at, _) => {
-                area.child(self.session_row(ix, &groups.sessions[*at], all, window, cx))
+                area.child(self.session_row((ix, *at), &groups.sessions[*at], all, window, cx))
             }
         }
         .into_any_element()
@@ -533,9 +535,21 @@ impl Panel {
         ))
     }
 
+    fn open_drilled(&mut self, at: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((_, Sessions::Ready(groups, _))) = &self.models.open else {
+            return;
+        };
+        let Some(session) = groups.sessions.get(at) else {
+            return;
+        };
+        let device = self.device_name(session.device_id.as_deref(), cx);
+        let target = Target::drilled(session, device, cx);
+        self.open_chat(target, window, cx);
+    }
+
     fn session_row(
         &self,
-        ix: usize,
+        (ix, at): (usize, usize),
         session: &ModelSessionDetail,
         all: bool,
         window: &mut Window,
@@ -565,7 +579,7 @@ impl Panel {
                 "{}: {time} · {tokens} · {name}",
                 t(k::OPEN_SESSION, cx)
             ))
-            .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_drilled(at, window, cx)))
             .relative()
             .h(px(55.5))
             .px(px(12.0))

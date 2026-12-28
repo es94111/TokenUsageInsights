@@ -1,6 +1,6 @@
 # 原生面板
 
-Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gpui-kit) 製作。外觀照原作者的網頁製作。目前完成外框、日報、月報與年報；區間、對話內容、全域搜尋、匯入匯出、費用標準與教學還沒做，點了會顯示提示。還不能取代看板，也沒有隨版本發布。
+Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gpui-kit) 製作。外觀照原作者的網頁製作。目前完成外框、日報、月報、年報、區間報表與對話內容；全域搜尋、匯入匯出、費用標準與教學還沒做，點了會顯示提示。還不能取代看板，也沒有隨版本發布。
 
 - 直接呼叫後端函式庫，不開任何連接埠。
 - 只用唯讀連線讀資料庫，不收集也不修改資料，可以和看板同時執行。
@@ -45,6 +45,8 @@ SCENE="demo light 1440x900 click:140,455 press:left" DB=<資料庫> SHOTS=<輸�
 
 - 顏色與尺寸以原版網頁實際量到的值為準，不是 `DESIGN.md`，兩者不同。
 - 表格與圖表的版面規則在 `panel/table.rs` 和 `chart/frame.rs`，測試用原版量到的數值核對。
+- 對話與 Markdown 由 `text/` 自己排版，結果要和 Chrome 相同；改了規則就執行 `cargo test --test text`，它會和 `tests/chat.json` 裡 Chrome 實際排出來的位置核對。
+- 對話裡的圖片只顯示名稱，不會下載；只有 http(s) 連結可以開啟；看不見或會改變方向的字元會顯示成 `⟨U+202E⟩`。
 - K 線、會話階層與費用文字的規則在 `calc/`，要和 `static/chart-utils.js`、`static/session-utils.js` 一起改。
 - 文字的行高由用到的字型決定（`i18n::edges`），每種語言不同，和 Chrome 相同。
 - 會話表格只畫看得到的列。一天可能有數百個會話，全部畫出來會很慢。

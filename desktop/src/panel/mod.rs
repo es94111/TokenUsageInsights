@@ -1,6 +1,7 @@
 //! 面板的外框：目前看什麼、讀取資料、快捷鍵、選單與通知。
 
 mod cards;
+pub mod chat;
 mod daily;
 mod follow;
 mod header;
@@ -42,7 +43,7 @@ use gpui_kit::{
     },
     canvas,
     component::ThemeMode,
-    div, fill, linear_color_stop, linear_gradient, point,
+    deferred, div, fill, linear_color_stop, linear_gradient, point,
     prelude::FluentBuilder as _,
     px, size,
 };
@@ -149,6 +150,10 @@ pub struct Panel {
     follow: follow::Follow,
     models: models::Drill,
     popup: Option<Popup>,
+    /// 右側開著的對話。
+    chat: Option<chat::Chat>,
+    /// 讀記錄檔可能很慢，所以有自己的執行緒。
+    chats: Lane,
     toasts: Vec<Toast>,
     toast_count: usize,
     scroll: ScrollHandle,
@@ -193,6 +198,7 @@ impl Panel {
             Period::Range(start, end) => (start, end),
             _ => (time::today(), time::today()),
         };
+        let chats = lane.beside("chats");
         let day = daily::Day::new(&lane, &settings, window, cx);
         let live = settings.live && period.is_day();
         // 還沒有自己收合過時，視窗較窄就先收起來。
@@ -227,6 +233,8 @@ impl Panel {
             follow: follow::Follow::default(),
             models: models::Drill::default(),
             popup: None,
+            chat: None,
+            chats,
             toasts: Vec::new(),
             toast_count: 0,
             scroll: ScrollHandle::new(),
@@ -239,10 +247,16 @@ impl Panel {
                 i18n::observe(cx, |this, cx| {
                     // 圖表留著上一個語言的「未計價」。
                     this.rebuild_day_chart(cx);
+                    this.relabel_chat();
                     cx.notify();
                 }),
                 // 剛按過的按鈕消失或停用時，快捷鍵仍要有反應。
-                cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
+                // 對話開著時留在對話裡，否則 Esc 與捲動都會失效。
+                cx.on_focus_lost(window, |this, window, cx| {
+                    let chat = this.chat.as_ref().map(|chat| chat.focus());
+                    let next = chat.unwrap_or(this.focus.clone());
+                    next.focus(window, cx);
+                }),
             ],
         };
         this.start_following(cx);
@@ -366,6 +380,11 @@ impl Panel {
 
     pub fn is_loading(&self) -> bool {
         self.query.is_some()
+    }
+
+    /// 右側的對話還在讀取。
+    pub fn is_chat_loading(&self) -> bool {
+        self.chat.as_ref().is_some_and(chat::Chat::is_loading)
     }
 
     /// 要不要讓使用者知道正在讀取。
@@ -585,7 +604,8 @@ impl Panel {
     /// 用鍵盤捲動整頁。輸入文字或展開清單時，按鍵屬於它們。
     fn scroll_page(&self, to: impl Fn(f32, f32) -> f32, window: &Window, cx: &mut Context<Self>) {
         let search = self.day.search.read(cx).presentation();
-        if self.popup.is_some() || search.focus_handle().is_focused(window) {
+        let typing = search.focus_handle().is_focused(window);
+        if self.popup.is_some() || self.chat.is_some() || typing {
             cx.propagate();
             return;
         }
@@ -1019,9 +1039,11 @@ impl Render for Panel {
                 body.child(self.loading_chip(sidebar, window, cx))
             })
             .children(self.popups(window, cx))
-            .child(self.toast_list(window, cx));
+            .children(self.chat_drawer(window, cx))
+            // 通知要在抽屜上面才看得到。
+            .child(deferred(self.toast_list(window, cx)).with_priority(6));
 
-        ui::note_input(ui::column(), window)
+        ui::column()
             .id("panel")
             .relative()
             .size_full()
@@ -1064,6 +1086,7 @@ impl Render for Panel {
             )
             .on_action(cx.listener(|this, _: &Search, _, cx| this.not_ready(cx)))
             .text_color(colors.text)
+            .child(ui::note_input())
             .child(backdrop(cx))
             .when(strip, |panel| {
                 let side = (sidebar - 1.0).max(0.0);

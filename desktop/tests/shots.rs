@@ -32,6 +32,8 @@ enum Do {
     /// 在滑鼠所在的地方左右捲動。
     Pan(f32),
     Type(&'static str),
+    /// 開啟這個編號的會話。
+    Session(&'static str),
     Wait(u64),
 }
 use Do::*;
@@ -249,6 +251,7 @@ fn custom(text: &str) -> Scene {
             Some(("hover", at)) => steps.push(Hover(numbers(at).0, numbers(at).1)),
             Some(("press", keys)) => steps.push(Press(leak(keys))),
             Some(("type", text)) => steps.push(Type(leak(text))),
+            Some(("session", id)) => steps.push(Session(leak(id))),
             Some(("scroll", by)) => steps.push(Scroll(by.parse().unwrap())),
             Some(("pan", by)) => steps.push(Pan(by.parse().unwrap())),
             Some(("wait", ms)) => steps.push(Wait(ms.parse().unwrap())),
@@ -363,6 +366,9 @@ fn main() {
                 }
                 Press(keys) => window.press(keys, cx),
                 Type(text) => window.input(text, cx),
+                Session(id) => panel.update(cx, |panel, cx| {
+                    panel.open_session_named(id, window, cx);
+                }),
                 Wait(_) => {}
                 Scroll(by) => {
                     hover(900.0, 500.0, window, cx);
@@ -382,7 +388,8 @@ fn main() {
                 _ => 1600,
             };
             settle(any, pause, &mut cx);
-            while cx.update(|cx| panel.read(cx).is_loading()) {
+            let busy = |panel: &Panel| panel.is_loading() || panel.is_chat_loading();
+            while cx.update(|cx| busy(panel.read(cx))) {
                 settle(any, 1600, &mut cx);
             }
         }

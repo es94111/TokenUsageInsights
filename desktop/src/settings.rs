@@ -1,6 +1,8 @@
 //! 面板自己的設定。和資料庫分開存放，壞掉時回到預設值。
 
-use crate::{agents, calc::candles::INTERVALS, chart::stacked::Metric, i18n::Lang};
+use crate::{
+    agents, calc::candles::INTERVALS, chart::stacked::Metric, i18n::Lang, panel::chat::Shown,
+};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
@@ -29,6 +31,8 @@ pub struct Settings {
     pub minutes: u32,
     pub live: bool,
     pub every: u32,
+    /// 對話內容要顯示哪些記錄。
+    pub chat: Shown,
 }
 
 impl Default for Settings {
@@ -47,6 +51,7 @@ impl Default for Settings {
             minutes: 60,
             live: false,
             every: 10,
+            chat: Shown::default(),
         }
     }
 }

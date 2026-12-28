@@ -1,6 +1,11 @@
 //! 啟動流程。測試也呼叫 [`init`]，快捷鍵寫錯時會在測試中發現。
 
-use crate::{assets, chart, i18n, panel, panel::popup, settings::Settings, theme};
+use crate::{
+    assets, chart, i18n, panel,
+    panel::{chat, popup},
+    settings::Settings,
+    theme,
+};
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions, component::ThemeMode};
 
 actions!(app, [Quit]);
@@ -18,6 +23,8 @@ pub fn init(settings: &Settings, cx: &mut App) {
     chart::init(cx);
     cx.on_action(|_: &Quit, cx| cx.quit());
     let (page, list) = (Some(panel::CONTEXT), Some(popup::CONTEXT));
+    // 搜尋框裡的按鍵屬於文字。
+    let talk = Some("Chat && !Input");
     let keys = [
         bind("secondary-q", Quit, None, cx),
         bind("secondary-r", panel::Reload, page, cx),
@@ -45,6 +52,17 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("escape", popup::Close, list, cx),
         bind("tab", popup::Close, list, cx),
         bind("shift-tab", popup::Close, list, cx),
+        bind("escape", chat::Close, talk, cx),
+        bind("tab", chat::Walk, Some(chat::CONTEXT), cx),
+        bind("shift-tab", chat::WalkBack, Some(chat::CONTEXT), cx),
+        bind("secondary-f", chat::Find, talk, cx),
+        bind("secondary-c", chat::Copy, talk, cx),
+        bind("up", chat::ScrollUp, talk, cx),
+        bind("down", chat::ScrollDown, talk, cx),
+        bind("pageup", chat::PageUp, talk, cx),
+        bind("pagedown", chat::PageDown, talk, cx),
+        bind("home", chat::Top, talk, cx),
+        bind("end", chat::Bottom, talk, cx),
         bind("escape", popup::Close, Some(popup::DATES), cx),
         bind("tab", popup::Close, Some(popup::DATES), cx),
         bind("shift-tab", popup::Close, Some(popup::DATES), cx),

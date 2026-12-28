@@ -82,6 +82,8 @@ pub(super) struct Day {
     /// 網址指定的工作目錄，讀到當天的資料後才能比對。
     asked: Option<String>,
     pub shown: Shown,
+    /// 趨勢圖上的每一點是第幾個會話。
+    plotted: Vec<usize>,
     pub search: Entity<InputState>,
     query: String,
     found: Found,
@@ -193,8 +195,14 @@ impl Day {
             },
         );
         let panel = cx.entity().downgrade();
-        let open = Rc::new(move |_, _: &mut Window, cx: &mut gpui_kit::App| {
-            panel.update(cx, |panel, cx| panel.not_ready(cx)).ok();
+        let open = Rc::new(move |ix, window: &mut Window, cx: &mut gpui_kit::App| {
+            panel
+                .update(cx, |panel, cx| {
+                    if let Some(session) = panel.day.plotted.get(ix).copied() {
+                        panel.open_session(session, window, cx);
+                    }
+                })
+                .ok();
         });
         let empty = kline::Data::new(&[], settings.minutes, time::today());
         Self {
@@ -205,6 +213,7 @@ impl Day {
             folders: Vec::new(),
             asked: None,
             shown: Shown::default(),
+            plotted: Vec::new(),
             search,
             query: String::new(),
             found: Found::Nothing,
@@ -389,8 +398,17 @@ impl Panel {
             .filter(|session| day.in_folder(session))
             .collect();
         if self.settings.trend {
-            let data = latest(kept, cx);
+            const MOST: usize = 15;
+            let mut kept: Vec<_> = (report.sessions.iter().enumerate())
+                .filter(|(_, session)| day.in_folder(session))
+                .collect();
+            kept.sort_by_key(|(_, session)| time::parse(&session.timestamp));
+            let kept = &kept[kept.len().saturating_sub(MOST)..];
+            let plotted = kept.iter().map(|(ix, _)| *ix).collect();
+            let sessions: Vec<_> = kept.iter().map(|(_, session)| *session).collect();
+            let data = latest(&sessions, cx);
             day.trend.update(cx, |trend, cx| trend.show(data, cx));
+            self.day.plotted = plotted;
             return;
         }
         let keys: HashSet<_> = kept.iter().map(|session| sessions::key(session)).collect();
@@ -941,10 +959,7 @@ fn day_stats(sum: &DaySummary, cx: &gpui_kit::App) -> [Stat; 5] {
 }
 
 /// 最近 15 個會話，由舊到新。
-fn latest(mut kept: Vec<&SessionSummary>, cx: &gpui_kit::App) -> trend::Data {
-    const MOST: usize = 15;
-    kept.sort_by_key(|session| time::parse(&session.timestamp));
-    let kept = &kept[kept.len().saturating_sub(MOST)..];
+fn latest(kept: &[&SessionSummary], cx: &gpui_kit::App) -> trend::Data {
     let name = |session: &&SessionSummary| -> SharedString {
         let at = time::local(&session.timestamp, "%H:%M").unwrap_or_default();
         let name: String = ui::one_line(&session.session_name)

@@ -114,6 +114,16 @@ pub fn name(id: &str) -> String {
     find(id).map_or_else(|| one_line(id), |agent| agent.name.to_string())
 }
 
+/// 對話裡的發言者名稱，全部大寫。
+pub fn sender(id: &str) -> String {
+    match id {
+        "copilot" => "COPILOT".into(),
+        "pi" => "PI".into(),
+        "muse" => "MUSE".into(),
+        _ => find(id).map_or_else(|| "ASSISTANT".into(), |agent| agent.name.to_uppercase()),
+    }
+}
+
 pub fn short_name(id: &str) -> String {
     find(id).map_or_else(|| one_line(id), |agent| agent.short.to_string())
 }

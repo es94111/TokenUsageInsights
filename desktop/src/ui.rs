@@ -286,7 +286,7 @@ pub fn icon(name: &str, side: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// `side` 要是有備好的大小：12、16、24、30、40、56。
+/// `side` 要是有備好的大小：12、14、16、24、30、40、56。
 pub fn logo(agent: &str, side: u32, cx: &App) -> Img {
     let file = agents::logo(agent, palette(cx).dark);
     let (stem, kind) = file.rsplit_once('.').unwrap();
@@ -297,6 +297,42 @@ pub fn logo(agent: &str, side: u32, cx: &App) -> Img {
     .size(px(side as f32))
     .flex_none()
     .object_fit(gpui_kit::ObjectFit::Contain)
+}
+
+/// 瀏覽器畫的勾選方塊。
+pub fn check(on: bool, side: f32, cx: &App) -> impl IntoElement + use<> {
+    let colors = palette(cx);
+    let ink = colors.is(color(0x3b3b3b, 1.0), color(0xffffff, 1.0));
+    let (ground, edge) = if on {
+        (colors.accent, colors.accent)
+    } else {
+        (ink, colors.is(color(0x858585, 1.0), color(0x767676, 1.0)))
+    };
+    let mark = canvas(
+        |_, _, _| {},
+        move |area, _, window, _| {
+            let at =
+                |x: f32, y: f32| area.origin + point(area.size.width * x, area.size.height * y);
+            let mut path = gpui_kit::PathBuilder::stroke(px(side * 0.125));
+            path.move_to(at(0.19, 0.52));
+            path.line_to(at(0.4, 0.73));
+            path.line_to(at(0.82, 0.27));
+            if let Ok(path) = path.build() {
+                window.paint_path(path, ink);
+            }
+        },
+    )
+    .absolute()
+    .inset_0();
+    div()
+        .relative()
+        .size(px(side))
+        .flex_none()
+        .rounded(px(2.0))
+        .border_1()
+        .border_color(edge)
+        .bg(ground)
+        .children(on.then_some(mark))
 }
 
 /// 表格與徽章裡的小標誌，外圍有一圈很淡的框。
@@ -532,18 +568,25 @@ pub fn by_keyboard(window: &Window) -> bool {
     window.last_input_was_keyboard() || TRACK.with_borrow(|track| track.keyboard.contains(&id))
 }
 
-/// 要放在視窗最外層的元件上，每次重畫都會更新。
-pub fn note_input<E: gpui_kit::InteractiveElement>(element: E, window: &Window) -> E {
-    let id = window.window_handle().window_id();
-    // 移到焦點的按鍵可能由更外層處理，這裡收不到，所以看視窗的記錄。
-    if window.last_input_was_keyboard() {
-        TRACK.with_borrow_mut(|track| track.keyboard.insert(id));
-    }
-    element.capture_any_mouse_down(move |_, window, _| {
-        if TRACK.with_borrow_mut(|track| track.keyboard.remove(&id)) {
-            window.refresh();
-        }
-    })
+/// 要放在視窗裡，每次重畫都會更新。
+pub fn note_input() -> impl IntoElement {
+    canvas(
+        |_, _, _| {},
+        |_, _, window, _| {
+            let id = window.window_handle().window_id();
+            if window.last_input_was_keyboard() {
+                TRACK.with_borrow_mut(|track| track.keyboard.insert(id));
+            }
+            // 直接聽視窗的事件，清單或抽屜蓋在上面時也收得到。
+            window.on_mouse_event(move |_: &gpui_kit::MouseDownEvent, phase, window, _| {
+                let mine = phase.capture();
+                if mine && TRACK.with_borrow_mut(|track| track.keyboard.remove(&id)) {
+                    window.refresh();
+                }
+            });
+        },
+    )
+    .absolute()
 }
 
 #[derive(Default)]

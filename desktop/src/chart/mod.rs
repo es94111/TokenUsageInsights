@@ -63,6 +63,9 @@ pub enum Align {
     Right,
 }
 
+/// 瀏覽器模擬斜體時推斜 20 度，也就是每高 1 往右 0.36；系統的中文字是 14 度。
+const SLANT: f32 = 0.25;
+
 #[derive(Clone, Copy)]
 pub struct Type {
     family: &'static str,
@@ -87,6 +90,13 @@ impl Type {
             weight,
             size,
             color,
+        }
+    }
+
+    pub fn sans(size: f32, weight: FontWeight, color: Hsla) -> Self {
+        Self {
+            weight,
+            ..Self::new(size, color)
         }
     }
 
@@ -177,6 +187,47 @@ impl Type {
         cx: &mut App,
     ) {
         self.paint_svg(text, center, turn, edge, window, cx);
+    }
+
+    /// 往右推斜的一段文字，`base` 是基線的左端。
+    pub fn paint_slanted(
+        self,
+        text: &str,
+        base: Point<Pixels>,
+        width: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let (above, below) = (self.size * 1.2, self.size * 0.5);
+        // 推斜後右上角會超出原本的寬度。
+        let extra = (above * SLANT).ceil();
+        let (w, h) = ((width + extra * 2.0).ceil(), (above + below).ceil());
+        let (family, size, weight) = (self.family, self.size, self.weight.0);
+        let han = i18n::han_font(cx);
+        let shift = -SLANT * above;
+        let data = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}"><g transform="matrix(1 0 {slant} 1 {x} 0)"><text x="0" y="{above}" textLength="{width}" lengthAdjust="spacingAndGlyphs" xml:space="preserve" font-family="'{family}', '{han}', sans-serif" font-size="{size}" font-weight="{weight}" stroke="black" stroke-width="0.3" stroke-linejoin="round">{text}</text></g></svg>"#,
+            slant = -SLANT,
+            x = extra - shift,
+            text = by_script(text, &han),
+        );
+        let key = format!(
+            "{}slant/{family}/{size}/{weight}/{width}/{}/{text}",
+            assets::PREFIX,
+            i18n::lang(cx).tag()
+        );
+        let bounds = Bounds {
+            origin: base - point(px(extra), px(above)),
+            size: gpui_kit::size(px(w), px(h)),
+        };
+        let _ = window.paint_svg(
+            bounds,
+            key.into(),
+            Some(data.as_bytes()),
+            TransformationMatrix::unit(),
+            self.color,
+            cx,
+        );
     }
 
     /// 圖形以文字與大小快取，調整視窗時角度一直變也不必重畫。

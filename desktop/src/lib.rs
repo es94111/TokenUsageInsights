@@ -11,5 +11,6 @@ pub mod link;
 pub mod panel;
 pub mod report;
 pub mod settings;
+pub mod text;
 pub mod theme;
 pub mod ui;

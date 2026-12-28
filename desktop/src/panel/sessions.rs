@@ -3,6 +3,7 @@
 use super::{
     GUTTER, Panel,
     cards::{card, heading},
+    chat::Target,
     models::{Source, agent_badge, source_badge},
     popup::Which,
     scrollbar,
@@ -198,6 +199,29 @@ fn title(session: &SessionSummary) -> String {
 }
 
 impl Panel {
+    /// 開啟當天第 `ix` 個會話的內容。
+    pub(super) fn open_session(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let report = self.page.as_ref().and_then(Page::day);
+        let Some(session) = report.and_then(|report| report.sessions.get(ix)) else {
+            return;
+        };
+        let device = self.device_name(session.device_id.as_deref(), cx);
+        let target = Target::listed(session, device, cx);
+        self.open_chat(target, window, cx);
+    }
+
+    /// 開啟當天編號是 `id` 的會話。
+    pub fn open_session_named(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let report = self.page.as_ref().and_then(Page::day);
+        let found = report.and_then(|report| {
+            let mut sessions = report.sessions.iter();
+            sessions.position(|session| session.session_id == id)
+        });
+        if let Some(ix) = found {
+            self.open_session(ix, window, cx);
+        }
+    }
+
     pub(super) fn session_card(
         &self,
         page: &Page,
@@ -733,6 +757,7 @@ impl Panel {
     ) -> AnyElement {
         let colors = palette(cx);
         let row = &self.day.shown.rows[place.ix];
+        let at = row.ix;
         let nested = is_child(session);
         let ix = place.ix;
         let on = gpui_kit::base::Transition::new(std::time::Duration::from_millis(160));
@@ -831,7 +856,7 @@ impl Panel {
                     cx.notify();
                 }
             }))
-            .on_click(cx.listener(|this, _, _, cx| this.not_ready(cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.open_session(at, window, cx)))
             .children(cells)
             .into_any_element()
     }
@@ -845,6 +870,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Div {
         let colors = palette(cx);
+        let at = row.ix;
         let nested = is_child(session);
         let indent = if nested { row.depth as f32 * 16.0 } else { 0.0 };
         let gap = if nested { 4.0 } else { 0.0 };
@@ -859,9 +885,9 @@ impl Panel {
             .role(Role::Button)
             .aria_label(format!("{}: {text}", t(k::OPEN_SESSION, cx)))
             .tooltip(ui::hint(full))
-            .on_click(cx.listener(|this, _, _, cx| {
+            .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.not_ready(cx);
+                this.open_session(at, window, cx);
             }))
             .relative()
             .flex()

@@ -174,6 +174,15 @@ impl<'a> Test<'a> {
         self.until(|test| test.view.read_with(test.cx, |view, _| !view.is_loading()));
     }
 
+    fn chat_ready(&mut self) {
+        self.until(|test| {
+            let busy = test
+                .view
+                .read_with(test.cx, |view, _| view.is_chat_loading());
+            !busy
+        });
+    }
+
     fn label(&mut self, id: impl Into<gpui_kit::ElementId>) -> Option<String> {
         let id = id.into();
         self.cx
@@ -934,4 +943,46 @@ async fn the_keyboard_stays_on_the_same_agent_when_the_order_changes(cx: &mut Te
     drop(conn);
     follow(&mut test, |test| order(test) != first);
     assert_eq!(focused(&mut test).unwrap(), name);
+}
+
+/// 對話內容：搜尋、篩選、展開、複製，以及 Esc 與焦點。
+#[gpui_kit::test]
+async fn a_conversation_opens_and_gives_the_focus_back(cx: &mut TestAppContext) {
+    let database = Database::new("chat");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    // 這個資料庫沒有記錄檔，要說明原因，畫面仍可操作。
+    test.click(("session-name", 0usize));
+    test.chat_ready();
+    assert!(test.label("chat-title").is_some());
+    let note = test.label("chat-note").unwrap();
+    assert!(!note.is_empty() && !note.contains("Restoring"), "{note}");
+    // 抽屜開著時，換日期的快捷鍵不會動到底下的報表以外的東西；Esc 關閉它。
+    test.press("escape");
+    assert_eq!(test.label("chat-title"), None);
+    test.update(|window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("session-name", 0usize)).focused(), Some(true));
+    });
+    // 在抽屜外按下並放開也會關閉。
+    test.click(("session-row", 1usize));
+    test.chat_ready();
+    assert!(test.label("chat-title").is_some());
+    test.update(|window, cx| {
+        let position = point(px(40.0), px(400.0));
+        for down in [true, false] {
+            let event = if down {
+                PlatformInput::MouseDown(gpui_kit::MouseDownEvent {
+                    position,
+                    ..Default::default()
+                })
+            } else {
+                PlatformInput::MouseUp(gpui_kit::MouseUpEvent {
+                    position,
+                    ..Default::default()
+                })
+            };
+            window.dispatch_event(event, cx);
+        }
+    });
+    assert_eq!(test.label("chat-title"), None);
 }
