@@ -428,6 +428,7 @@ pub(super) fn parse_claude_session_file(filepath: &Path) -> Result<Vec<UsageEntr
         seen_response_indices.insert(response_key.to_string(), idx);
 
         results.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id,
             session_name,

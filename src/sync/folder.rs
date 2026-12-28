@@ -13,11 +13,12 @@ use super::device::{clean_name, LocalDevice};
 use super::snapshot;
 use super::store::{self, RemoteDevice, ReplaceError};
 use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
@@ -271,7 +272,9 @@ fn pull_device(
         if applied.get(month) == Some(&entry.sha256) {
             continue;
         }
-        if let Err(reason) = read_month(dir, month, entry) {
+        if let Err(ReplaceError::Unreadable(reason)) =
+            read_month(dir, month, entry, &mut |_| Ok(()))
+        {
             return Ok(report(&name, PullStatus::Waiting(reason)));
         }
         changed.push(month.clone());
@@ -290,7 +293,9 @@ fn pull_device(
         app_version: manifest.app_version,
         published_at: manifest.published_at,
     };
-    let load = |month: &str| read_month(dir, month, &manifest.months[month]);
+    let load = |month: &str, row: &mut dyn FnMut(Vec<Value>) -> rusqlite::Result<()>| {
+        read_month(dir, month, &manifest.months[month], row)
+    };
     match store::replace_months(conn, &device, &current, &changed, load) {
         Ok(()) => Ok(report(&name, status)),
         Err(ReplaceError::Unreadable(reason)) => Ok(report(&name, PullStatus::Waiting(reason))),
@@ -337,34 +342,49 @@ fn read_manifest(dir: &Path) -> Result<Option<Manifest>, ManifestError> {
     Ok(Some(manifest))
 }
 
+/// 每次都從頭核對大小、筆數與雜湊，全部相符才算成功。`row` 可能已經收到一部分的列，
+/// 所以失敗時呼叫端必須全部放棄。
 fn read_month(
     dir: &Path,
     month: &str,
     entry: &ManifestMonth,
-) -> Result<Vec<Vec<rusqlite::types::Value>>, String> {
-    read_month_file(dir, month, entry).map_err(|reason| format!("{month}：{reason}"))
+    row: &mut dyn FnMut(Vec<Value>) -> rusqlite::Result<()>,
+) -> Result<(), ReplaceError> {
+    let unreadable = |reason: String| ReplaceError::Unreadable(format!("{month}：{reason}"));
+    let file = fs::File::open(dir.join(month_file_name(month, &entry.sha256)))
+        .map_err(|_| unreadable("檔案還沒到".to_string()))?;
+    if !file.metadata().is_ok_and(|file| file.len() == entry.bytes) {
+        return Err(unreadable("檔案還沒下載完".to_string()));
+    }
+    let content = HashingReader {
+        inner: GzDecoder::new(file).take(MAX_MONTH_BYTES),
+        hasher: Sha256::new(),
+    };
+    let mut rows = snapshot::Rows::new(month, BufReader::new(content));
+    while let Some(values) = rows.next_row().map_err(unreadable)? {
+        row(values)?;
+    }
+    let count = rows.count;
+    if hex::encode(rows.into_inner().into_inner().hasher.finalize()) != entry.sha256 {
+        return Err(unreadable("檔案內容與目錄不符".to_string()));
+    }
+    if count != entry.rows {
+        return Err(unreadable("筆數與目錄不符".to_string()));
+    }
+    Ok(())
 }
 
-fn read_month_file(
-    dir: &Path,
-    month: &str,
-    entry: &ManifestMonth,
-) -> Result<Vec<Vec<rusqlite::types::Value>>, String> {
-    let file = fs::File::open(dir.join(month_file_name(month, &entry.sha256)))
-        .map_err(|_| "檔案還沒到".to_string())?;
-    let mut content = Vec::new();
-    GzDecoder::new(file)
-        .take(MAX_MONTH_BYTES)
-        .read_to_end(&mut content)
-        .map_err(|_| "檔案還沒下載完".to_string())?;
-    if hex::encode(Sha256::digest(&content)) != entry.sha256 {
-        return Err("檔案內容與目錄不符".to_string());
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..read]);
+        Ok(read)
     }
-    let rows = snapshot::parse(month, &content)?;
-    if rows.len() != entry.rows {
-        return Err("筆數與目錄不符".to_string());
-    }
-    Ok(rows)
 }
 
 /// 先寫入同目錄的暫存檔再改名，其他程式不會看到寫到一半的內容。

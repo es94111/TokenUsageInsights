@@ -8,13 +8,13 @@ use std::collections::HashMap;
 
 use super::*;
 use crate::db;
-use crate::pricing::{load_prepared_pricing_rules, PreparedPricingRules};
+use crate::pricing::Pricing;
 use crate::reporting::{
-    build_period_report, cursor_session_mode, group_sessions, latest_usage_entry,
-    session_durations_by_identity,
+    cursor_session_mode, group_sessions, latest_usage_entry, session_durations_by_identity,
 };
+use crate::reports;
 use crate::session_identity::SessionIdentity;
-use crate::sync::{remote_device_id, report::usage_by_device};
+use crate::sync::remote_device_id;
 
 #[derive(serde::Deserialize)]
 pub struct ModelSessionsQuery {
@@ -105,7 +105,7 @@ fn valid_model_session_date(value: &str) -> Option<String> {
         .map(|_| value.to_string())
 }
 
-pub(super) fn dated_entries(
+pub(crate) fn dated_entries(
     entries: &[db::DatedUsageEntry],
 ) -> impl Iterator<Item = (&UsageEntry, &str)> + Clone {
     entries
@@ -122,7 +122,7 @@ fn collect_model_session_details(
     entries_with_type: &[db::DatedUsageEntry],
     requested_model: &str,
     requested_mode: Option<ModelSessionMode>,
-    pricing_rules: &PreparedPricingRules,
+    pricing_rules: &Pricing,
 ) -> Vec<ModelSessionDetail> {
     // 判別逐次呼叫列所需的 import_source_id 不在 UsageEntry 上，先依分組
     // 身分預彙總顯示耗時（`:call:` 列逐次加總、其餘維持累積值語意）。
@@ -160,13 +160,13 @@ fn collect_model_session_details(
     }
 
     let mut details = Vec::new();
-    for (identity, group) in sessions_map {
-        let entries = group.entries;
+    for (identity, entries) in sessions_map {
         let mode = cursor_session_mode(&identity.assistant_type, &entries);
         if requested_mode.is_some_and(|requested| !requested.matches(mode)) {
             continue;
         }
-        let session_usage = summarize_session_usage(pricing_rules, &entries);
+        let session_usage =
+            summarize_session_usage(pricing_rules, &identity.assistant_type, &entries);
         let Some(model_usage) = session_usage
             .models
             .iter()
@@ -177,7 +177,7 @@ fn collect_model_session_details(
         let Some(first) = session_first_entries.get(&identity) else {
             continue;
         };
-        let last_entry = latest_usage_entry(&entries).unwrap_or(&first.entry);
+        let last_entry = latest_usage_entry(entries.iter().copied()).unwrap_or(&first.entry);
         let duration_ms = session_durations
             .get(&identity)
             .copied()
@@ -219,6 +219,7 @@ fn collect_model_session_details(
             duration_ms,
             total_requests,
             cost_usd: model_usage.usage.cost_usd,
+            unpriced_tokens: model_usage.usage.unpriced_tokens,
             session_model: session_usage.display_model.clone(),
             session_total_tokens: session_usage.usage.total_tokens,
             session_total_input_tokens: session_usage.usage.input_tokens,
@@ -227,6 +228,7 @@ fn collect_model_session_details(
             session_total_cache_write_tokens: session_usage.usage.cache_write_tokens,
             session_total_reasoning_tokens: session_usage.usage.reasoning_tokens,
             session_cost_usd: session_usage.usage.cost_usd,
+            session_unpriced_tokens: session_usage.usage.unpriced_tokens,
             // 以分組身分（含 parent_session_id）為準，讓前端能以完整身分
             // 單獨選取子 Agent，不會與同名獨立 session 混淆。
             parent_session_id: identity.parent_session_id.clone(),
@@ -342,7 +344,7 @@ pub async fn get_model_sessions(
             &entries,
             &model_for_query,
             mode_for_query,
-            &load_prepared_pricing_rules(),
+            &Pricing::load(),
         ))
     })
     .await
@@ -431,45 +433,13 @@ pub async fn get_monthly_details(
 
     let report = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = db::get_usage_entries_by_month(&conn, &year_month, &assistant, &scope)?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        let pricing_rules = load_prepared_pricing_rules();
-        Ok::<_, String>(Some((
-            year_month,
-            build_period_report(&entries, str::to_string, &pricing_rules),
-            usage_by_device(dated_entries(&entries), &pricing_rules),
-        )))
+        reports::monthly(&conn, &year_month, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
     match report {
-        Ok(Some((year_month, report, devices))) => Json(MonthlyDetailsResponse {
-            year_month,
-            summary: report.summary,
-            daily_breakdown: report
-                .breakdown
-                .into_iter()
-                .map(|item| MonthlyDailyBreakdown {
-                    date: item.label,
-                    total_tokens: item.usage.total_tokens,
-                    total_input_tokens: item.usage.input_tokens,
-                    total_output_tokens: item.usage.output_tokens,
-                    total_cache_read_tokens: item.usage.cache_read_tokens,
-                    total_reasoning_tokens: item.usage.reasoning_tokens,
-                    sessions_count: item.sessions_count,
-                    cost_usd: item.usage.cost_usd,
-                    agents: item.agents,
-                })
-                .collect(),
-            projects: report.projects,
-            models: report.models,
-            agent_breakdown: report.agent_breakdown,
-            devices,
-        })
-        .into_response(),
+        Ok(Some(report)) => Json(report).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "找不到該月份的使用量資料。" })),
@@ -518,45 +488,13 @@ pub async fn get_range_details(
 
     let report = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = db::get_usage_entries_by_range(&conn, &start, &end, &assistant, &scope)?;
-        if entries.is_empty() {
-            return Ok(None);
-        }
-        let pricing_rules = load_prepared_pricing_rules();
-        Ok::<_, String>(Some((
-            format!("{start}~{end}"),
-            build_period_report(&entries, str::to_string, &pricing_rules),
-            usage_by_device(dated_entries(&entries), &pricing_rules),
-        )))
+        reports::range(&conn, &start, &end, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
 
     match report {
-        Ok(Some((period, report, devices))) => Json(MonthlyDetailsResponse {
-            year_month: period,
-            summary: report.summary,
-            daily_breakdown: report
-                .breakdown
-                .into_iter()
-                .map(|item| MonthlyDailyBreakdown {
-                    date: item.label,
-                    total_tokens: item.usage.total_tokens,
-                    total_input_tokens: item.usage.input_tokens,
-                    total_output_tokens: item.usage.output_tokens,
-                    total_cache_read_tokens: item.usage.cache_read_tokens,
-                    total_reasoning_tokens: item.usage.reasoning_tokens,
-                    sessions_count: item.sessions_count,
-                    cost_usd: item.usage.cost_usd,
-                    agents: item.agents,
-                })
-                .collect(),
-            projects: report.projects,
-            models: report.models,
-            agent_breakdown: report.agent_breakdown,
-            devices,
-        })
-        .into_response(),
+        Ok(Some(report)) => Json(report).into_response(),
         Ok(None) => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "找不到該日期區間的使用量資料。" })),
@@ -574,7 +512,6 @@ pub async fn get_range_details(
 mod tests {
     use super::*;
     use crate::db::TokenStats;
-    use crate::pricing::PricingRule;
     use rusqlite::Connection;
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -598,6 +535,7 @@ mod tests {
             total: input + output,
         };
         UsageEntry {
+            merged_requests: false,
             timestamp: timestamp.to_string(),
             session_id: session_id.to_string(),
             session_name: Some(format!("Session {session_id}")),
@@ -700,26 +638,13 @@ mod tests {
                 "not-a-date",
             ),
         ];
-        let rules = [
-            PricingRule {
-                model_name: "composer-2.5".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.0,
-                output_price: 2.0,
-            },
-            PricingRule {
-                model_name: "cursor-grok-4.5".to_string(),
-                input_price: 2.0,
-                cache_input_price: 0.0,
-                output_price: 3.0,
-            },
-        ];
+        let rules = Pricing::only("composer-2.5: {input: 1, cache_input: 0, output: 2}, cursor-grok-4.5: {input: 2, cache_input: 0, output: 3}");
 
         let details = collect_model_session_details(
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Agent),
-            &PreparedPricingRules::from_rules(rules.into()),
+            &rules,
         );
 
         assert_eq!(details.len(), 2);
@@ -771,10 +696,12 @@ mod tests {
         ];
         let sessions =
             crate::reporting::group_sessions(entries.iter().map(|entry| (entry, "cursor")));
-        let summaries = crate::reporting::summarize_models_by_mode(
-            &sessions,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let pricing = Pricing::only("");
+        let sessions: Vec<_> = sessions
+            .iter()
+            .map(|(_, entries)| summarize_session_usage(&pricing, "cursor", entries))
+            .collect();
+        let summaries = crate::reporting::summarize_models_by_mode(&sessions);
 
         assert_eq!(summaries.len(), 2);
         assert!(summaries.iter().any(|summary| {
@@ -826,7 +753,7 @@ mod tests {
             &entries,
             "composer-2.5",
             Some(ModelSessionMode::Ide),
-            &PreparedPricingRules::from_rules(Vec::new()),
+            &Pricing::only(""),
         );
 
         assert_eq!(details.len(), 1);
@@ -864,12 +791,7 @@ mod tests {
             ),
         ];
 
-        let details = collect_model_session_details(
-            &entries,
-            "gpt-5",
-            None,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let details = collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(""));
 
         assert_eq!(details.len(), 2);
         assert!(details
@@ -907,12 +829,7 @@ mod tests {
             dated_entry(second, "copilot", "2026-07-10"),
         ];
 
-        let details = collect_model_session_details(
-            &entries,
-            "gpt-5",
-            None,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let details = collect_model_session_details(&entries, "gpt-5", None, &Pricing::only(""));
 
         assert_eq!(details.len(), 2);
         assert_eq!(

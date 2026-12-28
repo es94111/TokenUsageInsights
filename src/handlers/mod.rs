@@ -7,7 +7,7 @@ use crate::{
     sync::report::DeviceUsage,
 };
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 pub mod daily;
 pub mod devices;
@@ -125,6 +125,8 @@ pub struct SessionSummary {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    /// 找不到官方價格的用量，沒有計入 `cost_usd`。
+    pub unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
@@ -159,6 +161,7 @@ pub struct MonthlyDailyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }
 
@@ -185,6 +188,7 @@ pub struct ModelSessionDetail {
     pub duration_ms: u64,
     pub total_requests: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub session_model: String,
     pub session_total_tokens: u64,
     pub session_total_input_tokens: u64,
@@ -193,6 +197,7 @@ pub struct ModelSessionDetail {
     pub session_total_cache_write_tokens: u64,
     pub session_total_reasoning_tokens: u64,
     pub session_cost_usd: f64,
+    pub session_unpriced_tokens: u64,
     pub parent_session_id: Option<String>,
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
@@ -214,7 +219,7 @@ pub struct MonthlyDetailsResponse {
     pub daily_breakdown: Vec<MonthlyDailyBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
     pub(crate) devices: Vec<DeviceUsage>,
 }
 
@@ -228,6 +233,7 @@ pub struct YearlyMonthlyBreakdown {
     pub total_reasoning_tokens: u64,
     pub sessions_count: usize,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub agents: BTreeMap<String, AgentPeriodUsage>,
 }
 
@@ -238,7 +244,7 @@ pub struct YearlyDetailsResponse {
     pub monthly_breakdown: Vec<YearlyMonthlyBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
     pub(crate) devices: Vec<DeviceUsage>,
 }
 

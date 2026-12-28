@@ -2,14 +2,14 @@
 
 use super::{device, store};
 use crate::db::UsageEntry;
-use crate::pricing::PreparedPricingRules;
+use crate::pricing::Pricing;
 use crate::reporting::{group_sessions, summarize_session_usage};
 use rusqlite::Connection;
 use serde::Serialize;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Serialize)]
-pub(crate) struct DeviceInfo {
+pub struct DeviceInfo {
     pub id: String,
     pub name: String,
     pub is_local: bool,
@@ -20,15 +20,16 @@ pub(crate) struct DeviceInfo {
 
 /// 某一台電腦在查詢期間內的用量。`device_id` 省略代表本機。
 #[derive(Debug, Default, PartialEq, Serialize)]
-pub(crate) struct DeviceUsage {
+pub struct DeviceUsage {
     pub device_id: Option<String>,
     pub total_sessions: usize,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 /// 還沒有其他電腦的資料時回傳空清單，畫面維持單機的樣子。
-pub(crate) fn list_devices(conn: &Connection) -> Result<Vec<DeviceInfo>, String> {
+pub fn list_devices(conn: &Connection) -> Result<Vec<DeviceInfo>, String> {
     let remote = store::list_devices(conn)?;
     if remote.is_empty() {
         return Ok(Vec::new());
@@ -58,7 +59,7 @@ pub(crate) fn list_devices(conn: &Connection) -> Result<Vec<DeviceInfo>, String>
 /// 依電腦彙總；沒有任何遠端列時回傳空清單，單機使用者不必多算一次。
 pub(crate) fn usage_by_device<'a>(
     entries: impl Iterator<Item = (&'a UsageEntry, &'a str)> + Clone,
-    pricing_rules: &PreparedPricingRules,
+    pricing_rules: &Pricing,
 ) -> Vec<DeviceUsage> {
     let is_remote =
         |entry: &UsageEntry| super::remote_device_id(entry.source_dir_key.as_deref()).is_some();
@@ -66,14 +67,16 @@ pub(crate) fn usage_by_device<'a>(
         return Vec::new();
     }
     let mut devices: BTreeMap<Option<String>, DeviceUsage> = BTreeMap::new();
-    for (identity, group) in group_sessions(entries) {
+    for (identity, entries) in group_sessions(entries) {
         let id = super::remote_device_id(identity.source_dir_key.as_deref()).map(str::to_string);
-        let usage = summarize_session_usage(pricing_rules, &group.entries).usage;
+        let usage =
+            summarize_session_usage(pricing_rules, &identity.assistant_type, &entries).usage;
         let device = devices.entry(id.clone()).or_default();
         device.device_id = id;
         device.total_sessions += 1;
         device.total_tokens += usage.total_tokens;
         device.cost_usd += usage.cost_usd;
+        device.unpriced_tokens += usage.unpriced_tokens;
     }
     devices.into_values().collect()
 }

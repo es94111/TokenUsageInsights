@@ -8,12 +8,12 @@
 //! Session 身分（後端 `SessionIdentity`、前端 `sessionIdentityKey`）本來就包含這個
 //! 欄位，所以兩台電腦的同名 Session 會自然分開，不需要另外新增身分欄位。
 
-pub(crate) mod auto;
+pub mod auto;
 pub(crate) mod cli;
-pub(crate) mod device;
+pub mod device;
 pub(crate) mod folder;
 pub(crate) mod merge;
-pub(crate) mod report;
+pub mod report;
 pub(crate) mod snapshot;
 pub(crate) mod store;
 #[cfg(test)]
@@ -22,10 +22,12 @@ mod tests_folder;
 use uuid::Uuid;
 
 const REMOTE_KEY_PREFIX: &str = "device:";
+/// 遠大於任何真實的單筆數字。沒有上限時，一筆異常就會讓報表的總數溢位。
+pub(crate) const MAX_COUNT: i64 = 1_000_000_000_000;
 
 /// 報表要納入哪些電腦的資料。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub(crate) enum DeviceScope {
+pub enum DeviceScope {
     /// 本機加上所有已同步的電腦；完全相同的列只算一次。
     #[default]
     All,
@@ -37,7 +39,7 @@ pub(crate) enum DeviceScope {
 
 impl DeviceScope {
     /// 解析網址的 `device` 參數：省略或 `all` 代表全部，`local` 或本機 ID 代表本機。
-    pub(crate) fn parse(raw: Option<&str>, local_id: Option<&str>) -> Result<Self, String> {
+    pub fn parse(raw: Option<&str>, local_id: Option<&str>) -> Result<Self, String> {
         let value = raw.map(str::trim).unwrap_or_default();
         if value.is_empty() || value == "all" {
             return Ok(Self::All);

@@ -211,6 +211,7 @@ pub(crate) fn parse_session_usage_file(
             .to_string();
 
         entries.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: header.session_id.clone(),
             session_name: session_name.clone(),

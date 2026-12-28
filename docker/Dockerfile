@@ -22,6 +22,7 @@ ENV APP_BUILD_DATE=${APP_BUILD_DATE}
 
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
+COPY prices ./prices
 
 # 快取 crates 與 target 目錄以加速重複建置；執行檔需在同一個 RUN 內複製出快取掛載點
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

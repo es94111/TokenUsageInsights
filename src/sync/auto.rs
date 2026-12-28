@@ -27,7 +27,7 @@ const WAITING_ROUNDS_BEFORE_NOTICE: u32 = 3;
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
-pub(crate) struct AutoSyncStatus {
+pub struct AutoSyncStatus {
     /// 最近一次送出與讀取都正常的時間。
     pub last_success: Option<String>,
     pub error: Option<String>,
@@ -43,7 +43,7 @@ fn update_status(change: impl FnOnce(&mut AutoSyncStatus)) {
 }
 
 /// 沒有開啟自動同步時回傳 `None`。
-pub(crate) fn status() -> Option<AutoSyncStatus> {
+pub fn status() -> Option<AutoSyncStatus> {
     match device::load() {
         Ok(device) => device?.auto_sync_folder.map(|_| {
             STATUS
@@ -58,12 +58,12 @@ pub(crate) fn status() -> Option<AutoSyncStatus> {
     }
 }
 
-pub(crate) struct AutoSync {
+pub struct AutoSync {
     stop: mpsc::Sender<()>,
     finished: tokio::sync::oneshot::Receiver<()>,
 }
 
-pub(crate) fn start() -> AutoSync {
+pub fn start() -> AutoSync {
     let (stop, stopped) = mpsc::channel();
     let (done, finished) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
@@ -74,7 +74,7 @@ pub(crate) fn start() -> AutoSync {
 }
 
 impl AutoSync {
-    pub(crate) async fn shutdown(self) {
+    pub async fn shutdown(self) {
         drop(self.stop);
         if tokio::time::timeout(SHUTDOWN_GRACE, self.finished)
             .await

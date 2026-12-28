@@ -17,8 +17,66 @@ struct CodexTokenUsage {
     total_tokens: u64,
 }
 
+/// Codex 會把一段時間沒用的記錄檔壓縮成 `.jsonl.zst`，內容不變。
+const COMPRESSED_SUFFIX: &str = ".zst";
+
 pub(super) fn find_codex_session_files(dir: &Path) -> Vec<PathBuf> {
-    find_jsonl_files(dir)
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            files.extend(find_codex_session_files(&path));
+        } else if path.is_file()
+            && uncompressed_name(&path.to_string_lossy())
+                .to_ascii_lowercase()
+                .ends_with(".jsonl")
+        {
+            files.push(path);
+        }
+    }
+    files
+}
+
+/// 去掉壓縮的副檔名，壓縮前後才會是同一個記錄檔。
+pub(super) fn uncompressed_name(path: &str) -> &str {
+    match path.len().checked_sub(COMPRESSED_SUFFIX.len()) {
+        Some(at) if path.is_char_boundary(at) => {
+            let (name, suffix) = path.split_at(at);
+            if suffix.eq_ignore_ascii_case(COMPRESSED_SUFFIX) {
+                name
+            } else {
+                path
+            }
+        }
+        _ => path,
+    }
+}
+
+/// 開啟記錄檔，壓縮過的邊讀邊解壓。
+pub(crate) fn open_transcript(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
+    let file = BufReader::new(File::open(path)?);
+    let name = path.to_string_lossy();
+    if uncompressed_name(&name).len() == name.len() {
+        return Ok(Box::new(file));
+    }
+    let decoder = ruzstd::decoding::StreamingDecoder::new(file)
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    Ok(Box::new(BufReader::new(decoder)))
+}
+
+/// 記錄檔現在的位置：原本的檔案，或 Codex 壓縮之後的版本。
+pub(crate) fn existing_transcript(path: PathBuf) -> PathBuf {
+    if path.exists() {
+        return path;
+    }
+    let mut compressed = path.clone().into_os_string();
+    compressed.push(COMPRESSED_SUFFIX);
+    let compressed = PathBuf::from(compressed);
+    if compressed.exists() {
+        compressed
+    } else {
+        path
+    }
 }
 
 fn codex_content_to_text(content: &serde_json::Value) -> String {
@@ -110,56 +168,42 @@ fn codex_usage_to_stats(usage: CodexTokenUsage) -> TokenStats {
     }
 }
 
-fn codex_usage_delta_to_stats(
+/// 這一筆新增的用量。
+///
+/// `total_token_usage` 是整段對話的累計值。續接對話會換新的記錄檔，累計值卻接著算，
+/// 所以每個檔案的第一筆不能當成新增；要用同一筆裡的 `last_token_usage`（這次呼叫）。
+fn codex_usage_delta(
     previous: Option<&CodexTokenUsage>,
     current: &CodexTokenUsage,
+    last: Option<&CodexTokenUsage>,
 ) -> TokenStats {
-    let (
-        input_tokens,
-        cached_input_tokens,
-        cache_write_input_tokens,
-        output_tokens,
-        reasoning_output_tokens,
-    ) = match previous {
-        Some(previous)
-            if current.input_tokens >= previous.input_tokens
-                && current.cached_input_tokens >= previous.cached_input_tokens
-                && current.cache_write_input_tokens >= previous.cache_write_input_tokens
-                && current.output_tokens >= previous.output_tokens
-                && current.reasoning_output_tokens >= previous.reasoning_output_tokens =>
-        {
-            (
-                current.input_tokens - previous.input_tokens,
-                current.cached_input_tokens - previous.cached_input_tokens,
-                current.cache_write_input_tokens - previous.cache_write_input_tokens,
-                current.output_tokens - previous.output_tokens,
-                current.reasoning_output_tokens - previous.reasoning_output_tokens,
-            )
-        }
-        _ => (
-            current.input_tokens,
-            current.cached_input_tokens,
-            current.cache_write_input_tokens,
-            current.output_tokens,
-            current.reasoning_output_tokens,
-        ),
-    };
-
-    let cache_read = cached_input_tokens;
-    let cache_write = cache_write_input_tokens;
-    let input = input_tokens.saturating_sub(cache_read);
-    let output = output_tokens;
-    let total = input_tokens.saturating_add(output);
-
+    let added = previous
+        .and_then(|previous| {
+            Some(CodexTokenUsage {
+                input_tokens: current.input_tokens.checked_sub(previous.input_tokens)?,
+                cached_input_tokens: current
+                    .cached_input_tokens
+                    .checked_sub(previous.cached_input_tokens)?,
+                cache_write_input_tokens: current
+                    .cache_write_input_tokens
+                    .checked_sub(previous.cache_write_input_tokens)?,
+                output_tokens: current.output_tokens.checked_sub(previous.output_tokens)?,
+                reasoning_output_tokens: current
+                    .reasoning_output_tokens
+                    .checked_sub(previous.reasoning_output_tokens)?,
+                total_tokens: 0,
+            })
+        })
+        .unwrap_or_else(|| last.unwrap_or(current).clone());
     TokenStats {
-        input,
-        output,
-        cache_read: Some(cache_read),
-        cache_write: Some(cache_write),
+        input: added.input_tokens.saturating_sub(added.cached_input_tokens),
+        output: added.output_tokens,
+        cache_read: Some(added.cached_input_tokens),
+        cache_write: Some(added.cache_write_input_tokens),
         cache_write_5m: None,
         cache_write_1h: None,
-        reasoning: Some(reasoning_output_tokens),
-        total,
+        reasoning: Some(added.reasoning_output_tokens),
+        total: added.input_tokens.saturating_add(added.output_tokens),
     }
 }
 
@@ -176,11 +220,14 @@ pub(super) struct CodexSessionParse {
 pub(super) fn parse_codex_session_file_with_diagnostics(
     filepath: &Path,
 ) -> Result<CodexSessionParse, String> {
-    let file = File::open(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
-    let reader = BufReader::new(file);
+    let reader = open_transcript(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
     let fallback_session_id = filepath
-        .file_stem()
-        .and_then(|stem| stem.to_str())
+        .file_name()
+        .and_then(|name| {
+            Path::new(uncompressed_name(name.to_str()?))
+                .file_stem()?
+                .to_str()
+        })
         .unwrap_or("unknown-session")
         .trim_start_matches("rollout-")
         .to_string();
@@ -366,7 +413,11 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
         }
 
         if event_type == "turn_context"
-            || (event_type == "event_msg" && payload_type == "token_count")
+            || (event_type == "event_msg"
+                && matches!(
+                    payload_type,
+                    "token_count" | "task_started" | "task_complete"
+                ))
         {
             turn_and_token_events.push(event);
         }
@@ -384,8 +435,20 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     let mut model_for_turn = current_model.clone();
     let mut effort_for_turn = reasoning_effort.clone();
     let mut previous_total_usage: Option<CodexTokenUsage> = None;
+    // 分岔、壓縮歷史或子代理的記錄檔，會在第一個回合開始之前重送上一段的用量，
+    // 那已經記在原本的檔案。這時還沒有完成過任何回合；舊版的記錄沒有回合標記。
+    let kind = |event: &serde_json::Value| {
+        let kind = event.get("payload")?.get("type")?.as_str()?;
+        matches!(kind, "task_started" | "task_complete").then(|| kind.to_owned())
+    };
+    let first_mark = turn_and_token_events.iter().find_map(kind);
+    let mut before_first_turn = first_mark.as_deref() == Some("task_started");
 
     for event in turn_and_token_events {
+        if kind(&event).is_some() {
+            before_first_turn = false;
+            continue;
+        }
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let timestamp = event
             .get("timestamp")
@@ -419,15 +482,17 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             Some(info) => info,
             None => continue,
         };
-        let total_usage = match info
-            .get("total_token_usage")
-            .cloned()
-            .and_then(|value| serde_json::from_value::<CodexTokenUsage>(value).ok())
-        {
-            Some(usage) => usage,
-            None => continue,
+        let usage =
+            |name: &str| serde_json::from_value::<CodexTokenUsage>(info.get(name)?.clone()).ok();
+        let Some(total_usage) = usage("total_token_usage") else {
+            continue;
         };
-        let delta_tokens = codex_usage_delta_to_stats(previous_total_usage.as_ref(), &total_usage);
+        let delta_tokens = if before_first_turn {
+            codex_usage_delta(Some(&total_usage), &total_usage, None)
+        } else {
+            let last = usage("last_token_usage");
+            codex_usage_delta(previous_total_usage.as_ref(), &total_usage, last.as_ref())
+        };
         previous_total_usage = Some(total_usage.clone());
 
         let context = info
@@ -440,6 +505,7 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             });
 
         results.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: session_id.clone(),
             session_name: session_name

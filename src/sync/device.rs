@@ -9,7 +9,7 @@ const DEVICE_FILE: &str = "device.json";
 const MAX_NAME_CHARS: usize = 60;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(crate) struct LocalDevice {
+pub struct LocalDevice {
     pub id: String,
     pub name: String,
     /// 自動同步使用的共用資料夾；省略代表沒有開啟。
@@ -22,7 +22,7 @@ fn device_file() -> PathBuf {
 }
 
 /// 讀取既有身分；從未啟用同步時回傳 `None`，不會順手建立檔案。
-pub(crate) fn load() -> Result<Option<LocalDevice>, String> {
+pub fn load() -> Result<Option<LocalDevice>, String> {
     load_from(&device_file())
 }
 

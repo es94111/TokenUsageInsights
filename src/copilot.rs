@@ -14,7 +14,12 @@ use std::path::Path;
 // 歧義判定時再升版（7）：讓先前已對帳過的 App／CLI session 重新對帳，重建被
 // 錯歸的 SQLite-only 回合，而不只是讓全新 fixture 通過（review 4472095861）。
 // 完全沒有專屬事件的子 Agent 也改依共享提示邊界歸屬 SQLite-only 回合時升版（8）。
-pub(crate) const PARSER_VERSION: u32 = 8;
+// SQLite 沒有記錄子代理的呼叫改由事件檔補上，並接受重複使用的呼叫編號時升版（10）。
+// 9 曾經用在沒有發布的版本，不可以再用：相同的版號會讓舊資料被當成已經處理過。
+pub(crate) const PARSER_VERSION: u32 = 10;
+
+/// 供應商重複使用編號的呼叫，改用事件自己的編號識別。
+pub(crate) const REUSED_ID: &str = "event-id:";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Metrics {
@@ -262,16 +267,27 @@ pub(crate) fn read_calls(
             .ok_or("Copilot 用量缺少穩定識別碼")?
             .to_owned();
         let metrics = Metrics::from_usage(&usage)?;
-        let key = (source_session.to_owned(), agent_id.clone(), identity);
+        let timestamp = parse_timestamp(event.timestamp.as_deref().ok_or("Copilot 用量缺少時間")?)?;
+        let mut key = (source_session.to_owned(), agent_id.clone(), identity);
+        // 有些自訂供應商會重複使用編號，例如每次重開都從 `chatcmpl-1` 開始。時間不同
+        // 就是另一次呼叫，用事件自己的編號區分。
+        let reused = identities
+            .get(&key)
+            .is_some_and(|&idx: &usize| calls[idx].timestamp != timestamp);
+        if reused {
+            let id = event.id.as_deref().filter(|id| !id.is_empty());
+            key.2 = id.ok_or("Copilot 相同用量識別碼的內容不一致")?.to_owned();
+        }
         let call = Call {
             turn_no: Some(state.turn_no()),
             native_identity: None,
             reasoning_effort: usage["reasoningEffort"].as_str().map(str::to_owned),
             identity: format!(
-                "event:{}",
+                "{}{}",
+                if reused { REUSED_ID } else { "event:" },
                 serde_json::to_string(&key).map_err(|e| e.to_string())?
             ),
-            timestamp: parse_timestamp(event.timestamp.as_deref().ok_or("Copilot 用量缺少時間")?)?,
+            timestamp,
             model: usage["model"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -339,13 +355,38 @@ fn within_pairing_window(left: DateTime<Utc>, right: DateTime<Utc>) -> bool {
         .is_some_and(|delta| delta.unsigned_abs() <= 1_000_000)
 }
 
+/// 舊版 Copilot 的 SQLite 沒有記錄子代理，事件檔有。時間、模型與所有數字都相同時
+/// 是同一次呼叫，補上子代理才配對得起來；否則會被當成主代理的另一次呼叫。
+fn adopt_agents(transcript: &[Call], native: &mut [Call]) {
+    let key = |call: &Call| (call.timestamp, call.model.clone(), call.metrics.clone());
+    let mut agents: HashMap<_, Vec<Option<String>>> = HashMap::new();
+    for call in transcript {
+        agents
+            .entry(key(call))
+            .or_default()
+            .push(call.agent_id.clone());
+    }
+    for call in native.iter_mut() {
+        let Some(found) = agents.get_mut(&key(call)) else {
+            continue;
+        };
+        // 相同的優先，剩下的才用來補上。
+        if let Some(at) = found.iter().position(|agent| *agent == call.agent_id) {
+            found.swap_remove(at);
+        } else if call.agent_id.is_none() {
+            call.agent_id = found.pop().flatten();
+        }
+    }
+}
+
 /// SQLite has no API identity. Match the two representations one-to-one,
 /// keeping transcript timestamps (including the correct side of midnight).
 /// Refuse ambiguous nearby calls rather than silently double-counting them.
 pub(crate) fn merge_calls(
     mut transcript: Vec<Call>,
-    native: Vec<Call>,
+    mut native: Vec<Call>,
 ) -> Result<Vec<Call>, String> {
+    adopt_agents(&transcript, &mut native);
     let mut candidates: HashMap<Signature, Vec<usize>> = HashMap::new();
     for (index, call) in transcript.iter().enumerate() {
         candidates.entry(call.into()).or_default().push(index);
@@ -539,6 +580,46 @@ mod tests {
             assert_eq!(merged[0].turn_no, Some(2));
             assert_eq!(merged[0].native_identity.as_deref(), Some("sqlite:1"));
         }
+    }
+
+    #[test]
+    fn a_provider_that_reuses_call_ids_keeps_every_call() {
+        let reuse = |event_id: &str, time: &str, output: u64| {
+            let mut event = event(event_id, time);
+            event["data"]["usage"]["accounting"]["usageId"] = json!("chatcmpl-1");
+            event["data"]["usage"]["outputTokens"] = json!(output);
+            event
+        };
+        let first = reuse("e1", "2026-07-22T10:00:00Z", 10);
+        let second = reuse("e2", "2026-07-22T11:00:00Z", 20);
+        // 同一個事件寫了兩次仍然只算一次。
+        let calls = read(&[first.clone(), second.clone(), second], "", false).unwrap();
+        let outputs: Vec<_> = calls.iter().map(|call| call.metrics.output).collect();
+        assert_eq!(outputs, [10, 20]);
+        assert_ne!(calls[0].identity, calls[1].identity);
+        // 同一時間、同一編號卻有不同數字，無法判斷哪個正確。
+        let clash = reuse("e3", "2026-07-22T10:00:00Z", 30);
+        assert!(read(&[first, clash], "", false).is_err());
+    }
+
+    #[test]
+    fn a_native_call_without_an_agent_joins_the_event_that_names_it() {
+        let mut child = call("2026-07-22T10:00:00Z");
+        child.agent_id = Some("child".into());
+        let mut native = call("2026-07-22T10:00:00Z");
+        native.identity = "sqlite:1".into();
+        let merged = merge_calls(vec![child.clone()], vec![native.clone()]).unwrap();
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].agent_id.as_deref(), Some("child"));
+        assert_eq!(merged[0].native_identity.as_deref(), Some("sqlite:1"));
+
+        // 主代理與子代理剛好相同時，各自配對自己的那一筆。
+        let main = call("2026-07-22T10:00:00Z");
+        let mut other = native.clone();
+        other.identity = "sqlite:2".into();
+        let merged = merge_calls(vec![main, child], vec![native, other]).unwrap();
+        assert_eq!(merged.len(), 2);
+        assert!(merged.iter().all(|call| call.native_identity.is_some()));
     }
 
     #[test]

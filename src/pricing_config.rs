@@ -1,268 +1,206 @@
+//! 讀取 `config.yaml` 的 `pricing.models` 自訂價格。
+
+use crate::prices::{matcher::PriceIndex, Tokens, Unpriced, Usage};
+use serde::Serialize;
 use serde_yaml_ng::{Mapping, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::pricing::{parse_threshold_rule, PricingEntry, PricingRule};
-
-/// 「費用標準」表格中標示自訂價格來源的部署類型文字。
-const CUSTOM_DEPLOYMENT: &str = "config.yaml 自訂";
-const ALIAS_DEPLOYMENT: &str = "config.yaml 別名";
-
-/// `config.yaml` 的 `pricing.models` 解析結果。
-#[derive(Debug, Default)]
-pub(crate) struct PricingOverrides {
-    /// 自訂數值價格（設定檔順序），會排在 pricing.csv 規則之前。
-    pub(crate) rules: Vec<PricingRule>,
-    /// 正規化別名 → 已解析的目標模型標籤。
-    pub(crate) aliases: Vec<(String, String)>,
-    /// 供「費用標準」表格與啟動訊息顯示的列。
-    pub(crate) entries: Vec<PricingEntry>,
-    /// 別名原名 → 目標模型標籤（啟動訊息用）。
-    pub(crate) alias_targets: Vec<(String, String)>,
-    pub(crate) config_path: Option<PathBuf>,
-    pub(crate) warnings: Vec<String>,
+/// 美元／每百萬 token。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct OwnRates {
+    pub input: f64,
+    pub cache_input: f64,
+    pub output: f64,
+    #[serde(skip)]
+    pub(crate) claude: bool,
 }
 
-/// 讀取 `config.yaml` 的 `pricing` 區塊；任何錯誤都只回報 warning，不影響看板。
-pub(crate) fn load_overrides(base_rules: &[PricingRule]) -> PricingOverrides {
-    let (path, content) = match crate::config::read_config_file() {
-        Ok(Some(found)) => found,
-        Ok(None) => return PricingOverrides::default(),
-        Err(error) => {
-            let mut overrides = PricingOverrides::default();
-            overrides.warnings.push(error);
-            return overrides;
-        }
-    };
-    let mut overrides = parse_overrides(&content, &path, base_rules);
-    overrides.config_path = Some(path);
-    overrides
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OwnPrice {
+    Fixed(OwnRates),
+    /// 官方價格檔的模型，仍要依用量時間查價。
+    SameAs(String),
 }
 
-/// 解析設定檔內容；抽離檔案讀取以便測試。
-pub(crate) fn parse_overrides(
-    content: &str,
-    config_path: &Path,
-    base_rules: &[PricingRule],
-) -> PricingOverrides {
-    let mut overrides = PricingOverrides::default();
-    let document: Value = match serde_yaml_ng::from_str(content) {
-        Ok(value) => value,
-        Err(error) => {
-            overrides.warnings.push(format!(
-                "{} 設定格式錯誤，pricing 自訂價格未載入：{error}",
-                config_path.display()
-            ));
-            return overrides;
-        }
-    };
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct OwnModel {
+    pub name: String,
+    pub price: OwnPrice,
+}
 
-    let Some(pricing) = document.get("pricing").filter(|value| !value.is_null()) else {
-        return overrides;
-    };
-    let Value::Mapping(pricing) = pricing else {
-        overrides.warnings.push(format!(
-            "{} 的 pricing 必須是對照表，格式為 `pricing: {{ models: {{ ... }} }}`",
-            config_path.display()
-        ));
-        return overrides;
-    };
-    // 打錯鍵名時若不提示，使用者只會看到費用仍然估算失敗。
-    let unknown: Vec<String> = pricing
-        .keys()
-        .filter_map(|key| key.as_str())
-        .filter(|key| *key != "models")
-        .map(str::to_string)
-        .collect();
-    if !unknown.is_empty() {
-        overrides.warnings.push(format!(
-            "{} 的 pricing 只支援 models 鍵，已忽略：{}",
-            config_path.display(),
-            unknown.join("、")
-        ));
+#[derive(Debug, Default, Serialize)]
+pub struct OwnPrices {
+    pub models: Vec<OwnModel>,
+    pub warnings: Vec<String>,
+    pub config_path: Option<PathBuf>,
+}
+
+/// 任何錯誤都只回報警告，其餘有效的項目照常生效。
+pub fn load(official: &PriceIndex) -> OwnPrices {
+    match crate::config::read_config_file() {
+        Ok(Some((path, content))) => parse(&content, &path, official),
+        Ok(None) => OwnPrices::default(),
+        Err(error) => OwnPrices {
+            warnings: vec![error],
+            ..OwnPrices::default()
+        },
     }
-    let Some(models) = pricing.get("models").filter(|value| !value.is_null()) else {
-        return overrides;
+}
+
+/// 忽略大小寫與符號。
+pub(crate) fn normalize(name: &str) -> String {
+    name.to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+pub(crate) fn parse(content: &str, path: &Path, official: &PriceIndex) -> OwnPrices {
+    let mut own = OwnPrices {
+        config_path: Some(path.to_path_buf()),
+        ..OwnPrices::default()
     };
-    let Value::Mapping(models) = models else {
-        overrides.warnings.push(format!(
-            "{} 的 pricing.models 必須是「模型名稱: 價格」對照表",
-            config_path.display()
-        ));
-        return overrides;
+    let file = path.display();
+    let models = match models_section(content) {
+        Ok(models) => models,
+        Err(problem) => {
+            own.warnings.push(format!("{file} {problem}"));
+            return own;
+        }
     };
 
-    let mut aliases: Vec<(String, String)> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut fixed: HashMap<String, OwnRates> = HashMap::new();
+    let mut aliases: HashMap<String, String> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
     for (key, value) in models {
-        let Some(raw_name) = key.as_str() else {
-            overrides.warnings.push(format!(
-                "{} 的 pricing.models 有非字串的模型名稱，已忽略",
-                config_path.display()
-            ));
-            continue;
+        let name = key.as_str().unwrap_or_default().trim().to_string();
+        let id = normalize(&name);
+        let problem = if id.is_empty() {
+            Some("不是有效的模型名稱".to_string())
+        } else if fixed.contains_key(&id) || aliases.contains_key(&id) {
+            Some("與先前的名稱重複（比對時忽略大小寫與符號）".to_string())
+        } else if let Value::String(target) = &value {
+            aliases.insert(id, target.trim().to_string());
+            None
+        } else {
+            parse_rates(&name, &value)
+                .map(|rates| fixed.insert(id, rates))
+                .err()
         };
-        let name = raw_name.trim().to_string();
-        if name.is_empty() {
-            overrides.warnings.push(format!(
-                "{} 的 pricing.models 有空白的模型名稱，已忽略",
-                config_path.display()
-            ));
-            continue;
-        }
-        let normalized = normalize(&name);
-        if normalized.is_empty() {
-            overrides
+        match problem {
+            Some(problem) => own
                 .warnings
-                .push(format!("{name} 不是有效的模型名稱，已忽略"));
-            continue;
-        }
-        if !seen.insert(normalized) {
-            overrides.warnings.push(format!(
-                "{} 的 pricing.models.{name} 與先前的名稱重複（比對時忽略大小寫與符號），已忽略",
-                config_path.display()
-            ));
-            continue;
-        }
-
-        match value {
-            Value::String(target) => {
-                let target = target.trim();
-                if target.is_empty() {
-                    overrides.warnings.push(format!(
-                        "{} 的 pricing.models.{name} 已忽略：別名不可為空白字串",
-                        config_path.display()
-                    ));
-                    continue;
-                }
-                aliases.push((name, target.to_string()));
-            }
-            _ => match parse_prices(value) {
-                Ok((input_price, cache_input_price, output_price)) => {
-                    overrides.rules.push(PricingRule {
-                        model_name: name.clone(),
-                        input_price,
-                        cache_input_price,
-                        output_price,
-                    });
-                    overrides.entries.push(PricingEntry {
-                        model_name: name,
-                        deployment_type: CUSTOM_DEPLOYMENT.to_string(),
-                        unit: "1M Tokens".to_string(),
-                        input_price,
-                        cache_input_price,
-                        output_price,
-                        batch_api_price: "N/A".to_string(),
-                    });
-                }
-                Err(reason) => overrides.warnings.push(format!(
-                    "{} 的 pricing.models.{name} 已忽略：{reason}",
-                    config_path.display()
-                )),
-            },
+                .push(format!("{file} 的 pricing.models.{name} 已忽略：{problem}")),
+            None => names.push(name),
         }
     }
 
-    let alias_map: HashMap<String, (String, String)> = aliases
-        .iter()
-        .map(|(name, target)| (normalize(name), (name.clone(), target.clone())))
-        .collect();
-    let available: Vec<PricingRule> = overrides
-        .rules
-        .iter()
-        .cloned()
-        .chain(base_rules.iter().cloned())
-        .collect();
-
-    for (name, _) in &aliases {
-        let key = normalize(name);
-        match resolve_alias(&key, &alias_map, &available) {
-            Ok((label, rule)) => {
-                overrides.aliases.push((key, label.clone()));
-                overrides.alias_targets.push((name.clone(), label));
-                overrides.entries.push(PricingEntry {
-                    model_name: name.clone(),
-                    deployment_type: ALIAS_DEPLOYMENT.to_string(),
-                    unit: "1M Tokens".to_string(),
-                    input_price: rule.input_price,
-                    cache_input_price: rule.cache_input_price,
-                    output_price: rule.output_price,
-                    batch_api_price: "N/A".to_string(),
-                });
-            }
-            Err(reason) => overrides.warnings.push(format!(
-                "{} 的 pricing.models.{name} 已忽略：{reason}",
-                config_path.display()
-            )),
+    for name in names {
+        match resolve(&name, &fixed, &aliases, official) {
+            Ok(price) => own.models.push(OwnModel { name, price }),
+            Err(problem) => own
+                .warnings
+                .push(format!("{file} 的 pricing.models.{name} 已忽略：{problem}")),
         }
     }
-
-    overrides
+    own
 }
 
-/// 啟動訊息：列出已載入的自訂價格與所有被忽略的設定；沒有任何內容時回傳 `None`。
-pub(crate) fn startup_report(overrides: &PricingOverrides) -> Option<String> {
-    if overrides.entries.is_empty() && overrides.warnings.is_empty() {
-        return None;
+fn models_section(content: &str) -> Result<Mapping, String> {
+    let document: Value = serde_yaml_ng::from_str(content)
+        .map_err(|error| format!("設定格式錯誤，pricing 自訂價格未載入：{error}"))?;
+    let section = |parent: &Value, key: &str| parent.get(key).cloned().unwrap_or(Value::Null);
+    let pricing = match section(&document, "pricing") {
+        Value::Null => return Ok(Mapping::new()),
+        Value::Mapping(pricing) => pricing,
+        _ => return Err("的 pricing 必須是對照表：`pricing: { models: { ... } }`".to_string()),
+    };
+    // 打錯鍵名時若不提示，使用者只會看到模型仍然未計價。
+    if let Some(unknown) = pricing.keys().find(|key| key.as_str() != Some("models")) {
+        let unknown = unknown.as_str().unwrap_or("?");
+        return Err(format!("的 pricing 只支援 models 鍵，不支援 {unknown}"));
     }
+    match section(&Value::Mapping(pricing), "models") {
+        Value::Null => Ok(Mapping::new()),
+        Value::Mapping(models) => Ok(models),
+        _ => Err("的 pricing.models 必須是「模型名稱: 價格」對照表".to_string()),
+    }
+}
 
-    let location = overrides
-        .config_path
-        .as_ref()
-        .map(|path| format!("，設定檔：{}", path.display()))
-        .unwrap_or_default();
-    let mut lines = Vec::new();
-    if !overrides.entries.is_empty() {
-        lines.push(format!(
-            "💰 已載入 config.yaml 自訂模型價格：{} 筆{location}",
-            overrides.entries.len()
-        ));
-        for entry in &overrides.entries {
-            if entry.deployment_type == ALIAS_DEPLOYMENT {
-                let target = overrides
-                    .alias_targets
-                    .iter()
-                    .find(|(name, _)| name == &entry.model_name)
-                    .map(|(_, target)| target.as_str())
-                    .unwrap_or("?");
-                lines.push(format!(
-                    "   • {}：等同「{target}」（沿用該模型的完整價格規則）",
-                    entry.model_name
-                ));
-            } else {
-                lines.push(format!(
-                    "   • {}：輸入 ${:.2}／快取輸入 ${:.2}／輸出 ${:.2}（每 1M tokens）",
-                    entry.model_name,
-                    entry.input_price,
-                    entry.cache_input_price,
-                    entry.output_price
-                ));
-            }
+fn resolve(
+    name: &str,
+    fixed: &HashMap<String, OwnRates>,
+    aliases: &HashMap<String, String>,
+    official: &PriceIndex,
+) -> Result<OwnPrice, String> {
+    let mut current = name;
+    let mut visited = HashSet::new();
+    loop {
+        let id = normalize(current);
+        if let Some(rates) = fixed.get(&id) {
+            return Ok(OwnPrice::Fixed(*rates));
         }
+        let Some(target) = aliases.get(&id) else {
+            break;
+        };
+        if !visited.insert(id) {
+            return Err("別名互相指向或指回自己".to_string());
+        }
+        current = target;
     }
-    for warning in &overrides.warnings {
-        lines.push(format!("⚠️ {warning}"));
+    let known = official.price(&Usage {
+        agent: "",
+        model: current,
+        at: chrono::Utc::now(),
+        tokens: Tokens::default(),
+        merged: false,
+    });
+    match known {
+        Err(Unpriced::UnknownModel | Unpriced::NoModelName) => Err(format!(
+            "官方價格檔沒有「{current}」。請寫完整的模型名稱，例如 gpt-5.5 或 github-copilot/mai-code-2"
+        )),
+        _ => Ok(OwnPrice::SameAs(current.to_string())),
     }
-
-    Some(lines.join("\n"))
 }
 
-fn normalize(name: &str) -> String {
-    parse_threshold_rule(name).0
+impl OwnPrices {
+    /// 啟動訊息；沒有自訂價格時不顯示。
+    pub fn summary(&self) -> Option<String> {
+        if self.models.is_empty() {
+            return None;
+        }
+        let path = self.config_path.as_deref().unwrap_or(Path::new(""));
+        let mut lines = vec![format!(
+            "💰 已載入自訂模型價格：{} 筆，設定檔：{}",
+            self.models.len(),
+            path.display()
+        )];
+        lines.extend(self.models.iter().map(|model| match &model.price {
+            OwnPrice::SameAs(target) => format!("   • {}：等同「{target}」", model.name),
+            OwnPrice::Fixed(rates) => format!(
+                "   • {}：輸入 ${}／快取輸入 ${}／輸出 ${}（每 1M tokens）",
+                model.name, rates.input, rates.cache_input, rates.output
+            ),
+        }));
+        Some(lines.join("\n"))
+    }
 }
 
-fn parse_prices(value: &Value) -> Result<(f64, f64, f64), String> {
+fn parse_rates(name: &str, value: &Value) -> Result<OwnRates, String> {
     let Value::Mapping(map) = value else {
-        return Err("值必須是模型名稱字串（別名）或含 input／output 的價格對照表".to_string());
+        return Err("值必須是模型名稱（別名）或含 input／output 的價格對照表".to_string());
     };
-    let input_price = price_field(map, "input")?;
-    let output_price = price_field(map, "output")?;
-    let cache_input_price = match map.get("cache_input") {
-        None => 0.0,
-        Some(value) if value.is_null() => 0.0,
-        Some(value) => price_value(value, "cache_input")?,
-    };
-    Ok((input_price, cache_input_price, output_price))
+    Ok(OwnRates {
+        input: price_field(map, "input")?,
+        cache_input: match map.get("cache_input") {
+            None | Some(Value::Null) => 0.0,
+            Some(value) => price_value(value, "cache_input")?,
+        },
+        output: price_field(map, "output")?,
+        claude: name.to_ascii_lowercase().contains("claude"),
+    })
 }
 
 fn price_field(map: &Mapping, key: &str) -> Result<f64, String> {
@@ -285,330 +223,84 @@ fn price_value(value: &Value, key: &str) -> Result<f64, String> {
     Ok(number)
 }
 
-/// 解析別名鏈結，回傳（目標模型標籤, 目標規則）。
-fn resolve_alias<'a>(
-    alias_key: &str,
-    alias_map: &HashMap<String, (String, String)>,
-    rules: &'a [PricingRule],
-) -> Result<(String, &'a PricingRule), String> {
-    let mut visited = HashSet::new();
-    let mut current = alias_key.to_string();
-    loop {
-        if !visited.insert(current.clone()) {
-            return Err("別名循環：別名互相指向或指回自己".to_string());
-        }
-        let Some((_, target)) = alias_map.get(&current) else {
-            return Err(format!("別名「{current}」不存在"));
-        };
-        let (target_base, _) = parse_threshold_rule(target);
-        if target_base.is_empty() {
-            return Err(format!("別名目標「{target}」不是有效的模型名稱"));
-        }
-        if alias_map.contains_key(&target_base) {
-            current = target_base;
-            continue;
-        }
-        let label = find_target_label(target, &target_base, rules)?;
-        let rule = rules
-            .iter()
-            .find(|rule| rule.model_name == label)
-            .ok_or_else(|| format!("找不到模型「{target}」對應的價格規則"))?;
-        return Ok((label, rule));
-    }
-}
-
-/// 在現有規則中找出別名目標的標籤：先精確比對基底名稱，再退回唯一的 contains 比對。
-fn find_target_label(
-    target: &str,
-    target_base: &str,
-    rules: &[PricingRule],
-) -> Result<String, String> {
-    let mut exact_generic: Option<&str> = None;
-    let mut exact_any: Option<&str> = None;
-    let mut contains: Vec<&str> = Vec::new();
-    for rule in rules {
-        let (base, threshold) = parse_threshold_rule(&rule.model_name);
-        if base.is_empty() {
-            continue;
-        }
-        if base == target_base {
-            if exact_any.is_none() {
-                exact_any = Some(rule.model_name.as_str());
-            }
-            if threshold.is_none() && exact_generic.is_none() {
-                exact_generic = Some(rule.model_name.as_str());
-            }
-        } else if base.contains(target_base) || target_base.contains(&base) {
-            contains.push(rule.model_name.as_str());
-        }
-    }
-
-    if let Some(label) = exact_generic.or(exact_any) {
-        return Ok(label.to_string());
-    }
-    if contains.len() == 1 {
-        return Ok(contains[0].to_string());
-    }
-    if contains.len() > 1 {
-        let candidates = contains
-            .iter()
-            .take(3)
-            .map(|label| format!("「{label}」"))
-            .collect::<Vec<_>>()
-            .join("、");
-        return Err(format!(
-            "目標「{target}」對應到多個價格規則（{candidates}），請改用完整的模型名稱"
-        ));
-    }
-
-    let mut suggestions: Vec<(&str, usize)> = rules
-        .iter()
-        .filter_map(|rule| {
-            let (base, _) = parse_threshold_rule(&rule.model_name);
-            if base.is_empty() {
-                return None;
-            }
-            Some((
-                rule.model_name.as_str(),
-                base.len().abs_diff(target_base.len()),
-            ))
-        })
-        .collect();
-    suggestions.sort_by_key(|(_, distance)| *distance);
-    let hint = suggestions
-        .iter()
-        .take(3)
-        .map(|(label, _)| format!("「{label}」"))
-        .collect::<Vec<_>>()
-        .join("、");
-    if hint.is_empty() {
-        Err(format!("找不到模型「{target}」對應的價格規則"))
-    } else {
-        Err(format!(
-            "找不到模型「{target}」對應的價格規則，相近的標籤有：{hint}"
-        ))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::prices::PriceBook;
 
-    fn rule(name: &str, input: f64, cache: f64, output: f64) -> PricingRule {
-        PricingRule {
-            model_name: name.to_string(),
-            input_price: input,
-            cache_input_price: cache,
-            output_price: output,
-        }
-    }
-
-    fn parse(yaml: &str, base_rules: &[PricingRule]) -> PricingOverrides {
-        parse_overrides(yaml, Path::new("config.yaml"), base_rules)
+    fn own(yaml: &str) -> OwnPrices {
+        let official = PriceIndex::new(PriceBook::bundled());
+        parse(yaml, Path::new("/tmp/config.yaml"), &official)
     }
 
     #[test]
-    fn custom_prices_and_aliases_are_listed_for_the_pricing_table() {
-        let base = [rule("GPT-5.1", 1.25, 0.125, 10.0)];
-        let overrides = parse(
-            "pricing:\n  models:\n    qwen3-coder-local:\n      input: 0.20\n      cache_input: 0.02\n      output: 0.80\n    duotify-dev: 'gpt-5.1'\n",
-            &base,
-        );
-
-        assert!(overrides.warnings.is_empty(), "{:?}", overrides.warnings);
-        assert_eq!(overrides.rules.len(), 1);
-        assert_eq!(overrides.rules[0].model_name, "qwen3-coder-local");
-        assert_eq!(overrides.rules[0].input_price, 0.20);
-        assert_eq!(overrides.rules[0].cache_input_price, 0.02);
-        assert_eq!(overrides.rules[0].output_price, 0.80);
-
-        assert_eq!(
-            overrides.aliases,
-            vec![("duotifydev".to_string(), "GPT-5.1".to_string())]
-        );
-        assert_eq!(overrides.entries.len(), 2);
-        assert_eq!(overrides.entries[0].deployment_type, CUSTOM_DEPLOYMENT);
-        assert_eq!(overrides.entries[1].deployment_type, ALIAS_DEPLOYMENT);
-        assert_eq!(overrides.entries[1].input_price, 1.25);
-        assert_eq!(overrides.entries[1].output_price, 10.0);
-    }
-
-    #[test]
-    fn empty_or_missing_sections_stay_silent() {
+    fn missing_sections_stay_silent() {
         for yaml in [
             "",
             "auto_update: false\n",
             "pricing:\n",
             "pricing:\n  models:\n",
-            "additional_sources:\n  codex: ['/tmp/codex']\n",
         ] {
-            let overrides = parse(yaml, &[]);
-            assert!(
-                overrides.warnings.is_empty(),
-                "{yaml}: {:?}",
-                overrides.warnings
-            );
-            assert!(overrides.entries.is_empty());
-            assert!(startup_report(&overrides).is_none());
+            let own = own(yaml);
+            assert!(own.warnings.is_empty(), "{yaml}: {:?}", own.warnings);
+            assert!(own.summary().is_none());
         }
     }
 
     #[test]
-    fn invalid_entries_report_precise_warnings_and_keep_valid_ones() {
-        let overrides = parse(
-            "pricing:\n  models:\n    good:\n      input: 1\n      output: 2\n    missing_output:\n      input: 1\n    negative:\n      input: -1\n      output: 2\n    not_a_number:\n      input: abc\n      output: 2\n    blank_alias: '   '\n    list_value: [1, 2]\n",
-            &[],
-        );
-
-        assert_eq!(overrides.rules.len(), 1);
-        assert_eq!(overrides.rules[0].model_name, "good");
-        assert_eq!(overrides.warnings.len(), 5, "{:?}", overrides.warnings);
-        let joined = overrides.warnings.join("\n");
-        assert!(joined.contains("pricing.models.missing_output"), "{joined}");
-        assert!(joined.contains("缺少 output"), "{joined}");
-        assert!(joined.contains("不可為負數"), "{joined}");
-        assert!(joined.contains("必須是數字"), "{joined}");
-        assert!(joined.contains("空白字串"), "{joined}");
-        assert!(joined.contains("值必須是模型名稱字串"), "{joined}");
+    fn invalid_sections_are_explained() {
+        for (yaml, expected) in [
+            ("pricing: 5\n", "必須是對照表"),
+            ("pricing:\n  model: {}\n", "只支援 models 鍵，不支援 model"),
+            ("pricing:\n  models: [codex]\n", "pricing.models"),
+            ("pricing: [\n", "設定格式錯誤"),
+        ] {
+            let warnings = own(yaml).warnings;
+            assert_eq!(warnings.len(), 1, "{yaml}: {warnings:?}");
+            assert!(warnings[0].contains(expected), "{warnings:?}");
+        }
     }
 
     #[test]
-    fn mistyped_pricing_sections_report_warnings() {
-        let overrides = parse("pricing: 5\n", &[]);
-        assert_eq!(overrides.warnings.len(), 1, "{:?}", overrides.warnings);
-        assert!(overrides.warnings[0].contains("必須是對照表"));
-
-        let overrides = parse(
-            "pricing:\n  model:\n    qwen3-local:\n      input: 1\n",
-            &[],
-        );
-        assert_eq!(overrides.warnings.len(), 1, "{:?}", overrides.warnings);
-        assert!(
-            overrides.warnings[0].contains("只支援 models 鍵"),
-            "{:?}",
-            overrides.warnings
-        );
-        assert!(
-            overrides.warnings[0].contains("已忽略：model"),
-            "{:?}",
-            overrides.warnings
-        );
-        assert!(overrides.entries.is_empty());
+    fn invalid_entries_are_explained_and_the_rest_still_apply() {
+        for (entry, expected) in [
+            ("{input: 1}", "缺少 output"),
+            ("{input: -1, output: 2}", "不可為負數"),
+            ("{input: abc, output: 2}", "必須是數字"),
+            ("[1, 2]", "值必須是模型名稱"),
+            ("totally-unknown", "官方價格檔沒有「totally-unknown」"),
+            // 只寫一部分名稱時不可以猜測是哪個版本。
+            ("opus", "官方價格檔沒有「opus」"),
+            ("bad", "別名互相指向"),
+        ] {
+            let own = own(&format!(
+                "pricing:\n  models:\n    good: {{input: 1, output: 2}}\n    bad: {entry}\n"
+            ));
+            assert_eq!(own.models.len(), 1, "{entry}");
+            assert_eq!(own.warnings.len(), 1, "{entry}: {:?}", own.warnings);
+            assert!(own.warnings[0].contains("pricing.models.bad"));
+            assert!(own.warnings[0].contains(expected), "{:?}", own.warnings);
+        }
+        let duplicate = own("pricing:\n  models:\n    Team Dev: gpt-5.5\n    team-dev: gpt-5.5\n");
+        assert_eq!((duplicate.models.len(), duplicate.warnings.len()), (1, 1));
     }
 
     #[test]
-    fn non_mapping_models_and_broken_yaml_report_warnings() {
-        let overrides = parse("pricing:\n  models: [codex]\n", &[]);
-        assert_eq!(overrides.warnings.len(), 1);
-        assert!(overrides.warnings[0].contains("pricing.models"));
+    fn aliases_follow_chains_to_official_or_own_prices() {
+        let own = own("pricing:\n  models:\n    a: b\n    b: 'GPT-5.5'\n    c: local\n    local: {input: 0.2, output: 0.8}\n    d: github-copilot/mai-code-2\n");
+        assert!(own.warnings.is_empty(), "{:?}", own.warnings);
+        let price = |name: &str| {
+            let model = own.models.iter().find(|model| model.name == name);
+            model.unwrap().price.clone()
+        };
+        assert_eq!(price("a"), OwnPrice::SameAs("GPT-5.5".to_string()));
+        assert_eq!(price("a"), price("b"));
+        assert_eq!(price("c"), price("local"));
+        assert!(matches!(price("d"), OwnPrice::SameAs(_)));
 
-        let overrides = parse("pricing: [\n", &[]);
-        assert_eq!(overrides.warnings.len(), 1);
-        assert!(overrides.warnings[0].contains("設定格式錯誤"));
-    }
-
-    #[test]
-    fn aliases_resolve_through_chains_and_reject_cycles() {
-        let base = [rule("GPT-5.1", 1.25, 0.125, 10.0)];
-        let overrides = parse(
-            "pricing:\n  models:\n    a: b\n    b: c\n    c: 'gpt-5.1'\n    x: y\n    y: x\n",
-            &base,
-        );
-
-        assert!(
-            overrides
-                .aliases
-                .contains(&("a".to_string(), "GPT-5.1".to_string())),
-            "{:?}",
-            overrides.aliases
-        );
-        assert!(overrides
-            .aliases
-            .contains(&("b".to_string(), "GPT-5.1".to_string())));
-        assert!(overrides
-            .aliases
-            .contains(&("c".to_string(), "GPT-5.1".to_string())));
-        assert!(overrides
-            .aliases
-            .iter()
-            .all(|(key, _)| key != "x" && key != "y"));
-        assert!(
-            overrides
-                .warnings
-                .iter()
-                .any(|warning| warning.contains("循環")),
-            "{:?}",
-            overrides.warnings
-        );
-    }
-
-    #[test]
-    fn ambiguous_or_unknown_alias_targets_report_candidates() {
-        let base = [
-            rule("Claude Opus 5", 5.0, 0.5, 25.0),
-            rule("Claude Opus 4.8", 5.0, 0.5, 25.0),
-        ];
-        let overrides = parse(
-            "pricing:\n  models:\n    my-opus: opus\n    mystery: totally-unknown\n",
-            &base,
-        );
-
-        let joined = overrides.warnings.join("\n");
-        assert!(joined.contains("對應到多個價格規則"), "{joined}");
-        assert!(joined.contains("Claude Opus 5"), "{joined}");
-        assert!(joined.contains("找不到模型「totally-unknown」"), "{joined}");
-        assert!(overrides.aliases.is_empty());
-    }
-
-    #[test]
-    fn normalized_duplicate_names_are_rejected() {
-        let base = [rule("GPT-5.1", 1.25, 0.125, 10.0)];
-        let overrides = parse(
-            "pricing:\n  models:\n    duotify-dev: 'gpt-5.1'\n    Duotify Dev: 'gpt-5.1'\n",
-            &base,
-        );
-
-        assert_eq!(overrides.aliases.len(), 1);
-        assert_eq!(overrides.warnings.len(), 1);
-        assert!(
-            overrides.warnings[0].contains("重複"),
-            "{:?}",
-            overrides.warnings
-        );
-    }
-
-    #[test]
-    fn startup_report_lists_custom_alias_and_warning_lines() {
-        let base = [rule("GPT-5.1", 1.25, 0.125, 10.0)];
-        let mut overrides = parse(
-            "pricing:\n  models:\n    duotify-dev: 'gpt-5.1'\n    qwen3-coder-local:\n      input: 0.2\n      output: 0.8\n    broken:\n      input: 1\n",
-            &base,
-        );
-        overrides.config_path = Some(PathBuf::from("/tmp/config.yaml"));
-
-        let report = startup_report(&overrides).unwrap();
-        let lines: Vec<&str> = report.lines().collect();
-        assert_eq!(
-            lines[0],
-            "💰 已載入 config.yaml 自訂模型價格：2 筆，設定檔：/tmp/config.yaml"
-        );
-        assert!(lines[1].contains("qwen3-coder-local：輸入 $0.20／快取輸入 $0.00／輸出 $0.80"));
-        assert!(lines[2].contains("duotify-dev：等同「GPT-5.1」"));
-        assert!(lines[3].starts_with("⚠️ "));
-    }
-
-    #[test]
-    fn alias_target_matching_prefers_the_rule_without_thresholds() {
-        let base = [
-            rule("Grok 4.5 (<200k)", 2.0, 0.3, 6.0),
-            rule("Grok 4.5 (>200k)", 4.0, 0.6, 12.0),
-            rule("Grok 4.5", 2.0, 0.3, 6.0),
-        ];
-        let overrides = parse("pricing:\n  models:\n    duotify-dev: 'Grok 4.5'\n", &base);
-        assert_eq!(
-            overrides.alias_targets,
-            vec![("duotify-dev".to_string(), "Grok 4.5".to_string())]
-        );
-        assert!(overrides.warnings.is_empty(), "{:?}", overrides.warnings);
+        let summary = own.summary().unwrap();
+        assert!(summary.contains("5 筆，設定檔：/tmp/config.yaml"));
+        assert!(summary.contains("a：等同「GPT-5.5」"));
+        assert!(summary.contains("local：輸入 $0.2／快取輸入 $0／輸出 $0.8"));
     }
 }

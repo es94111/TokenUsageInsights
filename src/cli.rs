@@ -263,7 +263,7 @@ struct UsageDayImportPayload {
 }
 
 // None means start the dashboard; commands finish before server initialization.
-pub(crate) async fn run(args: &[String]) -> Option<i32> {
+pub async fn run(args: &[String]) -> Option<i32> {
     if args.is_empty() {
         return None;
     }

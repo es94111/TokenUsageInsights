@@ -39,6 +39,7 @@ mod tests {
 
     fn entry_with_parent(parent: Option<&str>) -> UsageEntry {
         UsageEntry {
+            merged_requests: false,
             timestamp: "2026-07-23T12:00:00Z".to_string(),
             session_id: "s".to_string(),
             session_name: None,

@@ -906,6 +906,7 @@ pub(super) fn parse_cursor_session_file(
 
             results.push(CursorParsedEntry {
                 entry: UsageEntry {
+                    merged_requests: false,
                     timestamp: current_timestamp.clone(),
                     session_id: fallback_session_id.clone(),
                     session_name: session_name_selector

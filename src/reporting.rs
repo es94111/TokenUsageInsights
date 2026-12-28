@@ -1,15 +1,18 @@
 use std::{
+    borrow::Borrow,
     cmp::Ordering,
     collections::{hash_map::Entry, BTreeMap, HashMap, HashSet},
     hash::Hash,
     sync::{LazyLock, Mutex},
 };
 
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
     db::{DatedUsageEntry, TokenStats, UsageEntry},
-    pricing::PreparedPricingRules,
+    prices::{Tokens, Unpriced, Usage},
+    pricing::{Cost, Pricing},
     session_identity::SessionIdentity,
 };
 
@@ -24,6 +27,10 @@ pub(crate) struct UsageAggregation {
     pub cache_write_1h_tokens: u64,
     pub reasoning_tokens: u64,
     pub cost_usd: f64,
+    /// `cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
+    /// 找不到官方價格的用量，沒有計入 `cost_usd`。
+    pub unpriced_tokens: u64,
 }
 
 impl UsageAggregation {
@@ -37,30 +44,8 @@ impl UsageAggregation {
         self.cache_write_1h_tokens += other.cache_write_1h_tokens;
         self.reasoning_tokens += other.reasoning_tokens;
         self.cost_usd += other.cost_usd;
-    }
-
-    fn saturating_difference(&self, previous: &Self) -> Self {
-        Self {
-            total_tokens: self.total_tokens.saturating_sub(previous.total_tokens),
-            input_tokens: self.input_tokens.saturating_sub(previous.input_tokens),
-            output_tokens: self.output_tokens.saturating_sub(previous.output_tokens),
-            cache_read_tokens: self
-                .cache_read_tokens
-                .saturating_sub(previous.cache_read_tokens),
-            cache_write_tokens: self
-                .cache_write_tokens
-                .saturating_sub(previous.cache_write_tokens),
-            cache_write_5m_tokens: self
-                .cache_write_5m_tokens
-                .saturating_sub(previous.cache_write_5m_tokens),
-            cache_write_1h_tokens: self
-                .cache_write_1h_tokens
-                .saturating_sub(previous.cache_write_1h_tokens),
-            reasoning_tokens: self
-                .reasoning_tokens
-                .saturating_sub(previous.reasoning_tokens),
-            cost_usd: (self.cost_usd - previous.cost_usd).max(0.0),
-        }
+        self.estimated_cost_usd += other.estimated_cost_usd;
+        self.unpriced_tokens += other.unpriced_tokens;
     }
 }
 
@@ -75,6 +60,21 @@ pub(crate) struct SessionUsageAggregation {
     pub usage: UsageAggregation,
     pub models: Vec<ModelUsageAggregation>,
     pub display_model: String,
+    /// 只有 Cursor 區分 `agent` 與 `ide`。
+    pub mode: Option<&'static str>,
+}
+
+impl SessionUsageAggregation {
+    fn add(&mut self, model: &str, usage: &UsageAggregation) {
+        self.usage.add(usage);
+        match self.models.iter_mut().find(|item| item.model == model) {
+            Some(item) => item.usage.add(usage),
+            None => self.models.push(ModelUsageAggregation {
+                model: model.to_string(),
+                usage: usage.clone(),
+            }),
+        }
+    }
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -89,6 +89,10 @@ pub struct DaySummary {
     pub total_duration_ms: u64,
     pub total_requests: u64,
     pub total_cost_usd: f64,
+    /// `total_cost_usd` 之中只能推估的部分。
+    pub estimated_cost_usd: f64,
+    /// 找不到官方價格的用量，沒有計入 `total_cost_usd`。
+    pub unpriced_tokens: u64,
 }
 
 impl DaySummary {
@@ -100,6 +104,8 @@ impl DaySummary {
         self.total_cache_write_tokens += usage.cache_write_tokens;
         self.total_reasoning_tokens += usage.reasoning_tokens;
         self.total_cost_usd += usage.cost_usd;
+        self.estimated_cost_usd += usage.estimated_cost_usd;
+        self.unpriced_tokens += usage.unpriced_tokens;
     }
 }
 
@@ -109,6 +115,7 @@ pub struct MonthlyProjectSummary {
     pub sessions_count: usize,
     pub total_tokens: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -121,6 +128,7 @@ pub struct MonthlyModelSummary {
     pub total_output_tokens: u64,
     pub total_cache_read_tokens: u64,
     pub cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 #[derive(Serialize, Default, Clone)]
@@ -131,6 +139,7 @@ pub struct AgentBreakdown {
     pub total_cache_read_tokens: u64,
     pub total_reasoning_tokens: u64,
     pub total_cost_usd: f64,
+    pub unpriced_tokens: u64,
     pub total_sessions: usize,
 }
 
@@ -489,7 +498,7 @@ fn is_unpriced_internal_model(model: &str) -> bool {
     )
 }
 
-fn log_pricing_failure(model: &str, session_id: &str, turn_no: u32, error: &str) {
+fn log_pricing_failure(model: &str, session_id: &str, turn_no: u32, reason: Unpriced) {
     if is_unpriced_internal_model(model) {
         return;
     }
@@ -499,204 +508,246 @@ fn log_pricing_failure(model: &str, session_id: &str, turn_no: u32, error: &str)
         Err(poisoned) => poisoned.into_inner(),
     };
     if warned.insert(model.to_string()) {
+        let reason = match reason {
+            Unpriced::NoModelName => "記錄沒有模型名稱",
+            Unpriced::UnknownModel => "找不到官方公告的價格",
+            Unpriced::NoRate => "官方沒有公告這種模式的價格",
+            Unpriced::BeforeFirstPrice => "用量早於已知的第一個價格",
+        };
         eprintln!(
-            "計算成本失敗: session_id={} turn_no={} model={}: {}（此模型後續不再重複提示）",
-            session_id, turn_no, model, error
+            "未計價: model={model} session_id={session_id} turn_no={turn_no}：{reason}。可在 config.yaml 的 pricing.models 指定價格（此模型後續不再重複提示）"
         );
+    }
+}
+
+/// 各工具的 `input` 定義不同：有些已包含快取寫入，有些分開記錄，由總數判斷。
+fn billable_tokens(tokens: &TokenStats) -> Tokens {
+    let cache_read = tokens.cache_read.unwrap_or(0);
+    let cache_write = tokens.cache_write.unwrap_or(0);
+    let (short, long) = cache_write_breakdown(tokens);
+    let input_includes_writes = tokens.total
+        == tokens
+            .input
+            .saturating_add(tokens.output)
+            .saturating_add(cache_read);
+    Tokens {
+        input: if input_includes_writes {
+            tokens.input.saturating_sub(cache_write)
+        } else {
+            tokens.input
+        },
+        output: tokens.output,
+        cache_read,
+        // 沒有寫明保存時間的寫入，以最短的保存時間計價。
+        cache_write_short: cache_write.saturating_sub(long).max(short),
+        cache_write_long: long,
     }
 }
 
 fn record_usage(
     result: &mut SessionUsageAggregation,
-    pricing_rules: &PreparedPricingRules,
+    pricing: &Pricing,
+    assistant: &str,
     entry: &UsageEntry,
     tokens: &TokenStats,
 ) {
     let model = entry_model(entry);
     let model_label = model.unwrap_or("Unknown Model");
-    let (cache_write_5m, cache_write_1h) = cache_write_breakdown(tokens);
-    let cost_usd =
-        if let Some(reported_cost) = entry.cost.as_ref().and_then(|cost| cost.reported_cost_usd) {
-            reported_cost
-        } else {
-            match pricing_rules.calculate_usage_cost(
-                model,
-                tokens.input,
-                tokens.output,
-                tokens.cache_read.unwrap_or(0),
-                cache_write_5m,
-                cache_write_1h,
-            ) {
-                Ok(cost) => cost,
-                Err(error) => {
-                    log_pricing_failure(model_label, &entry.session_id, entry.turn_no, &error);
-                    0.0
-                }
+    let mut usage = UsageAggregation::default();
+    add_tokens(&mut usage, tokens);
+
+    // 工具不知道價格時會寫 0（例如 Pi 的自訂供應商），不代表免費。
+    let reported = entry
+        .cost
+        .as_ref()
+        .and_then(|cost| cost.reported_cost_usd)
+        .filter(|usd| *usd > 0.0);
+    let at = DateTime::parse_from_rfc3339(entry.timestamp.trim());
+    let cost = match reported {
+        Some(usd) => Ok(Cost {
+            usd,
+            estimated: false,
+        }),
+        None => pricing.cost(&Usage {
+            agent: assistant,
+            model: model.unwrap_or_default(),
+            at: at.map_or_else(|_| Utc::now(), |at| at.to_utc()),
+            tokens: billable_tokens(tokens),
+            merged: entry.merged_requests,
+        }),
+    };
+    match cost {
+        Ok(cost) => {
+            usage.cost_usd = cost.usd;
+            // 不知道時間就無法確定當時的價格。
+            if cost.estimated || (reported.is_none() && at.is_err()) {
+                usage.estimated_cost_usd = cost.usd;
             }
-        };
-
-    add_tokens(&mut result.usage, tokens);
-    result.usage.cost_usd += cost_usd;
-
-    if let Some(model_usage) = result
-        .models
-        .iter_mut()
-        .find(|item| item.model == model_label)
-    {
-        add_tokens(&mut model_usage.usage, tokens);
-        model_usage.usage.cost_usd += cost_usd;
-    } else {
-        let mut usage = UsageAggregation::default();
-        add_tokens(&mut usage, tokens);
-        usage.cost_usd += cost_usd;
-        result.models.push(ModelUsageAggregation {
-            model: model_label.to_string(),
-            usage,
-        });
+        }
+        Err(reason) => {
+            log_pricing_failure(model_label, &entry.session_id, entry.turn_no, reason);
+            usage.unpriced_tokens = tokens.total;
+        }
     }
+
+    result.add(model_label, &usage);
 }
 
-pub(crate) fn summarize_session_usage(
-    pricing_rules: &PreparedPricingRules,
-    entries: &[UsageEntry],
-) -> SessionUsageAggregation {
-    let mut result = SessionUsageAggregation::default();
-    let mut display_entry: Option<&UsageEntry> = None;
+/// 扣掉先前的累計值。任何一項變少都代表重新計數，回傳 `None`。
+fn increase(previous: &TokenStats, current: &TokenStats) -> Option<TokenStats> {
+    let optional = |previous: Option<u64>, current: Option<u64>| {
+        let previous = previous.unwrap_or(0);
+        match current {
+            Some(current) => current.checked_sub(previous).map(Some),
+            None => (previous == 0).then_some(None),
+        }
+    };
+    Some(TokenStats {
+        input: current.input.checked_sub(previous.input)?,
+        output: current.output.checked_sub(previous.output)?,
+        cache_read: optional(previous.cache_read, current.cache_read)?,
+        cache_write: optional(previous.cache_write, current.cache_write)?,
+        cache_write_5m: optional(previous.cache_write_5m, current.cache_write_5m)?,
+        cache_write_1h: optional(previous.cache_write_1h, current.cache_write_1h)?,
+        reasoning: optional(previous.reasoning, current.reasoning)?,
+        total: current.total.checked_sub(previous.total)?,
+    })
+}
 
-    if let Some(delta_result) = summarize_delta_entries(pricing_rules, entries) {
-        result = delta_result;
-        display_entry = latest_usage_entry(
-            entries
-                .iter()
-                .filter(|entry| entry.delta_tokens.as_ref().is_some_and(has_usage)),
-        );
-    } else if let Some((entry, tokens)) = latest_usage_entry(
-        entries
+/// 每一列新增的用量，索引對應 `entries`。
+///
+/// 有些舊記錄只有累計值。必須先拆成每一列的增量，再用各自的時間計價；直接用最後的
+/// 累計值計算，改價後的價格就會套用到更早的用量。
+fn usage_increments(entries: &[&UsageEntry]) -> Vec<(usize, TokenStats)> {
+    // 新增為 0 是有意義的，例如複製過來的歷史；只有完全沒有增量的記錄才看累計值。
+    if entries.iter().any(|entry| entry.delta_tokens.is_some()) {
+        return entries
             .iter()
-            .filter(|entry| entry.tokens.as_ref().is_some_and(has_usage)),
-    )
-    .and_then(|entry| entry.tokens.as_ref().map(|tokens| (entry, tokens)))
-    {
-        record_usage(&mut result, pricing_rules, entry, tokens);
-        display_entry = Some(entry);
+            .enumerate()
+            .filter_map(|(index, entry)| Some((index, entry.delta_tokens.clone()?)))
+            .filter(|(_, tokens)| has_usage(tokens))
+            .collect();
     }
 
-    result.display_model = display_entry
+    let mut totals: Vec<(usize, &TokenStats)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| Some((index, entry.tokens.as_ref()?)))
+        .filter(|(_, tokens)| has_usage(tokens))
+        .collect();
+    totals.sort_by(|(left, _), (right, _)| usage_entry_order(entries[*left], entries[*right]));
+    let mut increments: Vec<(usize, TokenStats)> = Vec::new();
+    let mut previous: Option<&TokenStats> = None;
+    for (index, current) in totals {
+        match previous.map(|previous| increase(previous, current)) {
+            Some(Some(tokens)) => increments.push((index, tokens)),
+            // 第一列，或重新計數：總數以最後的累計值為準，先前的不再計入。
+            _ => {
+                increments.clear();
+                increments.push((index, current.clone()));
+            }
+        }
+        previous = Some(current);
+    }
+    increments
+}
+
+pub(crate) fn summarize_session_usage<E: Borrow<UsageEntry>>(
+    pricing: &Pricing,
+    assistant: &str,
+    entries: &[E],
+) -> SessionUsageAggregation {
+    let entries: Vec<&UsageEntry> = entries.iter().map(Borrow::borrow).collect();
+    let increments = usage_increments(&entries);
+    let mut result = SessionUsageAggregation {
+        mode: cursor_session_mode(assistant, &entries),
+        ..Default::default()
+    };
+    for (index, tokens) in &increments {
+        if has_usage(tokens) {
+            record_usage(&mut result, pricing, assistant, entries[*index], tokens);
+        }
+    }
+    result.display_model = latest_usage_entry(increments.iter().map(|(index, _)| entries[*index]))
         .and_then(entry_model)
         .unwrap_or("Unknown Model")
         .to_string();
     result
 }
 
-fn summarize_delta_entries(
-    pricing_rules: &PreparedPricingRules,
-    entries: &[UsageEntry],
-) -> Option<SessionUsageAggregation> {
-    let mut result = SessionUsageAggregation::default();
-    let mut recorded_usage = false;
-    for entry in entries {
-        let Some(tokens) = entry
-            .delta_tokens
-            .as_ref()
-            .filter(|tokens| has_usage(tokens))
-        else {
-            continue;
-        };
-        record_usage(&mut result, pricing_rules, entry, tokens);
-        recorded_usage = true;
-    }
-    recorded_usage.then_some(result)
-}
-
-fn summarize_delta_usage(
-    pricing_rules: &PreparedPricingRules,
-    entries: &[UsageEntry],
-) -> UsageAggregation {
-    summarize_delta_entries(pricing_rules, entries)
-        .map(|result| result.usage)
-        .unwrap_or_default()
-}
-
-#[derive(Debug)]
-pub(crate) struct SessionGroup {
-    pub entries: Vec<UsageEntry>,
-}
-
-pub(crate) type SessionMap = HashMap<SessionIdentity, SessionGroup>;
-
-pub(crate) fn group_sessions<'a>(
-    entries: impl IntoIterator<Item = (&'a UsageEntry, &'a str)>,
-) -> SessionMap {
-    let mut sessions = HashMap::new();
-    for (entry, assistant_type) in entries {
-        sessions
-            .entry(SessionIdentity::from_entry(assistant_type, entry))
-            .or_insert_with(|| SessionGroup {
-                entries: Vec::new(),
-            })
-            .entries
-            .push(entry.clone());
+/// 依首次出現的順序分組，不複製列。順序固定，浮點加總與同分時的排序才會每次相同。
+pub(crate) fn group_rows<'a, T>(
+    rows: impl IntoIterator<Item = (&'a UsageEntry, &'a str, T)>,
+) -> Vec<(SessionIdentity, Vec<T>)> {
+    let mut slots: HashMap<SessionIdentity, usize> = HashMap::new();
+    let mut sessions: Vec<(SessionIdentity, Vec<T>)> = Vec::new();
+    for (entry, assistant_type, row) in rows {
+        let identity = SessionIdentity::from_entry(assistant_type, entry);
+        match slots.get(&identity) {
+            Some(&slot) => sessions[slot].1.push(row),
+            None => {
+                slots.insert(identity.clone(), sessions.len());
+                sessions.push((identity, vec![row]));
+            }
+        }
     }
     sessions
 }
 
+pub(crate) fn group_sessions<'a>(
+    entries: impl IntoIterator<Item = (&'a UsageEntry, &'a str)>,
+) -> Vec<(SessionIdentity, Vec<&'a UsageEntry>)> {
+    group_rows(
+        entries
+            .into_iter()
+            .map(|(entry, assistant_type)| (entry, assistant_type, entry)),
+    )
+}
+
 pub(crate) fn cursor_session_mode(
     assistant_type: &str,
-    entries: &[UsageEntry],
+    entries: &[&UsageEntry],
 ) -> Option<&'static str> {
     if assistant_type != "cursor" {
         return None;
     }
 
-    latest_usage_entry(entries).and_then(|entry| match entry.source_kind.as_deref() {
-        Some("cursor-agent") => Some("agent"),
-        Some("cursor-ide") => Some("ide"),
-        _ => None,
+    latest_usage_entry(entries.iter().copied()).and_then(|entry| {
+        match entry.source_kind.as_deref() {
+            Some("cursor-agent") => Some("agent"),
+            Some("cursor-ide") => Some("ide"),
+            _ => None,
+        }
     })
 }
 
 pub(crate) fn summarize_models_by_mode(
-    sessions: &SessionMap,
-    pricing_rules: &PreparedPricingRules,
+    sessions: &[SessionUsageAggregation],
 ) -> Vec<MonthlyModelSummary> {
-    #[derive(Default)]
-    struct ModelStats {
-        sessions_count: usize,
-        total_tokens: u64,
-        total_input_tokens: u64,
-        total_output_tokens: u64,
-        total_cache_read_tokens: u64,
-        cost_usd: f64,
-    }
-
-    let mut stats: HashMap<(String, Option<String>), ModelStats> = HashMap::new();
-    for (identity, group) in sessions {
-        let session_usage = summarize_session_usage(pricing_rules, &group.entries);
-        let mode =
-            cursor_session_mode(&identity.assistant_type, &group.entries).map(str::to_string);
-        for model_usage in session_usage.models {
-            let model_stat = stats.entry((model_usage.model, mode.clone())).or_default();
-            model_stat.sessions_count += 1;
-            model_stat.total_tokens += model_usage.usage.total_tokens;
-            model_stat.total_input_tokens += model_usage.usage.input_tokens;
-            model_stat.total_output_tokens += model_usage.usage.output_tokens;
-            model_stat.total_cache_read_tokens += model_usage.usage.cache_read_tokens;
-            model_stat.cost_usd += model_usage.usage.cost_usd;
+    let mut totals: BTreeMap<(&str, Option<&str>), (usize, UsageAggregation)> = BTreeMap::new();
+    for session in sessions {
+        for model in &session.models {
+            let (sessions_count, usage) = totals.entry((&model.model, session.mode)).or_default();
+            *sessions_count += 1;
+            usage.add(&model.usage);
         }
     }
 
-    let mut summaries = stats
+    let mut summaries = totals
         .into_iter()
-        .map(|((model, mode), stats)| MonthlyModelSummary {
-            model,
-            mode,
-            sessions_count: stats.sessions_count,
-            total_tokens: stats.total_tokens,
-            total_input_tokens: stats.total_input_tokens,
-            total_output_tokens: stats.total_output_tokens,
-            total_cache_read_tokens: stats.total_cache_read_tokens,
-            cost_usd: stats.cost_usd,
-        })
+        .map(
+            |((model, mode), (sessions_count, usage))| MonthlyModelSummary {
+                model: model.to_string(),
+                mode: mode.map(str::to_string),
+                sessions_count,
+                total_tokens: usage.total_tokens,
+                total_input_tokens: usage.input_tokens,
+                total_output_tokens: usage.output_tokens,
+                total_cache_read_tokens: usage.cache_read_tokens,
+                cost_usd: usage.cost_usd,
+                unpriced_tokens: usage.unpriced_tokens,
+            },
+        )
         .collect::<Vec<_>>();
     summaries.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
     summaries
@@ -716,7 +767,7 @@ pub(crate) struct PeriodReport {
     pub breakdown: Vec<PeriodBreakdown>,
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
-    pub agent_breakdown: HashMap<String, AgentBreakdown>,
+    pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
 }
 
 #[derive(Default)]
@@ -731,84 +782,86 @@ struct ProjectUsageAggregation {
     sessions_count: usize,
     total_tokens: u64,
     cost_usd: f64,
+    unpriced_tokens: u64,
 }
 
-fn summarize_groups(
-    sessions: &SessionMap,
-    pricing_rules: &PreparedPricingRules,
-) -> UsageAggregation {
-    let mut usage = UsageAggregation::default();
-    for group in sessions.values() {
-        let session = summarize_session_usage(pricing_rules, &group.entries);
-        usage.add(&session.usage);
-    }
-    usage
-}
-
-fn build_period_breakdown(
+/// 一次算完整份報表，每一列只計價一次，所以各區段加總必定等於總計。
+pub(crate) fn build_period_report(
     entries: &[DatedUsageEntry],
-    bucket_label: &impl Fn(&str) -> String,
-    pricing_rules: &PreparedPricingRules,
-) -> Vec<PeriodBreakdown> {
-    let mut dated_sessions: HashMap<SessionIdentity, Vec<&DatedUsageEntry>> = HashMap::new();
-    for record in entries {
-        dated_sessions
-            .entry(SessionIdentity::from_entry(
-                &record.assistant_type,
-                &record.entry,
-            ))
-            .or_default()
-            .push(record);
-    }
-
-    let mut bucket_totals: HashMap<String, PeriodBucketAggregation> = HashMap::new();
-    for (identity, records) in &dated_sessions {
-        // Delta-based collectors can be summed inside each bucket. Legacy
-        // cumulative collectors must instead contribute the increase from the
-        // preceding bucket; otherwise a session spanning two buckets would
-        // count both cumulative snapshots in the period total.
-        let has_delta_usage = records
+    bucket_label: impl Fn(&str) -> String,
+    pricing: &Pricing,
+) -> PeriodReport {
+    let grouped = group_rows(
+        entries
             .iter()
-            .filter_map(|record| record.entry.delta_tokens.as_ref())
-            .any(has_usage);
-        let mut session_buckets: HashMap<String, Vec<UsageEntry>> = HashMap::new();
-        for record in records {
-            session_buckets
-                .entry(bucket_label(&record.date))
-                .or_default()
-                .push(record.entry.clone());
+            .map(|record| (&record.entry, record.assistant_type.as_str(), record)),
+    );
+    let mut summary = DaySummary {
+        total_sessions: grouped.len(),
+        ..Default::default()
+    };
+    let mut sessions = Vec::with_capacity(grouped.len());
+    let mut bucket_totals: BTreeMap<String, PeriodBucketAggregation> = BTreeMap::new();
+    let mut project_stats: BTreeMap<String, ProjectUsageAggregation> = BTreeMap::new();
+    let mut agent_breakdown: BTreeMap<String, AgentBreakdown> = BTreeMap::new();
+
+    for (identity, records) in &grouped {
+        let assistant = &identity.assistant_type;
+        let rows: Vec<&UsageEntry> = records.iter().map(|record| &record.entry).collect();
+        // 沒有用量的列也算在該區段的 Session 數內。
+        let mut buckets: BTreeMap<String, SessionUsageAggregation> = records
+            .iter()
+            .map(|record| (bucket_label(&record.date), Default::default()))
+            .collect();
+        for (index, tokens) in usage_increments(&rows) {
+            if has_usage(&tokens) {
+                let bucket = buckets
+                    .entry(bucket_label(&records[index].date))
+                    .or_default();
+                record_usage(bucket, pricing, assistant, rows[index], &tokens);
+            }
         }
 
-        let mut labels = session_buckets.keys().cloned().collect::<Vec<_>>();
-        labels.sort();
-        let mut previous_cumulative = UsageAggregation::default();
-        for label in labels {
-            let cumulative_or_delta = if has_delta_usage {
-                summarize_delta_usage(pricing_rules, &session_buckets[&label])
-            } else {
-                summarize_session_usage(pricing_rules, &session_buckets[&label]).usage
-            };
-            let bucket_usage = if has_delta_usage {
-                cumulative_or_delta
-            } else {
-                let increment = cumulative_or_delta.saturating_difference(&previous_cumulative);
-                previous_cumulative = cumulative_or_delta;
-                increment
-            };
+        let mut session = SessionUsageAggregation {
+            mode: cursor_session_mode(assistant, &rows),
+            ..Default::default()
+        };
+        for (label, part) in buckets {
+            for model in &part.models {
+                session.add(&model.model, &model.usage);
+            }
             let bucket = bucket_totals.entry(label).or_default();
-            bucket.usage.add(&bucket_usage);
+            bucket.usage.add(&part.usage);
             bucket.sessions_count += 1;
-            let agent = bucket
-                .agents
-                .entry(identity.assistant_type.clone())
-                .or_default();
-            agent.total_tokens += bucket_usage.total_tokens;
-            agent.cost_usd += bucket_usage.cost_usd;
+            let agent = bucket.agents.entry(assistant.clone()).or_default();
+            agent.total_tokens += part.usage.total_tokens;
+            agent.cost_usd += part.usage.cost_usd;
             agent.sessions_count += 1;
         }
+        summary.add_usage(&session.usage);
+
+        let cwd = latest_usage_entry(rows.iter().copied())
+            .and_then(|latest| latest.cwd.clone())
+            .unwrap_or_else(|| "Unknown CWD".to_string());
+        let project = project_stats.entry(cwd).or_default();
+        project.sessions_count += 1;
+        project.total_tokens += session.usage.total_tokens;
+        project.cost_usd += session.usage.cost_usd;
+        project.unpriced_tokens += session.usage.unpriced_tokens;
+
+        let agent = agent_breakdown.entry(assistant.clone()).or_default();
+        agent.total_tokens += session.usage.total_tokens;
+        agent.total_input_tokens += session.usage.input_tokens;
+        agent.total_output_tokens += session.usage.output_tokens;
+        agent.total_cache_read_tokens += session.usage.cache_read_tokens;
+        agent.total_reasoning_tokens += session.usage.reasoning_tokens;
+        agent.total_cost_usd += session.usage.cost_usd;
+        agent.unpriced_tokens += session.usage.unpriced_tokens;
+        agent.total_sessions += 1;
+        sessions.push(session);
     }
 
-    let mut breakdown = bucket_totals
+    let breakdown = bucket_totals
         .into_iter()
         .map(|(label, bucket)| PeriodBreakdown {
             label,
@@ -816,57 +869,7 @@ fn build_period_breakdown(
             sessions_count: bucket.sessions_count,
             agents: bucket.agents,
         })
-        .collect::<Vec<_>>();
-    breakdown.sort_by(|left, right| left.label.cmp(&right.label));
-    breakdown
-}
-
-pub(crate) fn build_period_report(
-    entries: &[DatedUsageEntry],
-    bucket_label: impl Fn(&str) -> String,
-    pricing_rules: &PreparedPricingRules,
-) -> PeriodReport {
-    let sessions = group_sessions(
-        entries
-            .iter()
-            .map(|record| (&record.entry, record.assistant_type.as_str())),
-    );
-    let mut summary = DaySummary {
-        total_sessions: sessions.len(),
-        ..Default::default()
-    };
-    summary.add_usage(&summarize_groups(&sessions, pricing_rules));
-
-    let breakdown = build_period_breakdown(entries, &bucket_label, pricing_rules);
-
-    let mut project_stats: HashMap<String, ProjectUsageAggregation> = HashMap::new();
-    let mut agent_breakdown: HashMap<String, AgentBreakdown> = HashMap::new();
-    for (identity, group) in &sessions {
-        let Some(latest) = latest_usage_entry(&group.entries) else {
-            continue;
-        };
-        let session = summarize_session_usage(pricing_rules, &group.entries);
-        let cwd = latest
-            .cwd
-            .clone()
-            .unwrap_or_else(|| "Unknown CWD".to_string());
-        let project = project_stats.entry(cwd).or_default();
-        project.sessions_count += 1;
-        project.total_tokens += session.usage.total_tokens;
-        project.cost_usd += session.usage.cost_usd;
-
-        let agent = agent_breakdown
-            .entry(identity.assistant_type.clone())
-            .or_default();
-        agent.total_tokens += session.usage.total_tokens;
-        agent.total_input_tokens += session.usage.input_tokens;
-        agent.total_output_tokens += session.usage.output_tokens;
-        agent.total_cache_read_tokens += session.usage.cache_read_tokens;
-        agent.total_reasoning_tokens += session.usage.reasoning_tokens;
-        agent.total_cost_usd += session.usage.cost_usd;
-        agent.total_sessions += 1;
-    }
-
+        .collect();
     let mut projects = project_stats
         .into_iter()
         .map(|(cwd, stats)| MonthlyProjectSummary {
@@ -874,16 +877,16 @@ pub(crate) fn build_period_report(
             sessions_count: stats.sessions_count,
             total_tokens: stats.total_tokens,
             cost_usd: stats.cost_usd,
+            unpriced_tokens: stats.unpriced_tokens,
         })
         .collect::<Vec<_>>();
     projects.sort_by_key(|item| std::cmp::Reverse(item.total_tokens));
-    let models = summarize_models_by_mode(&sessions, pricing_rules);
 
     PeriodReport {
         summary,
         breakdown,
         projects,
-        models,
+        models: summarize_models_by_mode(&sessions),
         agent_breakdown,
     }
 }
@@ -929,10 +932,7 @@ pub(crate) fn handler_test_runtime() -> tokio::runtime::Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        db::{CostStats, TokenStats},
-        pricing::PricingRule,
-    };
+    use crate::db::{CostStats, TokenStats};
 
     fn token_stats(input: u64, output: u64, cache_read: u64) -> TokenStats {
         TokenStats {
@@ -949,6 +949,7 @@ mod tests {
 
     fn summary_entry(turn_no: u32, model: &str, tokens: TokenStats, has_delta: bool) -> UsageEntry {
         UsageEntry {
+            merged_requests: false,
             timestamp: format!("2026-07-10T10:{turn_no:02}:00Z"),
             session_id: "mixed-model-session".to_string(),
             session_name: None,
@@ -983,6 +984,7 @@ mod tests {
             total: total_tokens,
         };
         UsageEntry {
+            merged_requests: false,
             timestamp: "2026-07-10T10:00:00Z".to_string(),
             session_id: "shared".to_string(),
             session_name: Some("Shared".to_string()),
@@ -1023,6 +1025,7 @@ mod tests {
         model: &str,
     ) -> UsageEntry {
         UsageEntry {
+            merged_requests: false,
             timestamp: timestamp.to_string(),
             session_id: "duration-session".to_string(),
             session_name: None,
@@ -1878,11 +1881,7 @@ mod tests {
             },
         ];
 
-        let report = build_period_report(
-            &entries,
-            str::to_string,
-            &PreparedPricingRules::from_rules(Vec::new()),
-        );
+        let report = build_period_report(&entries, str::to_string, &Pricing::only(""));
 
         assert_eq!(report.summary.total_sessions, 2);
         assert_eq!(report.breakdown[0].sessions_count, 2);
@@ -1919,12 +1918,7 @@ mod tests {
         let report = build_period_report(
             &entries,
             str::to_string,
-            &PreparedPricingRules::from_rules(vec![PricingRule {
-                model_name: "gpt-5".to_string(),
-                input_price: 1.0,
-                cache_input_price: 0.0,
-                output_price: 0.0,
-            }]),
+            &Pricing::only("gpt-5: {input: 1, cache_input: 0, output: 0}"),
         );
 
         assert_eq!(report.summary.total_sessions, 3);
@@ -1998,12 +1992,7 @@ mod tests {
         let report = build_period_report(
             &entries,
             |date| date[..7].to_string(),
-            &PreparedPricingRules::from_rules(vec![PricingRule {
-                model_name: "gpt-5".to_string(),
-                input_price: 0.0,
-                cache_input_price: 0.0,
-                output_price: 0.0,
-            }]),
+            &Pricing::only("gpt-5: {input: 0, cache_input: 0, output: 0}"),
         );
 
         assert_eq!(report.summary.total_tokens, 200);
@@ -2022,20 +2011,7 @@ mod tests {
 
     #[test]
     fn session_cost_uses_each_delta_model_and_ignores_synthetic_tail() {
-        let rules = [
-            PricingRule {
-                model_name: "claude-opus-4-8".to_string(),
-                input_price: 10.0,
-                cache_input_price: 0.5,
-                output_price: 50.0,
-            },
-            PricingRule {
-                model_name: "claude-fable-5".to_string(),
-                input_price: 2.0,
-                cache_input_price: 0.2,
-                output_price: 4.0,
-            },
-        ];
+        let rules = Pricing::only("claude-opus-4-8: {input: 10, cache_input: 0.5, output: 50}, claude-fable-5: {input: 2, cache_input: 0.2, output: 4}");
         let entries = vec![
             summary_entry(
                 1,
@@ -2052,8 +2028,7 @@ mod tests {
             summary_entry(3, "<synthetic>", token_stats(0, 0, 0), true),
         ];
 
-        let result =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert!((result.usage.cost_usd - 1.74).abs() < 1e-9);
         assert_eq!(result.usage.total_tokens, 465_000);
@@ -2069,12 +2044,7 @@ mod tests {
 
     #[test]
     fn cumulative_session_uses_last_entry_with_real_usage() {
-        let rules = [PricingRule {
-            model_name: "claude-opus-4-8".to_string(),
-            input_price: 10.0,
-            cache_input_price: 0.5,
-            output_price: 50.0,
-        }];
+        let rules = Pricing::only("claude-opus-4-8: {input: 10, cache_input: 0.5, output: 50}");
         let entries = vec![
             summary_entry(
                 1,
@@ -2085,8 +2055,7 @@ mod tests {
             summary_entry(2, "<synthetic>", token_stats(0, 0, 0), false),
         ];
 
-        let result =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert!((result.usage.cost_usd - 1.6).abs() < 1e-9);
         assert_eq!(result.display_model, "claude-opus-4-8");
@@ -2095,12 +2064,7 @@ mod tests {
 
     #[test]
     fn session_cost_uses_cache_write_ttl_breakdown() {
-        let rules = [PricingRule {
-            model_name: "claude-fable-5".to_string(),
-            input_price: 10.0,
-            cache_input_price: 1.0,
-            output_price: 50.0,
-        }];
+        let rules = Pricing::only("claude-fable-5: {input: 10, cache_input: 1, output: 50}");
         let entries = vec![summary_entry(
             1,
             "claude-fable-5",
@@ -2117,8 +2081,7 @@ mod tests {
             true,
         )];
 
-        let result =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &entries);
+        let result = summarize_session_usage(&rules, "claude", &entries);
 
         assert_eq!(result.usage.cache_write_tokens, 2_500_000);
         assert_eq!(result.usage.cache_write_5m_tokens, 1_500_000);
@@ -2128,12 +2091,7 @@ mod tests {
 
     #[test]
     fn session_cost_prefers_provider_reported_cost() {
-        let rules = [PricingRule {
-            model_name: "grok-4.5".to_string(),
-            input_price: 100.0,
-            cache_input_price: 100.0,
-            output_price: 100.0,
-        }];
+        let rules = Pricing::only("grok-4.5: {input: 100, cache_input: 100, output: 100}");
         let mut entry = summary_entry(
             1,
             "Grok 4.5",
@@ -2147,49 +2105,140 @@ mod tests {
             reported_cost_usd: Some(0.0123),
         });
 
-        let result =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &[entry]);
+        let result = summarize_session_usage(&rules, "claude", &[entry]);
 
         assert!((result.usage.cost_usd - 0.0123).abs() < 1e-9);
         assert!((result.models[0].usage.cost_usd - 0.0123).abs() < 1e-9);
     }
 
     #[test]
-    fn unclassified_cache_writes_do_not_use_anthropic_ttl_pricing() {
-        let rules = [PricingRule {
-            model_name: "gpt-test".to_string(),
-            input_price: 10.0,
-            cache_input_price: 1.0,
-            output_price: 50.0,
-        }];
-        let entries = vec![summary_entry(
-            1,
-            "gpt-test",
-            TokenStats {
+    fn a_reported_cost_of_zero_means_the_tool_does_not_know_the_price() {
+        let mut entry = summary_entry(1, "local-x", token_stats(1_000_000, 0, 0), true);
+        entry.cost = Some(CostStats {
+            total_api_duration_ms: None,
+            total_duration_ms: None,
+            total_premium_requests: None,
+            reported_cost_usd: Some(0.0),
+        });
+        let usage = |pricing: &Pricing| {
+            summarize_session_usage(pricing, "pi", std::slice::from_ref(&entry)).usage
+        };
+
+        let priced = usage(&Pricing::only("local-x: {input: 4, output: 20}"));
+        assert_eq!((priced.cost_usd, priced.unpriced_tokens), (4.0, 0));
+        let unknown = usage(&Pricing::only(""));
+        assert_eq!(
+            (unknown.cost_usd, unknown.unpriced_tokens),
+            (0.0, 1_000_000)
+        );
+    }
+
+    #[test]
+    fn cache_writes_are_charged_and_never_counted_twice() {
+        let rules = Pricing::only("gpt-test: {input: 10, cache_input: 1, output: 50}");
+        let written = |total| {
+            let tokens = TokenStats {
                 input: 1_000_000,
                 output: 0,
                 cache_read: Some(0),
-                cache_write: Some(1_000_000),
+                cache_write: Some(400_000),
                 cache_write_5m: None,
                 cache_write_1h: None,
                 reasoning: None,
-                total: 2_000_000,
-            },
-            true,
-        )];
+                total,
+            };
+            let entries = [summary_entry(1, "gpt-test", tokens, true)];
+            summarize_session_usage(&rules, "codex", &entries).usage
+        };
 
-        let result =
-            summarize_session_usage(&PreparedPricingRules::from_rules(rules.into()), &entries);
+        // Codex 的輸入已包含寫入，總數是 100 萬；分開記錄的工具則是 140 萬。
+        assert!((written(1_000_000).cost_usd - 10.0).abs() < 1e-9);
+        assert!((written(1_400_000).cost_usd - 14.0).abs() < 1e-9);
+        assert_eq!(written(1_400_000).cache_write_tokens, 400_000);
+    }
 
-        assert_eq!(result.usage.cache_write_tokens, 1_000_000);
-        assert_eq!(result.usage.cache_write_5m_tokens, 0);
-        assert_eq!(result.usage.cache_write_1h_tokens, 0);
-        assert!((result.usage.cost_usd - 10.0).abs() < 1e-9);
+    /// 12/1 是 10 元、12/20 起特價 5 元（每百萬輸入 token）。
+    fn price_cut_on_december_20() -> Pricing {
+        let book = serde_json::json!({
+            "schema": 1, "revision": 1, "generated_at": "2026-12-27T00:00:00Z", "aliases": {},
+            "models": {"openai/gpt-x": {"periods": [
+                {"rates": [{"input": 10, "output": 0}]},
+                {"from": "2026-12-20T00:00:00Z", "rates": [{"input": 5, "output": 0}]}
+            ]}}
+        });
+        Pricing::with_prices(serde_json::from_value(book).unwrap())
+    }
+
+    #[test]
+    fn cumulative_records_pay_the_price_of_the_day_each_part_was_used() {
+        let row = |turn: u32, day: &str, total: u64| {
+            let mut entry = summary_entry(turn, "gpt-x", token_stats(total, 0, 0), false);
+            entry.timestamp = format!("{day}T10:00:00Z");
+            DatedUsageEntry {
+                entry,
+                assistant_type: "codex".to_string(),
+                date: day.to_string(),
+                import_source_id: None,
+            }
+        };
+        // 累計 100 萬、120 萬：特價後只用了 20 萬。
+        let rows = [
+            row(1, "2026-12-19", 1_000_000),
+            row(2, "2026-12-21", 1_200_000),
+        ];
+        let report = build_period_report(&rows, str::to_string, &price_cut_on_december_20());
+        let costs: Vec<_> = report
+            .breakdown
+            .iter()
+            .map(|day| {
+                (
+                    day.label.as_str(),
+                    day.usage.total_tokens,
+                    day.usage.cost_usd,
+                )
+            })
+            .collect();
+        assert_eq!(
+            costs,
+            [
+                ("2026-12-19", 1_000_000, 10.0),
+                ("2026-12-21", 200_000, 1.0)
+            ]
+        );
+        assert_eq!(report.summary.total_tokens, 1_200_000);
+        assert_eq!(report.summary.total_cost_usd, 11.0);
+
+        // 重新計數時以最後的累計值為準，和原本的總數規則相同。
+        let restarted = [
+            row(1, "2026-12-19", 1_000_000),
+            row(2, "2026-12-21", 200_000),
+        ];
+        let report = build_period_report(&restarted, str::to_string, &price_cut_on_december_20());
+        assert_eq!(report.summary.total_tokens, 200_000);
+        assert_eq!(report.summary.total_cost_usd, 1.0);
+        let days: u64 = report
+            .breakdown
+            .iter()
+            .map(|day| day.usage.total_tokens)
+            .sum();
+        assert_eq!(days, 200_000);
+    }
+
+    #[test]
+    fn unknown_models_are_reported_as_unpriced_instead_of_free() {
+        let entries = [
+            summary_entry(1, "gpt-x", token_stats(1_000_000, 0, 0), true),
+            summary_entry(2, "gpt-x-mini", token_stats(300, 40, 5), true),
+        ];
+        let usage = summarize_session_usage(&price_cut_on_december_20(), "codex", &entries).usage;
+        assert_eq!(usage.cost_usd, 10.0);
+        assert_eq!(usage.unpriced_tokens, 345);
+        assert_eq!(usage.total_tokens, 1_000_345);
     }
 
     #[test]
     fn missing_internal_model_pricing_is_silent_and_preserves_tokens() {
-        let rules = PreparedPricingRules::from_rules(vec![]);
+        let rules = Pricing::only("");
 
         for model in [
             "copilot-search-a",
@@ -2204,7 +2253,7 @@ mod tests {
             for has_delta in [true, false] {
                 let entries = [summary_entry(1, model, token_stats(100, 50, 25), has_delta)];
 
-                let result = summarize_session_usage(&rules, &entries);
+                let result = summarize_session_usage(&rules, "claude", &entries);
 
                 assert_eq!(result.usage.total_tokens, 175);
                 assert_eq!(result.usage.input_tokens, 100);
@@ -2223,12 +2272,7 @@ mod tests {
 
     #[test]
     fn copilot_search_b_uses_available_pricing_and_reported_costs() {
-        let rules = PreparedPricingRules::from_rules(vec![PricingRule {
-            model_name: "copilot-search-b".to_string(),
-            input_price: 2.0,
-            cache_input_price: 0.5,
-            output_price: 6.0,
-        }]);
+        let rules = Pricing::only("copilot-search-b: {input: 2, cache_input: 0.5, output: 6}");
         let mut entry = summary_entry(
             1,
             "copilot-search-b",
@@ -2236,7 +2280,7 @@ mod tests {
             true,
         );
 
-        let priced = summarize_session_usage(&rules, std::slice::from_ref(&entry));
+        let priced = summarize_session_usage(&rules, "claude", std::slice::from_ref(&entry));
         assert_eq!(priced.usage.cost_usd, 8.5);
         assert_eq!(priced.models[0].usage.cost_usd, 8.5);
 
@@ -2246,14 +2290,14 @@ mod tests {
             total_premium_requests: None,
             reported_cost_usd: Some(0.25),
         });
-        let reported = summarize_session_usage(&PreparedPricingRules::from_rules(vec![]), &[entry]);
+        let reported = summarize_session_usage(&Pricing::only(""), "claude", &[entry]);
         assert_eq!(reported.usage.cost_usd, 0.25);
         assert_eq!(reported.models[0].usage.cost_usd, 0.25);
     }
 
     #[test]
     fn missing_pricing_rule_logs_only_once_per_model() {
-        let rules = PreparedPricingRules::from_rules(vec![]);
+        let rules = Pricing::only("");
 
         for model in ["copilot/auto", "copilot-search-b-preview"] {
             let entries = vec![
@@ -2262,7 +2306,7 @@ mod tests {
                 summary_entry(3, model, token_stats(300, 90, 0), true),
             ];
 
-            let result = summarize_session_usage(&rules, &entries);
+            let result = summarize_session_usage(&rules, "claude", &entries);
             assert_eq!(result.usage.cost_usd, 0.0);
             assert_eq!(result.models.len(), 1);
             assert_eq!(result.models[0].model, model);
@@ -2298,10 +2342,9 @@ mod tests {
             "獨立 session a__b 與 session a 的子 Agent b 必須分組成兩個 session"
         );
         let mut totals: Vec<u64> = sessions
-            .values()
-            .map(|group| {
-                group
-                    .entries
+            .iter()
+            .map(|(_, entries)| {
+                entries
                     .iter()
                     .filter_map(|entry| entry.delta_tokens.as_ref().map(|tokens| tokens.input))
                     .sum()

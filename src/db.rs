@@ -13,7 +13,10 @@ mod codex;
 mod cursor;
 
 use claude::{find_claude_session_files, parse_claude_session_file};
-use codex::{find_codex_session_files, parse_codex_session_file_with_diagnostics};
+pub(crate) use codex::{existing_transcript, open_transcript};
+use codex::{
+    find_codex_session_files, parse_codex_session_file_with_diagnostics, uncompressed_name,
+};
 pub(crate) use cursor::parse_cursor_timestamp;
 #[cfg(test)]
 use cursor::sync_cursor_usage_logs;
@@ -95,7 +98,7 @@ fn find_jsonl_files(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct TokenStats {
     pub input: u64,
     pub output: u64,
@@ -153,6 +156,9 @@ pub struct UsageEntry {
     pub agent_nickname: Option<String>,
     pub agent_role: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// 這一列合併了多次請求，無法得知單次的提示長度。只在查詢報表時設定，不匯出。
+    #[serde(skip)]
+    pub merged_requests: bool,
 }
 
 /// A usage entry together with the assistant and calendar date selected by a
@@ -235,7 +241,8 @@ pub struct UsageImportRollbackSummary {
 /// 一次性機制，讓受影響列經現在正確的「空 == 欄位缺席」parser
 /// （`db/codex.rs`）從 transcript 復原父層。升版代價是每個使用者一次性 Codex
 /// 全量重聚合（purge＋reinsert 不觸碰 import 列）。
-const CODEX_PARSER_MIGRATION_KEY: &str = "migration:codex_session_identity_v10";
+/// v10→v11：續接、分岔與子代理的記錄檔，第一筆不再把累計值當成新增的用量。
+const CODEX_PARSER_MIGRATION_KEY: &str = "migration:codex_session_identity_v11";
 const CODEX_SOURCE_KIND_MIGRATION_KEY: &str = "migration:codex_source_kind_v1";
 const CODEX_ROLLOUT_IDENTITY_MIGRATION_KEY: &str = "migration:codex_rollout_identity_v1";
 const PARENT_SESSION_NORMALIZATION_MIGRATION_KEY: &str =
@@ -345,6 +352,10 @@ const COPILOT_APP_SOURCE_KIND: &str = "copilot-app";
 const COPILOT_APP_CURSOR_PREFIX: &str = "sync:copilot_app:cursor:";
 const VSCODE_EMPTY_SESSION_MIGRATION_KEY: &str = "migration:vscode_empty_sessions_v1";
 const COPILOT_CACHED_INPUT_MIGRATION_KEY: &str = "migration:copilot_cached_input_v1";
+/// 分岔的 Claude Code 對話會複製舊的歷史，同一次呼叫只能計算一次。
+const CLAUDE_SHARED_HISTORY_MIGRATION_KEY: &str = "migration:claude_shared_history_v1";
+/// 同一次 Copilot 呼叫曾同時記在上層對話與子代理。
+const COPILOT_SUBAGENT_TWIN_MIGRATION_KEY: &str = "migration:copilot_subagent_twins_v1";
 const CLAUDE_CACHE_WRITE_PRICING_MIGRATION_KEY: &str = "migration:claude_cache_write_pricing_v1";
 const SESSION_NAME_SELECTION_MIGRATION_KEY: &str = "migration:session_name_selection_v1";
 static IMPORT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1494,6 +1505,16 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     run_parent_session_id_normalization_migration_v3(conn)?;
     run_antigravity_model_label_migration_v1(conn)?;
     run_antigravity_app_split_migration_v1(conn)?;
+    run_once(
+        conn,
+        CLAUDE_SHARED_HISTORY_MIGRATION_KEY,
+        remove_claude_shared_history,
+    )?;
+    run_once(
+        conn,
+        COPILOT_SUBAGENT_TWIN_MIGRATION_KEY,
+        remove_copilot_subagent_twins,
+    )?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS search_indexed_files (
@@ -2453,6 +2474,7 @@ fn run_codex_parser_migration(conn: &mut Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("修正 Codex self-parent 資料失敗: {}", e))?;
+        repair_codex_continuations(&tx)?;
         // Additional roots use absolute transcript paths in their cursor keys.
         // Reset those too so existing child titles receive the parser fix.
         tx.execute(
@@ -2468,6 +2490,96 @@ fn run_codex_parser_migration(conn: &mut Connection) -> Result<(), String> {
         .map_err(|e| format!("寫入 Codex parser migration 狀態失敗: {}", e))?;
         tx.commit()
             .map_err(|e| format!("Codex parser migration COMMIT 失敗: {}", e))?;
+    }
+    Ok(())
+}
+
+/// 修正原始記錄檔已經不在的續接對話；檔案還在的，之後會從檔案重新計算。
+///
+/// 第一筆的累計值扣掉同一段對話先前最接近的累計值。和上層對話的某一筆完全相同時，
+/// 代表那是重送的舊用量，新增為 0。
+fn repair_codex_continuations(tx: &rusqlite::Transaction<'_>) -> Result<(), String> {
+    const LOCAL: &str = "assistant_type = 'codex' AND import_source_id IS NULL
+        AND import_batch_id IS NULL AND tokens_total IS NOT NULL";
+    /// 含快取的輸入、快取讀取、輸出、快取寫入、推理。
+    type Sums = [i64; 5];
+    let sums = |row: &rusqlite::Row<'_>, at: usize| -> rusqlite::Result<Sums> {
+        let value =
+            |ix: usize| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(at + ix)?.unwrap_or(0));
+        Ok([
+            value(0)? + value(1)?,
+            value(1)?,
+            value(2)?,
+            value(3)?,
+            value(4)?,
+        ])
+    };
+    let describe = |error: rusqlite::Error| format!("修正 Codex 續接用量失敗: {error}");
+    let mut stmt = tx
+        .prepare(&format!(
+            "SELECT id, session_id, COALESCE(parent_session_id, ''), timestamp, usage_identity,
+                    tokens_input, tokens_cache_read, tokens_output, tokens_cache_write, tokens_reasoning
+             FROM usage_entries WHERE turn_no = 1 AND {LOCAL}"
+        ))
+        .map_err(describe)?;
+    let firsts = stmt
+        .query_map([], |row| {
+            let text = |ix| row.get::<_, String>(ix);
+            Ok((
+                row.get::<_, i64>(0)?,
+                text(1)?,
+                text(2)?,
+                text(3)?,
+                text(4)?,
+                sums(row, 5)?,
+            ))
+        })
+        .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+        .map_err(describe)?;
+    // 先找累計值最大的；`LIMIT 1` 之前要確認每一項都沒有超過第一筆。
+    let mut before = tx
+        .prepare(&format!(
+            "SELECT session_id = ?1, tokens_input, tokens_cache_read, tokens_output,
+                    tokens_cache_write, tokens_reasoning
+             FROM usage_entries
+             WHERE session_id IN (?1, NULLIF(?2, '')) AND timestamp < ?3 AND usage_identity <> ?4
+               AND tokens_input + COALESCE(tokens_cache_read, 0) <= ?5
+               AND COALESCE(tokens_cache_read, 0) <= ?6 AND tokens_output <= ?7
+               AND {LOCAL}
+             ORDER BY tokens_output DESC, tokens_input + COALESCE(tokens_cache_read, 0) DESC
+             LIMIT 1"
+        ))
+        .map_err(describe)?;
+    for (id, session, parent, timestamp, identity, total) in firsts {
+        let found = before
+            .query_row(
+                params![session, parent, timestamp, identity, total[0], total[1], total[2]],
+                |row| Ok((row.get::<_, bool>(0)?, sums(row, 1)?)),
+            )
+            .optional()
+            .map_err(describe)?;
+        let Some((same_session, base)) = found else {
+            continue;
+        };
+        if !same_session && base[..3] != total[..3] {
+            continue;
+        }
+        let added: Sums = std::array::from_fn(|ix| (total[ix] - base[ix]).max(0));
+        tx.execute(
+            "UPDATE usage_entries SET delta_input = ?2, delta_cache_read = ?3, delta_output = ?4,
+                    delta_cache_write = ?5, delta_reasoning = ?6, delta_total = ?7
+             WHERE id = ?1",
+            params![
+                id,
+                (added[0] - added[1]).max(0),
+                added[1],
+                added[2],
+                added[3],
+                added[4],
+                added[0] + added[2]
+            ],
+        )
+        .map_err(describe)?;
     }
     Ok(())
 }
@@ -3138,6 +3250,165 @@ fn run_antigravity_app_split_migration_v1(conn: &Connection) -> Result<(), Strin
 /// 刻意保留 pending keys（`sync:copilot_app_transcript:pending:*`、
 /// `sync:copilot_cli_agents:pending:*`）：它們承載尚未入庫的來源資料，不屬於
 /// 重聚合範圍。以 sync_state 標記做一次性閘門，標記最後寫入即具冪等性。
+/// 在同一個交易裡修正資料並記錄完成，中斷時下次會整個重做。
+fn run_once(
+    conn: &Connection,
+    key: &str,
+    repair: fn(&Connection) -> rusqlite::Result<usize>,
+) -> Result<(), String> {
+    let describe = |error: rusqlite::Error| format!("資料修正 {key} 失敗: {error}");
+    let done: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sync_state WHERE filename = ?)",
+            [key],
+            |row| row.get(0),
+        )
+        .map_err(describe)?;
+    if done {
+        return Ok(());
+    }
+    let tx = conn.unchecked_transaction().map_err(describe)?;
+    let changed = repair(&tx).map_err(describe)?;
+    tx.execute(
+        "INSERT OR REPLACE INTO sync_state (filename, last_synced_size, last_synced_time)
+         VALUES (?, 1, 0)",
+        [key],
+    )
+    .map_err(describe)?;
+    tx.commit().map_err(describe)?;
+    if changed > 0 {
+        println!("✅ 修正重複計算的用量：{changed} 筆");
+    }
+    Ok(())
+}
+
+/// 一次呼叫的時間（毫秒）、模型與各項用量。全部相同才視為同一次呼叫。
+type CallKey = (String, Option<String>, [i64; 5]);
+
+fn claude_call_key(row: &rusqlite::Row<'_>, at: usize) -> rusqlite::Result<CallKey> {
+    let count =
+        |ix: usize| Ok::<_, rusqlite::Error>(row.get::<_, Option<i64>>(at + ix)?.unwrap_or(0));
+    Ok((
+        row.get(at)?,
+        row.get(at + 1)?,
+        [count(2)?, count(3)?, count(4)?, count(5)?, count(6)?],
+    ))
+}
+
+const CLAUDE_CALL_COLUMNS: &str = "timestamp, model, tokens_input, tokens_output,
+    tokens_cache_read, tokens_cache_write_5m, tokens_cache_write_1h";
+
+/// 同一次呼叫出現在多個對話時，只有最早收集的那一筆計入用量，其他保留但新增為 0。
+fn remove_claude_shared_history(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, session_id, {CLAUDE_CALL_COLUMNS} FROM usage_entries
+         WHERE assistant_type = 'claude' AND delta_total > 0
+           AND import_source_id IS NULL AND import_batch_id IS NULL
+         ORDER BY id"
+    ))?;
+    let mut rows = stmt.query([])?;
+    let mut owners: HashMap<CallKey, String> = HashMap::new();
+    let mut copies = Vec::new();
+    while let Some(row) = rows.next()? {
+        let session: String = row.get(1)?;
+        let owner = owners
+            .entry(claude_call_key(row, 2)?)
+            .or_insert_with(|| session.clone());
+        if *owner != session {
+            copies.push(row.get::<_, i64>(0)?);
+        }
+    }
+    for id in &copies {
+        conn.execute(
+            "UPDATE usage_entries SET delta_input = 0, delta_output = 0, delta_cache_read = 0,
+                    delta_cache_write = 0, delta_cache_write_5m = 0, delta_cache_write_1h = 0,
+                    delta_reasoning = 0, delta_total = 0
+             WHERE id = ?",
+            [id],
+        )?;
+    }
+    Ok(copies.len())
+}
+
+/// 其他對話在這些日期已經計入的呼叫。
+fn counted_claude_calls(
+    conn: &Connection,
+    entries: &[UsageEntry],
+) -> rusqlite::Result<HashSet<CallKey>> {
+    let dates: HashSet<&str> = entries
+        .iter()
+        .filter_map(|entry| entry.timestamp.get(..10))
+        .collect();
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {CLAUDE_CALL_COLUMNS} FROM usage_entries
+         WHERE assistant_type = 'claude' AND date = ? AND delta_total > 0"
+    ))?;
+    let mut calls = HashSet::new();
+    for date in dates {
+        let mut rows = stmt.query([date])?;
+        while let Some(row) = rows.next()? {
+            calls.insert(claude_call_key(row, 0)?);
+        }
+    }
+    Ok(calls)
+}
+
+/// 舊版 Copilot 的 SQLite 沒有記錄子代理，事件檔有，同一次呼叫因此各存了一筆。
+/// 保留有子代理的那一筆。編號寫法改過時，同一個對話內也會存成兩筆，保留較新的。
+fn remove_copilot_subagent_twins(conn: &Connection) -> rusqlite::Result<usize> {
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(NULLIF(TRIM(parent_session_id), ''), session_id),
+                parent_session_id IS NOT NULL AND TRIM(parent_session_id) <> '',
+                source_kind, COALESCE(source_dir_key, ''), timestamp, COALESCE(model, ''),
+                tokens_input, tokens_output, tokens_cache_read, tokens_cache_write,
+                tokens_reasoning, duration_ms
+         FROM usage_entries
+         WHERE assistant_type = 'copilot' AND import_batch_id IS NULL
+           AND import_source_id LIKE '%:call:%'
+         ORDER BY id DESC",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut children: HashMap<([String; 5], [i64; 6]), usize> = HashMap::new();
+    let mut roots = Vec::new();
+    while let Some(row) = rows.next()? {
+        let mut counts = [0; 6];
+        for (ix, count) in counts.iter_mut().enumerate() {
+            *count = row.get::<_, Option<i64>>(7 + ix)?.unwrap_or(0);
+        }
+        let key = (
+            [
+                row.get(1)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ],
+            counts,
+        );
+        if row.get::<_, bool>(2)? {
+            *children.entry(key).or_default() += 1;
+        } else {
+            roots.push((row.get::<_, i64>(0)?, key));
+        }
+    }
+    let mut removed = 0;
+    let mut kept = HashSet::new();
+    for (id, key) in roots {
+        // 一筆子代理的記錄只能抵掉一筆，真的有兩次呼叫時才不會多刪。
+        let child = children.get_mut(&key).filter(|left| **left > 0);
+        let is_child = child.is_some();
+        if let Some(left) = child {
+            *left -= 1;
+        }
+        // 時間到毫秒、耗時與所有數字都相同，不可能是兩次呼叫。沒有耗時就無法確定。
+        let timed = key.1[5] > 0;
+        if is_child || (!kept.insert(key) && timed) {
+            removed += conn.execute("DELETE FROM usage_entries WHERE id = ?", [id])?;
+        }
+    }
+    Ok(removed)
+}
+
 fn run_copilot_parent_collision_recovery_migration(conn: &Connection) -> Result<(), String> {
     let migration_done: bool = conn
         .query_row(
@@ -5707,9 +5978,10 @@ fn cover_previous_calls(
     index: &CallIdentityIndex,
     previous: &[PreviousCallCoverage],
 ) -> Result<(), String> {
-    let same_fields = |row: &CopilotCliUsageRow, old: &PreviousCallCoverage| {
+    // 先存了沒有子代理的 SQLite 記錄，之後事件檔才補上是哪一個。
+    let same_fields = |row: &CopilotCliUsageRow, old: &PreviousCallCoverage, native: bool| {
         row.model == old.model
-            && row.agent_id == old.agent
+            && (row.agent_id == old.agent || (native && old.agent.is_none()))
             && [
                 row.input_tokens,
                 row.output_tokens,
@@ -5722,6 +5994,12 @@ fn cover_previous_calls(
     // Shared across both identity keys: one reconciled row may stand in for at
     // most one persisted call.
     let mut claimed = vec![false; rows.len()];
+    let mut by_time: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, row) in rows.iter().enumerate() {
+        if row.call_identity.starts_with(crate::copilot::REUSED_ID) {
+            by_time.entry(row.ts.as_str()).or_default().push(idx);
+        }
+    }
     for old in previous {
         let call_hits: &[usize] = index
             .by_call
@@ -5741,7 +6019,14 @@ fn cover_previous_calls(
                 let row = &rows[idx];
                 !claimed[idx]
                     && (row.ts == old.ts || native_hits.contains(&idx))
-                    && same_fields(row, old)
+                    && same_fields(row, old, native_hits.contains(&idx))
+            })
+            // 重複使用的編號在舊版有不同的寫法，只有這種呼叫可以改用時間與所有數字比對。
+            .or_else(|| {
+                let same_time = by_time.get(old.ts.as_str()).into_iter().flatten();
+                same_time
+                    .copied()
+                    .find(|&idx| !claimed[idx] && same_fields(&rows[idx], old, false))
             });
         match covered {
             Some(idx) => claimed[idx] = true,
@@ -6396,7 +6681,7 @@ fn load_codex_transcript_paths(conn: &Connection) -> Result<HashMap<String, Vec<
 /// another machine, so adopting them as rollouts would let a later local file
 /// with the same name purge unrelated rows.
 fn codex_rollout_identity(path: &str) -> Option<String> {
-    let file_name = path.rsplit(['/', '\\']).next()?;
+    let file_name = uncompressed_name(path.rsplit(['/', '\\']).next()?);
     let (stem, extension) = file_name.rsplit_once('.')?;
 
     // Codex always writes rollouts as `.jsonl`, so another extension (or none)
@@ -7120,10 +7405,37 @@ fn sync_claude_usage_logs_from_with_cancel(
                 }
             }
 
+            let counted = counted_claude_calls(&tx, &parsed_entries)
+                .map_err(|error| format!("讀取 Claude Code 既有用量失敗: {error}"))?;
+            let copied = TokenStats {
+                cache_read: Some(0),
+                cache_write: Some(0),
+                cache_write_5m: Some(0),
+                cache_write_1h: Some(0),
+                ..TokenStats::default()
+            };
             let mut success = true;
             for entry in &parsed_entries {
                 let tokens = entry.tokens.as_ref();
-                let delta = entry.delta_tokens.as_ref();
+                let is_copy = tokens.is_some_and(|tokens| {
+                    let count = |value: Option<u64>| value.unwrap_or(0) as i64;
+                    counted.contains(&(
+                        entry.timestamp.clone(),
+                        entry.model.clone(),
+                        [
+                            tokens.input as i64,
+                            tokens.output as i64,
+                            count(tokens.cache_read),
+                            count(tokens.cache_write_5m),
+                            count(tokens.cache_write_1h),
+                        ],
+                    ))
+                });
+                let delta = if is_copy {
+                    Some(&copied)
+                } else {
+                    entry.delta_tokens.as_ref()
+                };
                 let cost = entry.cost.as_ref();
 
                 let insert_res = tx.execute(
@@ -8305,7 +8617,8 @@ fn get_available_periods(
 #[derive(Clone, Copy)]
 enum DateMatch<'a> {
     Exact(&'a str),
-    Prefix(&'a str),
+    /// `YYYY` 或 `YYYY-MM`。
+    Period(&'a str),
     /// Inclusive `YYYY-MM-DD` range.
     Range(&'a str, &'a str),
 }
@@ -8339,6 +8652,12 @@ fn query_usage_entries(
     }
 }
 
+/// 匯入檔與損壞的記錄可能帶有負數或不可能的大數字，不可以讓報表的總數溢位。
+fn token_count(row: &rusqlite::Row<'_>, index: usize) -> Result<Option<u64>, String> {
+    let count: Option<i64> = row.get(index).map_err(|error| error.to_string())?;
+    Ok(count.map(|count| count.clamp(0, crate::sync::MAX_COUNT) as u64))
+}
+
 fn query_usage_rows(
     conn: &rusqlite::Connection,
     source: &str,
@@ -8362,9 +8681,11 @@ fn query_usage_rows(
             query.push_str("= ?");
             params_vec.push(rusqlite::types::Value::Text(date.to_string()));
         }
-        DateMatch::Prefix(prefix) => {
-            query.push_str("LIKE ?");
-            params_vec.push(rusqlite::types::Value::Text(prefix.to_string()));
+        // `LIKE` 不分大小寫，用不到日期索引。`.` 是 `-` 的下一個字元，範圍與 `YYYY-%` 相同。
+        DateMatch::Period(period) => {
+            query.push_str(">= ? AND date < ?");
+            params_vec.push(rusqlite::types::Value::Text(format!("{period}-")));
+            params_vec.push(rusqlite::types::Value::Text(format!("{period}.")));
         }
         DateMatch::Range(start, end) => {
             query.push_str("BETWEEN ? AND ?");
@@ -8399,38 +8720,14 @@ fn query_usage_rows(
     let mut entries = Vec::new();
     while let Some(row) = rows.next().map_err(|e| e.to_string())? {
         let ast_type = row.get::<_, String>(30).map_err(|e| e.to_string())?;
-        let tokens_input: Option<u64> = row
-            .get::<_, Option<i64>>(9)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_output: Option<u64> = row
-            .get::<_, Option<i64>>(10)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_read: Option<u64> = row
-            .get::<_, Option<i64>>(11)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write: Option<u64> = row
-            .get::<_, Option<i64>>(12)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write_5m: Option<u64> = row
-            .get::<_, Option<i64>>(13)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_cache_write_1h: Option<u64> = row
-            .get::<_, Option<i64>>(14)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_reasoning: Option<u64> = row
-            .get::<_, Option<i64>>(15)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let tokens_total: Option<u64> = row
-            .get::<_, Option<i64>>(16)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
+        let tokens_input = token_count(row, 9)?;
+        let tokens_output = token_count(row, 10)?;
+        let tokens_cache_read = token_count(row, 11)?;
+        let tokens_cache_write = token_count(row, 12)?;
+        let tokens_cache_write_5m = token_count(row, 13)?;
+        let tokens_cache_write_1h = token_count(row, 14)?;
+        let tokens_reasoning = token_count(row, 15)?;
+        let tokens_total = token_count(row, 16)?;
 
         let tokens = if let (Some(input), Some(output), Some(total)) =
             (tokens_input, tokens_output, tokens_total)
@@ -8449,38 +8746,14 @@ fn query_usage_rows(
             None
         };
 
-        let delta_input: Option<u64> = row
-            .get::<_, Option<i64>>(17)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_output: Option<u64> = row
-            .get::<_, Option<i64>>(18)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_read: Option<u64> = row
-            .get::<_, Option<i64>>(19)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write: Option<u64> = row
-            .get::<_, Option<i64>>(20)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write_5m: Option<u64> = row
-            .get::<_, Option<i64>>(21)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_cache_write_1h: Option<u64> = row
-            .get::<_, Option<i64>>(22)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_reasoning: Option<u64> = row
-            .get::<_, Option<i64>>(23)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
-        let delta_total: Option<u64> = row
-            .get::<_, Option<i64>>(24)
-            .map_err(|e| e.to_string())?
-            .map(|v| v as u64);
+        let delta_input = token_count(row, 17)?;
+        let delta_output = token_count(row, 18)?;
+        let delta_cache_read = token_count(row, 19)?;
+        let delta_cache_write = token_count(row, 20)?;
+        let delta_cache_write_5m = token_count(row, 21)?;
+        let delta_cache_write_1h = token_count(row, 22)?;
+        let delta_reasoning = token_count(row, 23)?;
+        let delta_total = token_count(row, 24)?;
 
         let delta_tokens = if let (Some(input), Some(output), Some(total)) =
             (delta_input, delta_output, delta_total)
@@ -8527,8 +8800,15 @@ fn query_usage_rows(
                 .as_deref(),
         );
 
+        let source_kind: Option<String> = row.get(33).ok();
+        // Copilot App 早期的列是整個回合的加總，只有 `:call:` 列才是單次請求。
+        let merged_requests = source_kind.as_deref() == Some("copilot-app")
+            && !import_source_id
+                .as_deref()
+                .is_some_and(|id| id.contains(":call:"));
         let mut record = UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests,
                 timestamp: row.get(0).map_err(|e| e.to_string())?,
                 session_id: row.get(1).map_err(|e| e.to_string())?,
                 session_name: row.get(2).ok(),
@@ -8542,7 +8822,7 @@ fn query_usage_rows(
                 delta_tokens,
                 context: None,
                 cost,
-                source_kind: row.get(33).ok(),
+                source_kind,
                 source_dir_key: row.get(34).ok(),
                 parent_session_id: row.get(27).ok(),
                 agent_nickname: row.get(28).ok(),
@@ -8563,15 +8843,6 @@ fn query_usage_rows(
         }
 
         let entry_date = row.get::<_, String>(37).map_err(|e| e.to_string())?;
-        if record.import_source_id.is_none() {
-            record.import_source_id = Some(build_usage_entry_import_source_id(
-                assistant,
-                &entry_date,
-                &record.entry,
-                record.usage_identity.as_deref(),
-            ));
-        }
-
         entries.push(UsageDayRecordWithAssistant {
             record,
             assistant_type: ast_type,
@@ -9445,7 +9716,7 @@ pub fn rollback_usage_import_batch(
         for stem in rolled_back_stems {
             tx.execute(
                 "DELETE FROM sync_state WHERE filename LIKE ? ESCAPE '\\'",
-                params![format!("codex:%{}.jsonl", escape_like_pattern(&stem))],
+                params![format!("codex:%{}.jsonl%", escape_like_pattern(&stem))],
             )
             .map_err(|e| format!("清除 Codex 同步狀態失敗: {e}"))?;
         }
@@ -10442,12 +10713,7 @@ pub(crate) fn get_usage_entries_by_month(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(
-        conn,
-        DateMatch::Prefix(&format!("{year_month}-%")),
-        assistant,
-        scope,
-    )?;
+    let rows = query_usage_entries(conn, DateMatch::Period(year_month), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -10472,12 +10738,7 @@ pub(crate) fn get_usage_entries_by_year(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(
-        conn,
-        DateMatch::Prefix(&format!("{year}-%")),
-        assistant,
-        scope,
-    )?;
+    let rows = query_usage_entries(conn, DateMatch::Period(year), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -10732,6 +10993,7 @@ mod tests {
     fn sample_import_record() -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-10T12:34:56Z".to_string(),
                 session_id: "import-session".to_string(),
                 session_name: Some("匯入測試".to_string()),
@@ -11759,18 +12021,22 @@ mod tests {
         assert_eq!(imported_model, "Gemini 4 Hydrogen");
         assert_eq!(imported_model_id.as_deref(), Some("Gemini 4 Hydrogen"));
 
-        let pricing = crate::pricing::load_prepared_pricing_rules();
-        let orch_cost = pricing
-            .calculate_usage_cost(Some(&orch_model), 1_000_000, 1_000_000, 1_000_000, 0, 0)
-            .unwrap();
-        let worker_cost = pricing
-            .calculate_usage_cost(Some(&worker_model), 1_000_000, 1_000_000, 1_000_000, 0, 0)
-            .unwrap();
-        assert!((orch_cost - 24.20).abs() < 1e-6, "orch_cost={orch_cost}");
-        assert!(
-            (worker_cost - 9.075).abs() < 1e-6,
-            "worker_cost={worker_cost}"
-        );
+        let pricing = crate::pricing::Pricing::with_prices(crate::prices::PriceBook::bundled());
+        for (model, expected) in [(&orch_model, 24.20), (&worker_model, 9.075)] {
+            let cost = pricing.cost(&crate::prices::Usage {
+                agent: "antigravity",
+                model,
+                at: "2026-12-27T00:00:00Z".parse().unwrap(),
+                tokens: crate::prices::Tokens {
+                    input: 1_000_000,
+                    output: 1_000_000,
+                    cache_read: 1_000_000,
+                    ..Default::default()
+                },
+                merged: false,
+            });
+            assert!((cost.unwrap().usd - expected).abs() < 1e-6, "{model}");
+        }
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -11948,6 +12214,25 @@ mod tests {
             )
             .unwrap();
         assert_eq!(imported_rows, 1);
+    }
+
+    #[test]
+    fn impossible_token_counts_never_overflow_the_totals() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        for (turn, tokens) in [(1, i64::MAX), (2, i64::MAX), (3, -1), (4, 100)] {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                    source_kind, model, delta_input, delta_output, delta_total)
+                 VALUES ('codex', '2026-12-01T00:00:00Z', '2026-12-01', 's', ?1, 'legacy',
+                    'gpt-5.5', ?2, 0, ?2)",
+                params![turn, tokens],
+            )
+            .unwrap();
+        }
+        let report = crate::reports::yearly(&conn, "2026", "all", &DeviceScope::Local).unwrap();
+        let limit = crate::sync::MAX_COUNT as u64;
+        assert_eq!(report.unwrap().summary.total_tokens, 2 * limit + 100);
     }
 
     #[test]
@@ -14998,6 +15283,300 @@ mod tests {
         );
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    /// 一筆 Codex 用量：對話的累計值與這次呼叫，各是（輸入、快取讀取、輸出）。
+    fn codex_usage(time: &str, total: [u64; 3], last: [u64; 3]) -> String {
+        let usage = |[input, cached, output]: [u64; 3]| {
+            serde_json::json!({"input_tokens": input, "cached_input_tokens": cached,
+                "output_tokens": output, "total_tokens": input + output})
+        };
+        serde_json::json!({"timestamp": time, "type": "event_msg", "payload": {
+            "type": "token_count",
+            "info": {"total_token_usage": usage(total), "last_token_usage": usage(last)}}})
+        .to_string()
+    }
+
+    fn codex_event(time: &str, kind: &str) -> String {
+        serde_json::json!({"timestamp": time, "type": "event_msg", "payload": {"type": kind}})
+            .to_string()
+    }
+
+    fn codex_fixture(name: &str) -> (PathBuf, PathBuf) {
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!("{name}-{}-{unique}", std::process::id()));
+        let day = root.join("sessions/2026/12/09");
+        fs::create_dir_all(&day).unwrap();
+        (root, day)
+    }
+
+    /// 每一筆的（會話、新增的輸入、快取讀取、輸出、總量）。
+    fn codex_deltas(conn: &Connection) -> Vec<(String, i64, i64, i64, i64)> {
+        conn.prepare(
+            "SELECT session_id, delta_input, delta_cache_read, delta_output, delta_total
+             FROM usage_entries WHERE assistant_type = 'codex' ORDER BY timestamp, turn_no",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_continued_codex_session_counts_each_call_once() {
+        let (root, day) = codex_fixture("codex-continued");
+        let first = [
+            codex_session_meta("main"),
+            codex_event("2026-12-09T01:00:00Z", "task_started"),
+            codex_usage("2026-12-09T01:00:01Z", [1000, 800, 50], [1000, 800, 50]),
+            codex_usage("2026-12-09T01:00:02Z", [2500, 2000, 90], [1500, 1200, 40]),
+        ];
+        // 續接時換了新檔案，累計值接著算。
+        let continued = [
+            codex_session_meta("main"),
+            codex_event("2026-12-09T02:00:00Z", "task_started"),
+            codex_usage("2026-12-09T02:00:01Z", [4500, 3600, 120], [2000, 1600, 30]),
+        ];
+        // 子代理在自己的回合開始之前，重送上層最後一筆。
+        let child = [
+            codex_session_meta("child"),
+            codex_usage("2026-12-09T03:00:00Z", [4500, 3600, 120], [2000, 1600, 30]),
+            codex_event("2026-12-09T03:00:01Z", "task_started"),
+            codex_usage("2026-12-09T03:00:02Z", [5000, 4000, 130], [500, 400, 10]),
+        ];
+        for (name, lines) in [
+            ("rollout-2026-12-09T01-00-00-main.jsonl", &first[..]),
+            ("rollout-2026-12-09T02-00-00-main_next.jsonl", &continued),
+            ("rollout-2026-12-09T03-00-00-child.jsonl", &child),
+        ] {
+            fs::write(day.join(name), lines.join("\n") + "\n").unwrap();
+        }
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        let row = |id: &str, a, b, c, d| (id.to_string(), a, b, c, d);
+        assert_eq!(
+            codex_deltas(&conn),
+            [
+                row("main", 200, 800, 50, 1050),
+                row("main", 300, 1200, 40, 1540),
+                row("main", 400, 1600, 30, 2030),
+                row("child", 0, 0, 0, 0),
+                row("child", 100, 400, 10, 510),
+            ]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_compressed_codex_transcript_is_the_same_rollout() {
+        // `zstd -19` 壓縮的一段對話，內容和下面的 `lines` 相同。
+        let (root, day) = codex_fixture("codex-compressed");
+        let lines = [
+            codex_session_meta("main"),
+            codex_event("2026-12-09T01:00:00Z", "task_started"),
+            codex_usage("2026-12-09T01:00:01Z", [1000, 800, 50], [1000, 800, 50]),
+        ];
+        let plain = day.join("rollout-2026-12-09T01-00-00-main.jsonl");
+        fs::write(&plain, lines.join("\n") + "\n").unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        let before = codex_deltas(&conn);
+        assert_eq!(before, [("main".to_string(), 200, 800, 50, 1050)]);
+
+        // Codex 之後把同一個檔案壓縮，不可以多算一次。
+        let packed = day.join("rollout-2026-12-09T01-00-00-main.jsonl.zst");
+        let content = ruzstd::encoding::compress_to_vec(
+            fs::read(&plain).unwrap().as_slice(),
+            ruzstd::encoding::CompressionLevel::Fastest,
+        );
+        fs::write(&packed, content).unwrap();
+        fs::remove_file(&plain).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(codex_deltas(&conn), before);
+        let path: String = conn
+            .query_row("SELECT transcript_path FROM usage_entries", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(PathBuf::from(path), packed);
+        // 對話內容仍然打得開。
+        assert_eq!(existing_transcript(plain), packed);
+        assert_eq!(open_transcript(&packed).unwrap().lines().count(), 3);
+
+        fs::write(&packed, b"not zstd").unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        assert_eq!(
+            codex_deltas(&conn),
+            before,
+            "損壞的檔案不可以刪掉已有的用量"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_codex_continuations_are_repaired_without_their_files() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        // 舊版把每個檔案第一筆的累計值整包當成新增。
+        for (time, session, parent, file, turn, total) in [
+            ("01:00:01", "main", "", "a", 1, [1000, 800, 50]),
+            ("01:00:02", "main", "", "a", 2, [2500, 2000, 90]),
+            ("02:00:01", "main", "", "b", 1, [4500, 3600, 120]),
+            ("03:00:00", "child", "main", "c", 1, [4500, 3600, 120]),
+            // 累計值和上層不同，不能確定是不是重送，保留原樣。
+            ("03:00:00", "other", "main", "d", 1, [5000, 3700, 130]),
+        ] {
+            let [input, cached, output] = total;
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, source_kind, usage_identity, timestamp,
+                    date, session_id, parent_session_id, turn_no, tokens_input, tokens_cache_read,
+                    tokens_output, tokens_total, delta_input, delta_cache_read, delta_output, delta_total)
+                 VALUES ('codex', 'codex-desktop', ?1, ?2, '2026-12-09', ?3, NULLIF(?4, ''), ?5,
+                    ?6, ?7, ?8, ?9, ?6, ?7, ?8, ?9)",
+                params![
+                    format!("rollout={file}"),
+                    format!("2026-12-09T{time}Z"),
+                    session,
+                    parent,
+                    turn,
+                    input - cached,
+                    cached,
+                    output,
+                    input + output
+                ],
+            )
+            .unwrap();
+        }
+        run_codex_parser_migration(&mut conn).unwrap();
+        run_codex_parser_migration(&mut conn).unwrap();
+        let totals: Vec<i64> = codex_deltas(&conn).iter().map(|row| row.4).collect();
+        assert_eq!(totals, [1050, 2590, 2030, 0, 5130]);
+    }
+
+    fn claude_line(session: &str, request: &str, time: &str, output: u64) -> String {
+        serde_json::json!({"type": "assistant", "sessionId": session, "requestId": request,
+            "timestamp": time, "message": {"role": "assistant", "model": "claude-opus-5-6",
+            "usage": {"input_tokens": 10, "output_tokens": output,
+                "cache_read_input_tokens": 100, "cache_creation_input_tokens": 0}}})
+        .to_string()
+    }
+
+    fn claude_totals(conn: &Connection) -> Vec<(String, i64)> {
+        conn.prepare(
+            "SELECT session_id, SUM(delta_total) FROM usage_entries
+             WHERE assistant_type = 'claude' GROUP BY session_id ORDER BY session_id",
+        )
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_forked_claude_session_does_not_count_its_copied_history() {
+        let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("claude-fork-{}-{unique}", std::process::id()));
+        let project = root.join("projects/p");
+        fs::create_dir_all(&project).unwrap();
+        let shared = |session: &str| {
+            claude_line(session, "r1", "2026-12-09T01:00:00.000Z", 5)
+                + "\n"
+                + &claude_line(session, "r2", "2026-12-09T01:00:01.000Z", 7)
+                + "\n"
+        };
+        fs::write(project.join("a.jsonl"), shared("a")).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_claude_usage_logs_from(&mut conn, &root).unwrap();
+        assert_eq!(claude_totals(&conn), [("a".into(), 232)]);
+
+        let own = claude_line("b", "r3", "2026-12-09T02:00:00.000Z", 9) + "\n";
+        fs::write(project.join("b.jsonl"), shared("b") + &own).unwrap();
+        sync_claude_usage_logs_from(&mut conn, &root).unwrap();
+        assert_eq!(claude_totals(&conn), [("a".into(), 232), ("b".into(), 119)]);
+        // 原本的對話繼續寫入時會整份重讀，也不可以變成 0 或兩邊都算。
+        let more = claude_line("a", "r4", "2026-12-09T03:00:00.000Z", 1) + "\n";
+        fs::write(project.join("a.jsonl"), shared("a") + &more).unwrap();
+        sync_claude_usage_logs_from(&mut conn, &root).unwrap();
+        assert_eq!(claude_totals(&conn), [("a".into(), 343), ("b".into(), 119)]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn stored_duplicates_are_repaired_once() {
+        let conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        conn.execute(
+            "DELETE FROM sync_state WHERE filename IN (?, ?)",
+            [
+                CLAUDE_SHARED_HISTORY_MIGRATION_KEY,
+                COPILOT_SUBAGENT_TWIN_MIGRATION_KEY,
+            ],
+        )
+        .unwrap();
+        let add = |agent: &str,
+                   session: &str,
+                   parent: &str,
+                   turn: i64,
+                   import: &str,
+                   tokens: i64| {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, source_kind, usage_identity, timestamp,
+                    date, session_id, parent_session_id, turn_no, model, tokens_input, tokens_output,
+                    tokens_total, delta_input, delta_output, delta_total, import_source_id)
+                 VALUES (?1, ?1, ?2 || ?4 || ?5, '2026-12-09T01:00:00Z', '2026-12-09', ?2,
+                    NULLIF(?3, ''), ?4, 'm', ?6, 1, ?6 + 1, ?6, 1, ?6 + 1, NULLIF(?5, ''))",
+                params![agent, session, parent, turn, import, tokens],
+            )
+            .unwrap();
+        };
+        // Claude：b 是從 a 分岔的，第一筆是複製來的歷史。
+        add("claude", "a", "", 1, "", 10);
+        add("claude", "b", "", 1, "", 10);
+        add("claude", "b", "", 2, "", 20);
+        // Copilot：同一次呼叫記了兩筆；另外兩筆數字相同，但只有一筆是子代理的。
+        add("copilot", "s", "", 1, "copilot-app:k:s:call:1", 30);
+        add("copilot", "s__x", "s", 1, "copilot-app:k:s:call:2", 30);
+        add("copilot", "s", "", 1, "copilot-app:k:s:call:3", 40);
+        add("copilot", "s", "", 1, "copilot-app:k:s:call:4", 40);
+        add("copilot", "s__x", "s", 1, "copilot-app:k:s:call:5", 40);
+        // 編號寫法改過，同一個對話內存了兩筆。有耗時才能確定是同一次。
+        add("copilot", "t", "", 1, "copilot-app:k:t:call:6", 50);
+        add("copilot", "t", "", 2, "copilot-app:k:t:call:7", 50);
+        conn.execute(
+            "UPDATE usage_entries SET duration_ms = 1234 WHERE session_id = 't'",
+            [],
+        )
+        .unwrap();
+        init_db(&conn).unwrap();
+        init_db(&conn).unwrap();
+        let sum = |agent: &str| -> i64 {
+            let sql = "SELECT SUM(delta_total) FROM usage_entries WHERE assistant_type = ?";
+            conn.query_row(sql, [agent], |row| row.get(0)).unwrap()
+        };
+        assert_eq!(sum("claude"), 11 + 21);
+        assert_eq!(sum("copilot"), 31 + 41 + 41 + 51);
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM usage_entries WHERE assistant_type = 'claude'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 3, "複製的歷史仍要保留，對話內容才對得上");
     }
 
     #[test]
@@ -19864,6 +20443,7 @@ mod tests {
         // covering exactly the local call's usage.
         let record = UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-23T12:00:00Z".to_string(),
                 session_id: "app".to_string(),
                 session_name: None,
@@ -20054,6 +20634,7 @@ mod tests {
     fn app_aggregate_backup_record(key: &str) -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: "2026-07-23T12:00:00Z".to_string(),
                 session_id: "app".to_string(),
                 session_name: None,
@@ -21353,6 +21934,7 @@ mod tests {
     ) -> UsageDayExportRecord {
         UsageDayExportRecord {
             entry: UsageEntry {
+                merged_requests: false,
                 timestamp: timestamp.to_string(),
                 session_id: "app".to_string(),
                 session_name: None,
@@ -27313,10 +27895,9 @@ mod tests {
             "每日彙總必須分開列出兩個 session，而不是合併成單一 session"
         );
         let mut totals: Vec<u64> = sessions_map
-            .values()
-            .map(|group| {
-                group
-                    .entries
+            .iter()
+            .map(|(_, entries)| {
+                entries
                     .iter()
                     .filter_map(|entry| entry.delta_tokens.as_ref().map(|tokens| tokens.input))
                     .sum()
@@ -28155,7 +28736,7 @@ mod tests {
     }
 
     /// PRRT_kwDOTOgsec6yV-qI 升級情境夾具：「已同步舊資料」的既有庫形狀——
-    /// `migration:codex_session_identity_v10` 標記已記錄（硬編字面值模擬發布
+    /// `migration:codex_session_identity_v11` 標記已記錄（硬編字面值模擬發布
     /// build 的資料庫；用常數會跟著本 PR 升版種錯）、大小不變的 codex cursor
     /// （`codex_transcript_needs_sync` 對它永遠回 false）、pre-8237419 落盤的
     /// 未 trim session_id 列、孤兒列（transcript 已刪）、匯入碰撞組與本地同鍵
@@ -28195,7 +28776,7 @@ mod tests {
         // 列，資料就不再代表「標記已消費、只剩大小不變略過」的升級現實。
         conn.execute(
             "INSERT INTO sync_state (filename, last_synced_size, last_synced_time)
-             VALUES ('migration:codex_session_identity_v10', 1, 0), (?, 1, 0), (?, 1, 0), (?, 1, 0)",
+             VALUES ('migration:codex_session_identity_v11', 1, 0), (?, 1, 0), (?, 1, 0), (?, 1, 0)",
             params![
                 CODEX_SOURCE_KIND_MIGRATION_KEY,
                 CODEX_ROLLOUT_IDENTITY_MIGRATION_KEY,

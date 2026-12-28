@@ -4,9 +4,10 @@ use crate::grok::{display_model_name, timestamp_to_rfc3339, value_to_text, UNKNO
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::BufRead;
 use std::path::Path;
+#[cfg(test)]
+use std::{fs::File, io::BufReader};
 
 /// Timeline Item definition for Session Reconstruction
 #[derive(Serialize)]
@@ -363,7 +364,7 @@ fn timestamp_at_or_before(row_ts: &str, reply_ts: &str) -> bool {
 /// top-level `agentId`, so forwarding `None` reproduces the original behavior.
 #[allow(dead_code)]
 pub fn parse_copilot_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -400,7 +401,7 @@ pub fn parse_copilot_timeline(
 /// is intentionally NOT allowed to override a non-`None` `db_session_model`,
 /// because that event belongs to the parent context.
 pub fn parse_copilot_timeline_filtered(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
     timeline: &mut Vec<TimelineItem>,
@@ -1510,7 +1511,7 @@ fn claude_text_from_content(content: &serde_json::Value) -> String {
 }
 
 pub fn parse_claude_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -1759,7 +1760,7 @@ pub fn parse_claude_timeline(
 }
 
 pub fn parse_cursor_timeline(
-    reader: BufReader<std::fs::File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -2978,7 +2979,7 @@ fn grok_tool_output(update: &serde_json::Value) -> (String, String) {
 }
 
 pub fn parse_grok_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -3214,7 +3215,7 @@ pub fn parse_grok_timeline(
 /// sessions using the identical tree-structured JSONL format. See
 /// `crate::pi` for the format reference and the DB-sync-side parser.
 fn parse_pi_family_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -3497,7 +3498,7 @@ fn parse_pi_family_timeline(
 }
 
 pub fn parse_pi_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -3506,7 +3507,7 @@ pub fn parse_pi_timeline(
 }
 
 pub fn parse_omp_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
@@ -3515,7 +3516,7 @@ pub fn parse_omp_timeline(
 }
 
 pub fn parse_muse_timeline(
-    reader: BufReader<File>,
+    reader: impl BufRead,
     db_entries: &HashMap<u32, (TokenStats, String)>,
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,

@@ -13,7 +13,7 @@
   <!-- Prevent flash of theme mode -->
   <script src="/static/theme-init.js"></script>
   <!-- CSS Stylesheet -->
-  <link rel="stylesheet" href="/static/styles.css?v=43">
+  <link rel="stylesheet" href="/static/styles.css?v=44">
   <!-- 第三方程式一律放在本機，頁面不連到任何外部網站 -->
   <script src="/static/vendor/chart-4.6.4.min.js"></script>
   <script src="/static/vendor/marked-15.0.12.min.js"></script>
@@ -538,6 +538,7 @@
             <div class="stat-info">
               <span class="label" data-i18n="estimated_cost_label">估算費用 (美金)</span>
               <span class="value" id="stat-total-cost">$0.00</span>
+              <span class="sub-label cost-note" id="stat-cost-note"></span>
             </div>
           </div>
         </section>
@@ -752,6 +753,7 @@
             <div class="stat-info">
               <span class="label" data-i18n="estimated_cost_label">估算費用 (美金)</span>
               <span class="value" id="monthly-stat-total-cost">$0.00</span>
+              <span class="sub-label cost-note" id="monthly-stat-cost-note"></span>
             </div>
           </div>
         </section>
@@ -949,6 +951,7 @@
             <div class="stat-info">
               <span class="label" data-i18n="estimated_cost_label">估算費用 (美金)</span>
               <span class="value" id="yearly-stat-total-cost">$0.00</span>
+              <span class="sub-label cost-note" id="yearly-stat-cost-note"></span>
             </div>
           </div>
         </section>
@@ -1495,7 +1498,7 @@ cd TokenUsageInsights</code></pre>
 
         <div class="modal-section">
           <h3 data-i18n="mcode_setup_step_3"><span>03</span> 3. 了解計費資料來源</h3>
-          <p class="modal-text" data-i18n="mcode_setup_step_3_desc">MiniMax Code 的本地日誌未提供費用欄位，本看板會依 session 回報的 Token 數量，對照 <code>pricing.csv</code> 的模型單價估算費用；工作目錄與 Session 名稱則取自 MiniMax Code 的 runtime 資料庫。</p>
+          <p class="modal-text" data-i18n="mcode_setup_step_3_desc">MiniMax Code 的本地日誌未提供費用欄位，本看板會依 session 回報的 Token 數量，以當時的官方公告價估算費用；工作目錄與 Session 名稱則取自 MiniMax Code 的 runtime 資料庫。</p>
         </div>
       </div>
     </div>
@@ -1511,25 +1514,23 @@ cd TokenUsageInsights</code></pre>
         <button class="close-btn" id="close-pricing-modal-btn" data-i18n-aria-label="close" aria-label="關閉"><span class="icon-glyph icon-close" aria-hidden="true"></span></button>
       </div>
       <div class="modal-body">
-        <p class="modal-text" style="margin-bottom: 16px;" data-i18n="pricing_intro">
-          此費用為本地估算，單價依據 <code>pricing.csv</code> 載入。單位為 1M Tokens (每百萬個 Token) 的美金價格。<br><strong style="color: var(--neon-gold, #fbbf24);">註：此為預估試算僅供參考。</strong>
-        </p>
+        <p class="modal-text" data-i18n="pricing_intro">費用使用「用量發生當時」的官方公告價，之後的特價或漲價不會改到更早的費用。單位為美元／每 100 萬個 Token。</p>
+        <div id="pricing-status" class="price-status" role="status"></div>
+        <input id="pricing-search" class="price-search" type="search" autocomplete="off" spellcheck="false" data-i18n-placeholder="pricing_search" placeholder="搜尋模型">
         <div class="table-wrapper">
-          <table class="premium-table">
+          <table class="premium-table price-table">
             <thead>
               <tr>
-                <th data-i18n="pricing_model_name">模型名稱 (Model Name)</th>
-                <th data-i18n="pricing_type">部署類型 (Type)</th>
-                <th data-i18n="pricing_unit">單位 (Unit)</th>
-                <th data-i18n="pricing_input">輸入價格 (Input Price)</th>
-                <th data-i18n="pricing_cached_input">快取輸入價格 (Cached Input)</th>
-                <th data-i18n="pricing_output">輸出價格 (Output Price)</th>
-                <th data-i18n="pricing_batch">批次 API 價格 (Batch API)</th>
+                <th data-i18n="pricing_model_name">模型名稱</th>
+                <th data-i18n="pricing_input">輸入</th>
+                <th data-i18n="pricing_cached_input">快取讀取</th>
+                <th data-i18n="pricing_output">輸出</th>
+                <th data-i18n="pricing_history">價格紀錄</th>
               </tr>
             </thead>
             <tbody id="pricing-table-body">
               <tr>
-                <td colspan="7" class="placeholder-text" data-i18n="pricing_loading">載入中...</td>
+                <td colspan="5" class="placeholder-text" data-i18n="pricing_loading">載入中...</td>
               </tr>
             </tbody>
           </table>
@@ -1711,6 +1712,6 @@ cd TokenUsageInsights</code></pre>
   <div class="sidebar-overlay" id="sidebar-overlay"></div>
 
   <!-- Frontend Javascript logic -->
-  <script type="module" src="/static/app.js?v=87"></script>
+  <script type="module" src="/static/app.js?v=88"></script>
 </body>
 </html>

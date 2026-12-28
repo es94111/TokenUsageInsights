@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use serde::Serialize;
-use std::{collections::HashMap, fs::File, io::BufReader, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use crate::{
     db::{self, TokenStats},
@@ -89,13 +89,12 @@ pub(crate) fn parse_session_timeline_file(
         return Ok((timeline, metadata));
     }
 
-    let file = File::open(filepath).map_err(|error| {
+    let reader = crate::db::open_transcript(filepath).map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("開啟日誌檔案失敗: {error}"),
         )
     })?;
-    let reader = BufReader::new(file);
     match assistant {
         "antigravity" => parse_antigravity_timeline(
             reader,

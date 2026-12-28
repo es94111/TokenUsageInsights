@@ -97,6 +97,7 @@ fn resolve_transcript_path(
         path = base_dir.join(path);
     }
 
+    path = crate::db::existing_transcript(path);
     if !path.exists() {
         return Err(format!(
             "找不到該 {} session 的本地日誌檔案。",

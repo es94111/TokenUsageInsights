@@ -3,13 +3,17 @@
 //! 送出的欄位以 [`COLUMNS`] 為準。對話內容不在資料庫裡，只有 `session_name` 會帶到
 //! 第一句提示詞的前 100 字。`transcript_path` 與 `cwd` 刻意不列入；藏在識別欄位裡的路徑則由 [`scrub_paths`] 換成雜湊。
 
+use super::MAX_COUNT;
 use rusqlite::types::{Value, ValueRef};
 use serde_json::{Map, Number};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::{BufRead, Read};
 
 /// 日期無法辨識的列（例如 `unknown`）集中在這一份。
 pub(crate) const OTHER_MONTH: &str = "other";
+/// 真實資料的一行不到 2 KB。
+const MAX_LINE_BYTES: u64 = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Kind {
@@ -187,9 +191,14 @@ pub(crate) fn build_month(
 fn to_json(column: &Column, value: ValueRef<'_>, device_id: &str) -> Option<serde_json::Value> {
     match value {
         ValueRef::Null | ValueRef::Blob(_) => None,
-        ValueRef::Integer(value) => Some(value.into()),
-        ValueRef::Real(value) if column.kind == Kind::Integer => Some((value as i64).into()),
-        ValueRef::Real(value) => Number::from_f64(value).map(Into::into),
+        // 對方會拒絕範圍外的數字；一筆異常不可以讓整個月都無法同步。
+        ValueRef::Integer(value) => Some(value.clamp(0, MAX_COUNT).into()),
+        ValueRef::Real(value) if column.kind == Kind::Integer => {
+            Some((value as i64).clamp(0, MAX_COUNT).into())
+        }
+        ValueRef::Real(value) => {
+            Number::from_f64(value.clamp(0.0, MAX_COUNT as f64)).map(Into::into)
+        }
         ValueRef::Text(bytes) => {
             let text = String::from_utf8_lossy(bytes);
             if text.is_empty() && !column.required {
@@ -237,31 +246,62 @@ fn is_encoded_path(run: &str) -> bool {
     }
 }
 
-/// 還原一個月份的快照，欄位順序與 [`COLUMNS`] 相同。任何一列不合格就整份拒絕，
-/// 避免只匯入一半。
-pub(crate) fn parse(month: &str, content: &[u8]) -> Result<Vec<Vec<Value>>, String> {
-    let text = std::str::from_utf8(content).map_err(|_| "快照不是 UTF-8 文字".to_string())?;
-    text.lines()
-        .enumerate()
-        .map(|(index, line)| {
-            let record: Map<String, serde_json::Value> = serde_json::from_str(line)
-                .map_err(|error| format!("第 {} 行格式錯誤: {error}", index + 1))?;
-            let date = record
-                .get("date")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default();
-            if month_of(date) != month {
-                return Err(format!("第 {} 行不屬於 {month}", index + 1));
-            }
-            COLUMNS
-                .iter()
-                .map(|column| {
-                    from_json(column, record.get(column.name))
-                        .ok_or_else(|| format!("第 {} 行的 {} 不正確", index + 1, column.name))
-                })
-                .collect()
-        })
-        .collect()
+/// 逐行還原一個月份的快照，欄位順序與 [`COLUMNS`] 相同。內容來自其他電腦，不可以
+/// 整份放進記憶體：很小的壓縮檔也能解開成幾百 MB。
+pub(crate) struct Rows<'a, R> {
+    reader: R,
+    month: &'a str,
+    line: Vec<u8>,
+    pub count: usize,
+}
+
+impl<'a, R: BufRead> Rows<'a, R> {
+    pub fn new(month: &'a str, reader: R) -> Self {
+        Self {
+            reader,
+            month,
+            line: Vec::new(),
+            count: 0,
+        }
+    }
+
+    pub fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// 沒有更多列時回傳 `None`。錯誤訊息只寫位置，不包含對方的內容。
+    pub fn next_row(&mut self) -> Result<Option<Vec<Value>>, String> {
+        self.line.clear();
+        (&mut self.reader)
+            .take(MAX_LINE_BYTES + 1)
+            .read_until(b'\n', &mut self.line)
+            .map_err(|_| "檔案還沒下載完".to_string())?;
+        if self.line.is_empty() {
+            return Ok(None);
+        }
+        self.count += 1;
+        let number = self.count;
+        if self.line.len() as u64 > MAX_LINE_BYTES {
+            return Err(format!("第 {number} 行太長"));
+        }
+        let record: Map<String, serde_json::Value> =
+            serde_json::from_slice(&self.line).map_err(|_| format!("第 {number} 行格式錯誤"))?;
+        let date = record
+            .get("date")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if month_of(date) != self.month {
+            return Err(format!("第 {number} 行不屬於 {}", self.month));
+        }
+        COLUMNS
+            .iter()
+            .map(|column| {
+                from_json(column, record.get(column.name))
+                    .ok_or_else(|| format!("第 {number} 行的 {} 不正確", column.name))
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
 }
 
 fn from_json(column: &Column, value: Option<&serde_json::Value>) -> Option<Value> {
@@ -269,8 +309,14 @@ fn from_json(column: &Column, value: Option<&serde_json::Value>) -> Option<Value
         None | Some(serde_json::Value::Null) => (!column.required).then_some(Value::Null),
         Some(value) => match column.kind {
             Kind::Text => value.as_str().map(|text| Value::Text(text.to_string())),
-            Kind::Integer => value.as_i64().map(Value::Integer),
-            Kind::Real => value.as_f64().map(Value::Real),
+            Kind::Integer => value
+                .as_i64()
+                .filter(|count| (0..=MAX_COUNT).contains(count))
+                .map(Value::Integer),
+            Kind::Real => value
+                .as_f64()
+                .filter(|amount| (0.0..=MAX_COUNT as f64).contains(amount))
+                .map(Value::Real),
         },
     }
 }
@@ -316,10 +362,56 @@ mod tests {
         assert!(!is_valid_month("2026/12"));
         assert!(!is_valid_month("../../x"));
         assert_eq!(month_of("unknown"), OTHER_MONTH);
-        assert!(parse("2026-12", b"{").is_err());
-        assert!(parse("2026-12", br#"{"date":"2026-12-01"}"#).is_err());
-        let row = br#"{"assistant_type":"claude","timestamp":"2026-12-01T00:00:00Z","date":"2026-12-01","session_id":"s","turn_no":1,"source_kind":"legacy","future_field":1}"#;
-        assert_eq!(parse("2026-12", row).unwrap().len(), 1);
-        assert!(parse("2026-11", row).is_err());
+    }
+
+    fn read(month: &str, content: &[u8]) -> Result<usize, String> {
+        let mut rows = Rows::new(month, content);
+        while rows.next_row()?.is_some() {}
+        Ok(rows.count)
+    }
+
+    #[test]
+    fn a_row_is_refused_as_a_whole_without_repeating_its_content() {
+        let row = |extra: &str| {
+            format!(
+                r#"{{"assistant_type":"claude","timestamp":"2026-12-01T00:00:00Z","date":"2026-12-01","session_id":"s","turn_no":1,"source_kind":"legacy"{extra}}}"#
+            )
+        };
+        let good = row(r#","future_field":1,"delta_total":5,"reported_cost_usd":0.5"#);
+        assert_eq!(read("2026-12", good.as_bytes()), Ok(1));
+        assert_eq!(
+            read("2026-12", format!("{good}\n{good}\n").as_bytes()),
+            Ok(2)
+        );
+        assert_eq!(read("2026-12", b""), Ok(0));
+
+        for (bad, expected) in [
+            ("{".to_string(), "第 2 行格式錯誤"),
+            (r#""private title""#.to_string(), "第 2 行格式錯誤"),
+            (
+                r#"{"date":"2026-12-01"}"#.to_string(),
+                "第 2 行的 assistant_type 不正確",
+            ),
+            (
+                good.replace("2026-12-01\"", "2026-11-01\""),
+                "第 2 行不屬於 2026-12",
+            ),
+            (row(r#","delta_total":-1"#), "第 2 行的 delta_total 不正確"),
+            (
+                row(r#","delta_total":9223372036854775807"#),
+                "第 2 行的 delta_total 不正確",
+            ),
+            (
+                row(r#","reported_cost_usd":-0.5"#),
+                "第 2 行的 reported_cost_usd 不正確",
+            ),
+            (
+                row(&format!(r#","session_name":"{}""#, "x".repeat(70_000))),
+                "第 2 行太長",
+            ),
+        ] {
+            let result = read("2026-12", format!("{good}\n{bad}").as_bytes());
+            assert_eq!(result, Err(expected.to_string()));
+        }
     }
 }

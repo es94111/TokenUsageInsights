@@ -1,6 +1,6 @@
 //! `config.yaml` 的 `pricing.models` 自訂價格與模型別名整合測試。
 //!
-//! 這裡用真實的啟動流程（含 `pricing.csv`）驗證三件事：自訂數值價格、
+//! 這裡用真實的啟動流程驗證三件事：自訂數值價格、
 //! 「等同某既有模型」的別名、以及設定檔錯誤時仍能正常服務並套用其餘有效項。
 
 use serde_json::{json, Value};
@@ -85,7 +85,7 @@ async fn custom_prices_and_aliases_drive_daily_cost_estimates() {
     let primary = root.join("primary");
     fs::create_dir_all(root.join("insights")).unwrap();
     let projects = primary.join("claude/projects/project");
-    // 別名模型（未收錄在 pricing.csv）與帶裝飾後綴的版本必須等價。
+    // 別名模型（官方價格檔沒有收錄）與帶裝飾後綴的版本必須等價。
     claude_session(
         &projects.join("alias.jsonl"),
         "alias",
@@ -202,24 +202,15 @@ async fn custom_prices_and_aliases_drive_daily_cost_estimates() {
 
     let (status, pricing) = json(&client, format!("{}/api/claude/pricing", server.url)).await;
     assert_eq!(status, 200);
-    let rows = pricing.as_array().expect("pricing rows");
-    let find = |model: &str| {
-        rows.iter()
-            .find(|row| row["model_name"] == model)
-            .unwrap_or_else(|| panic!("{model} missing from pricing table"))
+    let own = |model: &str| {
+        let mut models = pricing["own"]["models"].as_array().unwrap().iter();
+        let entry = models.find(|entry| entry["name"] == model);
+        entry.unwrap_or_else(|| panic!("{model} missing from pricing table"))["price"].clone()
     };
-    assert_eq!(find("local-cheap")["deployment_type"], "config.yaml 自訂");
-    assert_eq!(find("local-cheap")["input_price"].as_f64().unwrap(), 1.0);
-    assert_eq!(
-        find("local-flat")["cache_input_price"].as_f64().unwrap(),
-        0.05
-    );
-    assert_eq!(find("duotify-dev")["deployment_type"], "config.yaml 別名");
-    assert_eq!(find("duotify-dev")["output_price"].as_f64().unwrap(), 2.0);
-    assert!(
-        rows.iter().any(|row| row["deployment_type"] == "Google AI"),
-        "pricing.csv rows must stay in the table"
-    );
+    assert_eq!(own("local-cheap")["fixed"]["input"], 1.0);
+    assert_eq!(own("local-flat")["fixed"]["cache_input"], 0.05);
+    assert_eq!(own("duotify-dev")["fixed"]["output"], 2.0);
+    assert!(pricing["book"]["models"]["anthropic/claude-opus-5-6"].is_object());
 
     // 設定檔錯誤只影響該筆：其他模型價格不受影響，API 仍正常回應。
     server.write_config(

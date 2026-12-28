@@ -258,9 +258,9 @@ jobs:
             exit 1
           fi
 
-          entry_count="$(printf '%s' "$response" | grep -o '"model_name"' | wc -l | tr -d ' ')"
-          if [[ "$entry_count" -le 4 ]]; then
-            echo "Installed release did not load the packaged pricing.csv (got ${entry_count} entries)." >&2
+          model_count="$(printf '%s' "$response" | grep -o '"periods"' | wc -l | tr -d ' ')"
+          if [[ "$model_count" -lt 100 ]]; then
+            echo "Installed release did not load the official prices (got ${model_count} models)." >&2
             exit 1
           fi
 
@@ -303,8 +303,8 @@ jobs:
               if ($null -eq $response -or $response.StatusCode -ne 200) {
                 throw 'Installed Windows release did not serve the pricing API.'
               }
-              if (@(($response.Content | ConvertFrom-Json)).Count -le 4) {
-                throw 'Installed Windows release did not load the packaged pricing.csv.'
+              if (@(($response.Content | ConvertFrom-Json).book.models.PSObject.Properties).Count -lt 100) {
+                throw 'Installed Windows release did not load the official prices.'
               }
               if (!(Test-Path (Join-Path $env:INSIGHTS_DIR 'token_usage_insights.db'))) {
                 throw 'Installed Windows release did not create a fresh INSIGHTS_DIR.'

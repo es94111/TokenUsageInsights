@@ -58,6 +58,7 @@ export function deviceUsageRows(devices, usage) {
         isLocal: !item.device_id,
         tokens,
         cost: Number(item.cost_usd) || 0,
+        unpriced: Number(item.unpriced_tokens) || 0,
         sessions: Number(item.total_sessions) || 0,
         percent: total > 0 ? (tokens / total) * 100 : 0,
       };

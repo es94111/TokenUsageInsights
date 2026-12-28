@@ -3736,3 +3736,65 @@ mark.search-highlight {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* 價格表與未計價標示 */
+.price-status {
+  margin: 12px 0;
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.dashboard-grid .stat-info .cost-note {
+  white-space: normal;
+  overflow: visible;
+}
+
+.price-status .is-warning,
+.unpriced {
+  color: var(--neon-gold);
+}
+
+.unpriced {
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.price-search {
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.premium-table.price-table {
+  min-width: 0;
+}
+
+.price-table td {
+  vertical-align: top;
+  white-space: normal;
+}
+
+.price-table summary {
+  color: var(--accent-cyan);
+  cursor: pointer;
+}
+
+.price-period {
+  margin-top: 8px;
+  color: var(--text-muted);
+}
+
+.price-period.is-active {
+  color: var(--text-primary);
+}
+
+.price-source {
+  color: var(--text-muted);
+  font-size: 0.74rem;
+}

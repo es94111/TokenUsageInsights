@@ -16,44 +16,14 @@ use std::{
 use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
-mod antigravity;
-mod antigravity_metadata;
-mod blob_export;
-mod browser;
-mod cli;
-mod config;
-mod copilot;
-mod db;
-mod grok;
-mod handlers;
-mod maintenance;
-mod mcode;
-mod muse;
-mod omp;
-mod paths;
-mod pi;
-mod pricing;
-mod pricing_config;
-mod reporting;
-mod session_details;
-mod session_files;
-mod session_identity;
-mod session_search;
-mod statusline_command;
-mod sync;
-mod timeline;
-mod updater;
-mod vscode;
-
-use handlers::*;
+use token_usage_insights::{
+    browser, cli, config, db, handlers::*, paths, prices, pricing, session_search, sync, updater,
+};
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
 const DEFAULT_BIND_HOST: &str = "127.0.0.1";
 /// 只供容器使用：容器內必須綁定所有介面，才能由主機端的 `-p 127.0.0.1:...` 轉入。
 const ALLOW_REMOTE_ENV: &str = "TOKEN_USAGE_INSIGHTS_ALLOW_REMOTE";
-const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// ISO date (YYYY-MM-DD) of the source commit, or empty when git metadata was unavailable.
-const APP_BUILD_DATE: &str = env!("APP_BUILD_DATE");
 
 /// 對話內容來自 AI 工具的記錄，不可信任。只允許執行本機的程式檔，也不允許連到外部，
 /// 即使惡意內容混進頁面，也無法執行或把對話送出去。
@@ -273,19 +243,6 @@ fn announce_additional_sources() {
     }
 }
 
-/// 啟動時印出 `config.yaml` 的 `pricing.models` 自訂價格與其設定警告。
-///
-/// 與 `additional_sources` 相同，設定檔在每次計價請求都會重新讀取，因此這段
-/// 提示只在啟動流程輸出一次，執行期警告則由 `pricing` 去重後另行回報。
-fn announce_pricing_config() {
-    let base_rules = pricing::load_pricing_rules();
-    let overrides = pricing_config::load_overrides(&base_rules);
-    if let Some(report) = pricing_config::startup_report(&overrides) {
-        println!("{report}");
-        pricing::mark_pricing_config_warnings_reported(&overrides);
-    }
-}
-
 #[tokio::main]
 async fn main() {
     updater::wait_for_parent_exit_if_requested().await;
@@ -485,13 +442,15 @@ async fn main() {
         });
     println!("🌐 服務綁定位址: {bind_address}");
     announce_additional_sources();
-    announce_pricing_config();
+    prices::feed::load_saved();
+    pricing::announce_own_prices();
     let browser_url = browser_url_for_bind_address(bind_address);
     browser::announce_dashboard(&browser_url);
 
     // HTTP 先開始監聽；可能耗時的遷移與 transcript 同步在 blocking thread 執行。
     let usage_sync_task = spawn_usage_sync_task();
     let auto_sync = sync::auto::start();
+    let price_updates = prices::feed::spawn();
     let pid_guard = updater::create_server_pid_guard();
     if let updater::EnvironmentKind::StandardInstalled { install_dir, .. } =
         updater::detect_environment()
@@ -548,6 +507,8 @@ async fn main() {
     // HTTP 伺服器已停止服務，但背景日誌同步（含 spawn_blocking 中的 SQLite 寫入）可能仍在進行；
     // 必須等待其確實結束後才繼續停機或更新流程。`.server.pid` 刻意保留到此時才移除，
     // 讓更新程序與服務 runner 能以 PID 檔消失作為「停機與資料庫寫入皆已完成」的可觀察訊號
+    // 檔案以改名完成寫入，中途結束不會留下一半的內容。
+    price_updates.abort();
     usage_sync_task.shutdown().await;
     auto_sync.shutdown().await;
 

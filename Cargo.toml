@@ -1,6 +1,6 @@
 [package]
 name = "token-usage-insights"
-version = "1.13.1"
+version = "1.14.0"
 edition = "2021"
 default-run = "token-usage-insights"
 
@@ -14,11 +14,12 @@ chrono = { version = "0.4", features = ["serde"] }
 tower-http = { version = "0.5", features = ["fs", "set-header"] }
 tower = { version = "0.5", features = ["util"] }
 dirs = "5.0"
-rusqlite = { version = "0.31.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint", "hooks"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 sha2 = "0.10"
 hex = "0.4"
 flate2 = "1.0"
+ruzstd = "0.9.1"
 tar = "0.4"
 zip = { version = "9.0", default-features = false, features = ["deflate"] }
 self-replace = "1.5.0"

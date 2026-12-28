@@ -64,19 +64,19 @@ fn build_searchable_sessions(
             .map(|row| (&row.record.entry, row.assistant_type.as_str())),
     )
     .into_iter()
-    .map(|(identity, group)| {
+    .map(|(identity, entries)| {
         let mut transcript_path = None;
         let mut agent_nickname = None;
         let mut model = None;
-        for entry in group.entries {
+        for entry in entries {
             if transcript_path.is_none() {
-                transcript_path = entry.transcript_path;
+                transcript_path = entry.transcript_path.clone();
             }
             if entry.agent_nickname.is_some() {
-                agent_nickname = entry.agent_nickname;
+                agent_nickname = entry.agent_nickname.clone();
             }
             if entry.model.is_some() {
-                model = entry.model;
+                model = entry.model.clone();
             }
         }
         SearchableSession {
@@ -595,7 +595,7 @@ fn load_indexed_files_map(conn: &Connection) -> Result<HashMap<String, IndexedFi
 }
 
 /// 依本機對話日誌檔案的 `size` 與 `mtime` 增量更新 SQLite 全文搜尋索引。
-pub(crate) fn sync_search_index_with_cancel(
+pub fn sync_search_index_with_cancel(
     conn: &mut Connection,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
@@ -1075,6 +1075,7 @@ mod tests {
         db::UsageDayRecordWithAssistant {
             record: db::UsageDayExportRecord {
                 entry: UsageEntry {
+                    merged_requests: false,
                     timestamp: "2026-07-16T00:00:00Z".to_string(),
                     session_id: "shared-search-session".to_string(),
                     session_name: None,

@@ -5,12 +5,15 @@ use super::folder::{publish, pull, PullStatus};
 use super::store::{self, RemoteDevice, ReplaceError};
 use super::{remote_device_id, DeviceScope};
 use crate::db::{self, DatedUsageEntry, UsageDayRecordWithAssistant};
-use crate::pricing::load_prepared_pricing_rules;
+use crate::pricing::Pricing;
 use crate::reporting::{group_sessions, summarize_session_usage};
 use flate2::read::GzDecoder;
+use flate2::{write::GzEncoder, Compression};
 use rusqlite::{params, Connection};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
+use std::io::Write as _;
 use std::path::PathBuf;
 use uuid::Uuid;
 
@@ -111,15 +114,15 @@ impl Computer {
 
     /// 用報表的彙總程式計算。直接加總資料列會漏掉「只剩累計值」這類錯誤。
     fn total(&self, scope: &DeviceScope) -> u64 {
-        let rules = load_prepared_pricing_rules();
+        let rules = Pricing::load();
         let rows = self.range(scope);
         group_sessions(
             rows.iter()
                 .map(|row| (&row.entry, row.assistant_type.as_str())),
         )
-        .values()
-        .map(|group| {
-            summarize_session_usage(&rules, &group.entries)
+        .iter()
+        .map(|(identity, entries)| {
+            summarize_session_usage(&rules, &identity.assistant_type, entries)
                 .usage
                 .total_tokens
         })
@@ -318,6 +321,55 @@ fn incomplete_downloads_keep_the_last_good_data() {
     fs::create_dir_all(folder.device(&format!("{ID_A} (1)"))).unwrap();
     assert!(matches!(b.pull(&folder)[..], [PullStatus::Updated(_)]));
     assert_eq!(b.total(&DeviceScope::All), 100);
+}
+
+/// 用 `content` 取代唯一的月份檔，並讓目錄與它完全相符。
+fn forge_month(folder: &Folder, id: &str, content: &[u8], rows: usize) {
+    let mut encoder = GzEncoder::new(Vec::new(), Compression::best());
+    encoder.write_all(content).unwrap();
+    let compressed = encoder.finish().unwrap();
+    let sha256 = hex::encode(Sha256::digest(content));
+    let path = folder.device(id).join("manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    manifest["months"] = serde_json::json!({
+        "2026-12": {"sha256": sha256, "rows": rows, "bytes": compressed.len()}
+    });
+    fs::write(&path, manifest.to_string()).unwrap();
+    let file = format!("2026-12.{}.jsonl.gz", &sha256[..16]);
+    fs::write(folder.device(id).join(file), compressed).unwrap();
+}
+
+#[test]
+fn hostile_files_are_refused_even_when_the_manifest_matches() {
+    let folder = Folder::new();
+    let a = Computer::new(ID_A, "A");
+    let mut b = Computer::new(ID_B, "B");
+    a.add_session("s", "2026-12-01", 2, 10);
+    a.publish(&folder);
+    b.pull(&folder);
+    let row = r#"{"assistant_type":"claude","timestamp":"2026-12-01T00:00:00Z","date":"2026-12-01","session_id":"x","turn_no":1,"source_kind":"legacy","delta_total":7}"#;
+
+    // 開頭是正常的列，後面才出問題；不可以留下前面那一筆。
+    let bomb = [row.as_bytes(), b"\n", &vec![b' '; 64 << 20]].concat();
+    forge_month(&folder, ID_A, &bomb, 2);
+    let [PullStatus::Waiting(reason)] = &b.pull(&folder)[..] else {
+        panic!("壓縮炸彈必須被拒絕");
+    };
+    assert_eq!(reason, "2026-12：第 2 行太長");
+    let huge = row.replace(":7}", ":9223372036854775807}");
+    for (content, rows) in [
+        (format!("{row}\n{huge}\n"), 2),
+        (format!("{row}\n{row}\n"), 1),
+    ] {
+        forge_month(&folder, ID_A, content.as_bytes(), rows);
+        assert!(matches!(b.pull(&folder)[..], [PullStatus::Waiting(_)]));
+    }
+    assert_eq!(b.total(&DeviceScope::All), 20);
+
+    // 確認上面被拒絕的是內容，不是偽造方式本身。
+    forge_month(&folder, ID_A, format!("{row}\n").as_bytes(), 1);
+    assert!(matches!(b.pull(&folder)[..], [PullStatus::Updated(_)]));
 }
 
 #[test]
@@ -647,16 +699,17 @@ fn a_file_that_vanishes_while_writing_leaves_the_previous_data_untouched() {
         ..store::list_devices(&a.conn).unwrap().remove(0)
     };
     let changed = ["2026-11".to_string(), "2026-12".to_string()];
-    let result = store::replace_months(
-        &mut a.conn,
-        &device,
-        &before,
-        &changed,
-        |month| match month {
-            "2026-11" => Ok(Vec::new()),
-            _ => Err("檔案還沒到".to_string()),
-        },
-    );
+    let result =
+        store::replace_months(
+            &mut a.conn,
+            &device,
+            &before,
+            &changed,
+            |month, _| match month {
+                "2026-11" => Ok(()),
+                _ => Err(ReplaceError::Unreadable("檔案還沒到".to_string())),
+            },
+        );
     assert!(matches!(result, Err(ReplaceError::Unreadable(_))));
     assert_eq!(a.total(&remote(ID_B)), 30);
     assert_eq!(store::applied_months(&a.conn, ID_B).unwrap(), before);

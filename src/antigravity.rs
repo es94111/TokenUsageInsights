@@ -306,6 +306,7 @@ pub(crate) fn parse_session(path: &Path) -> Result<Vec<UsageEntry>, String> {
             total,
         };
         entries.push(UsageEntry {
+            merged_requests: false,
             timestamp,
             session_id: session_id.to_owned(),
             session_name: None,
@@ -396,29 +397,25 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
 
         let expected = [
-            ("Orchestrator (Carbon)", 24.20),
-            ("Orchestrator (Argon)", 24.20),
+            // 用量發生在 11 月 15 日，當時還是特價。
+            ("Orchestrator (Carbon)", 12.10),
+            ("Orchestrator (Argon)", 12.10),
             ("Gemini 4 Hydrogen", 9.075),
             ("Gemini 4 Hydrogen (High)", 9.075),
             ("Orchestrator (Neon)", 18.15),
         ];
         assert_eq!(entries.len(), expected.len());
 
-        let rules = crate::pricing::load_prepared_pricing_rules();
+        let pricing = crate::pricing::Pricing::with_prices(crate::prices::PriceBook::bundled());
         for (entry, (expected_model, expected_cost)) in entries.iter().zip(expected) {
             assert_eq!(entry.model.as_deref(), Some(expected_model));
             assert_eq!(entry.model_id.as_deref(), Some(expected_model));
-            let cost = rules
-                .calculate_usage_cost(
-                    entry.model.as_deref(),
-                    entry.tokens.as_ref().unwrap().input,
-                    entry.tokens.as_ref().unwrap().output,
-                    entry.tokens.as_ref().unwrap().cache_read.unwrap_or(0),
-                    0,
-                    0,
-                )
-                .unwrap();
-            assert!((cost - expected_cost).abs() < 1e-9);
+            let session = crate::reporting::summarize_session_usage(
+                &pricing,
+                "antigravity",
+                std::slice::from_ref(entry),
+            );
+            assert!((session.usage.cost_usd - expected_cost).abs() < 1e-9);
         }
     }
 }

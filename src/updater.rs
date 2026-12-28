@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 // 下載上游版本，把同步功能蓋掉。
 const GITHUB_OWNER: &str = "es94111";
 const GITHUB_REPO: &str = "TokenUsageInsights";
-pub(crate) const APP_NAME: &str = "token-usage-insights";
+pub const APP_NAME: &str = "token-usage-insights";
 const USER_AGENT: &str = "token-usage-insights-updater";
 const DEFAULT_UPDATE_INTERVAL_HOURS: i64 = 24;
 const STARTUP_CHECK_TIMEOUT_SECS: u64 = 4;
@@ -2757,7 +2757,7 @@ fn print_and_log_check_result(
     }
 }
 
-pub(crate) fn get_installed_version(install_dir: &Path) -> String {
+pub fn get_installed_version(install_dir: &Path) -> String {
     if let Ok(content) = fs::read_to_string(install_dir.join("VERSION")) {
         let v = content.trim().trim_start_matches(['v', 'V']);
         if !v.is_empty() {
@@ -5424,7 +5424,7 @@ pub async fn wait_for_parent_exit_if_requested() {
     }
 }
 
-pub(crate) fn get_target_exe(install_dir: &Path) -> PathBuf {
+pub fn get_target_exe(install_dir: &Path) -> PathBuf {
     let exec_name = if cfg!(windows) {
         format!("{APP_NAME}.exe")
     } else {
@@ -5434,7 +5434,7 @@ pub(crate) fn get_target_exe(install_dir: &Path) -> PathBuf {
 }
 
 #[allow(dead_code)] // 於 Windows 服務重啟流程、主程序移交提交判定與跨平台單元測試使用
-pub(crate) fn is_windows_service_runner() -> bool {
+pub fn is_windows_service_runner() -> bool {
     if let Ok(val) = std::env::var("TOKEN_USAGE_INSIGHTS_SERVICE") {
         let clean = val.trim();
         if clean == "0" || clean.eq_ignore_ascii_case("false") {
@@ -5453,7 +5453,7 @@ pub(crate) fn is_windows_service_runner() -> bool {
     false
 }
 
-pub(crate) fn restart_current_process(exe_path: &Path, args: &[String]) -> ! {
+pub fn restart_current_process(exe_path: &Path, args: &[String]) -> ! {
     let exe = if exe_path.exists() {
         exe_path.to_path_buf()
     } else {
@@ -5885,7 +5885,7 @@ pub async fn perform_startup_recovery() {
 
 /// 是否存在尚未提交的更新移交交易（`.backup/.handing_off`），
 /// 代表目前啟動的是尚未確認健康並提交的新版，備份目錄即其唯一的回滾來源
-pub(crate) fn has_pending_handoff_transaction(install_dir: &Path) -> bool {
+pub fn has_pending_handoff_transaction(install_dir: &Path) -> bool {
     install_dir.join(".backup").join(".handing_off").exists()
 }
 
