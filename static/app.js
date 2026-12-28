@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=46';
+import i18n from './i18n.js?v=47';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -17,8 +17,8 @@ import {
   normalizeDeviceParam,
   resolveSelectedDevice,
   withDevice,
-} from './device-filter.js?v=3';
-import { filterPriceRows, formatUnitPrice, officialPriceRows, unpricedState } from './price-utils.js?v=1';
+} from './device-filter.js?v=4';
+import { estimatedState, filterPriceRows, formatUnitPrice, officialPriceRows, unpricedState } from './price-utils.js?v=2';
 import {
   buildSessionParentIndex,
   compareSessionRows,
@@ -1933,7 +1933,7 @@ function renderDeviceUsage(usage) {
       <span class="device-usage-name" title="${escapeHtml(row.name)}">${escapeHtml(row.name)}</span>
       <span class="device-usage-tokens">${escapeHtml(formatToken(row.tokens))}</span>
       <span class="device-usage-bar" aria-hidden="true"><span style="width: ${row.percent.toFixed(1)}%;"></span></span>
-      <span class="device-usage-detail">${costMarkup(row.cost, row.unpriced)} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
+      <span class="device-usage-detail">${costMarkup(row.cost, row.unpriced, row.estimated)} · ${escapeHtml(t('device_sessions').replace('{count}', row.sessions))}</span>
       ${row.staleSince ? `<span class="device-usage-detail is-stale">${escapeHtml(t('device_last_published').replace('{time}', formatSyncTime(row.staleSince)))}</span>` : ''}
     </li>
   `).join('');
@@ -2907,7 +2907,7 @@ function getAgentColor(assistant) {
 }
 
 function createAgentShareRow(assistant) {
-  return { assistant, sessions: 0, input: 0, output: 0, cache: 0, tokens: 0, cost: 0, unpriced: 0 };
+  return { assistant, sessions: 0, input: 0, output: 0, cache: 0, tokens: 0, cost: 0, estimated: 0, unpriced: 0 };
 }
 
 function sortAgentShareRows(rows) {
@@ -2931,6 +2931,7 @@ function buildAgentShareRowsFromSessions(sessions) {
     row.cache += Number(session.total_cache_read_tokens) || 0;
     row.tokens += Number(session.total_tokens) || 0;
     row.cost += Number(session.cost_usd) || 0;
+    row.estimated += Number(session.estimated_cost_usd) || 0;
     row.unpriced += Number(session.unpriced_tokens) || 0;
   });
   return sortAgentShareRows([...rows.values()]);
@@ -2947,6 +2948,7 @@ function buildAgentShareRowsFromBreakdown(agentBreakdown) {
     cache: Number(usage?.total_cache_read_tokens) || 0,
     tokens: Number(usage?.total_tokens) || 0,
     cost: Number(usage?.total_cost_usd) || 0,
+    estimated: Number(usage?.estimated_cost_usd) || 0,
     unpriced: Number(usage?.unpriced_tokens) || 0,
   })));
 }
@@ -3030,7 +3032,7 @@ function renderAgentShareSection(viewKey, rows) {
   const tfoot = document.getElementById(`${viewKey}-agent-share-foot`);
   const countEl = document.getElementById(`${viewKey}-agent-share-count`);
   const totals = rows.reduce((sum, row) => {
-    ['sessions', 'input', 'output', 'cache', 'tokens', 'cost', 'unpriced'].forEach(key => {
+    ['sessions', 'input', 'output', 'cache', 'tokens', 'cost', 'estimated', 'unpriced'].forEach(key => {
       sum[key] += row[key];
     });
     return sum;
@@ -3064,7 +3066,7 @@ function renderAgentShareSection(viewKey, rows) {
         <td class="numeric">${formatToken(row.cache)}</td>
         <td class="numeric agent-share-strong">${formatToken(row.tokens)}</td>
         <td>${renderAgentShareMeter(row.tokens, totals.tokens, color)}</td>
-        <td class="numeric agent-share-cost">${costMarkup(row.cost, row.unpriced)}</td>
+        <td class="numeric agent-share-cost">${costMarkup(row.cost, row.unpriced, row.estimated)}</td>
         <td>${renderAgentShareMeter(row.cost, totals.cost, color)}</td>
       </tr>`;
   }).join('');
@@ -3078,7 +3080,7 @@ function renderAgentShareSection(viewKey, rows) {
       <td class="numeric">${formatToken(totals.cache)}</td>
       <td class="numeric agent-share-strong">${formatToken(totals.tokens)}</td>
       <td></td>
-      <td class="numeric agent-share-cost">${costMarkup(totals.cost, totals.unpriced)}</td>
+      <td class="numeric agent-share-cost">${costMarkup(totals.cost, totals.unpriced, totals.estimated)}</td>
       <td></td>
     </tr>`;
 }
@@ -5148,7 +5150,7 @@ function renderSessionTable(sessions) {
       <td style="color: #aeb9c8;">${formatToken(s.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(s.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(s.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--accent-cyan);">${costMarkup(s.cost_usd, s.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--accent-cyan);">${costMarkup(s.cost_usd, s.unpriced_tokens, s.estimated_cost_usd)}</td>
       <td>${formatDuration(s.duration_ms)}</td>
       <td style="color: var(--text-secondary);">${timeFormatted}</td>
       <td class="session-cwd-column">
@@ -6432,7 +6434,7 @@ function renderYearlyProjectsTable(projects) {
         ${formatToken(p.total_tokens)}
         ${p.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(p.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens, p.estimated_cost_usd)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -6616,7 +6618,7 @@ function appendModelSummaryRows(tbody, models, period) {
         ${formatToken(model.total_tokens)}
         ${model.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(model.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(model.cost_usd, model.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(model.cost_usd, model.unpriced_tokens, model.estimated_cost_usd)}</td>
     `;
 
     const detailsRow = document.createElement('tr');
@@ -6690,6 +6692,7 @@ function appendModelSummaryRows(tbody, models, period) {
           total_reasoning_tokens:
             session.session_total_reasoning_tokens ?? session.total_reasoning_tokens,
           cost_usd: session.session_cost_usd ?? session.cost_usd,
+          estimated_cost_usd: session.session_estimated_cost_usd ?? session.estimated_cost_usd,
           unpriced_tokens: session.session_unpriced_tokens ?? session.unpriced_tokens,
         }, sessionButton);
       }
@@ -6761,7 +6764,7 @@ function renderYearlyMonthlySummaryTable(monthlyBreakdown) {
       <td style="color: #aeb9c8;">${formatToken(entry.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(entry.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(entry.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens, entry.estimated_cost_usd)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -7380,7 +7383,7 @@ function renderMonthlyProjectsTable(projects) {
         ${formatToken(p.total_tokens)}
         ${p.total_cache_read_tokens ? `<div style="font-size: 0.72rem; font-weight: normal; color: #a5b4fc; margin-top: 3px;" title="${t('chart_cache_label')}">${t('cache_prefix')}${formatToken(p.total_cache_read_tokens)}</div>` : ''}
       </td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(p.cost_usd, p.unpriced_tokens, p.estimated_cost_usd)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -7442,7 +7445,7 @@ function renderMonthlyDailySummaryTable(dailyBreakdown) {
       <td style="color: #aeb9c8;">${formatToken(entry.total_reasoning_tokens || 0)}</td>
       <td style="color: #34d399;">${formatToken(entry.total_cache_read_tokens || 0)}</td>
       <td style="font-weight: 700; color: #fbbf24;">${formatToken(entry.total_tokens)}</td>
-      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens)}</td>
+      <td style="font-weight: 700; color: var(--neon-gold);">${costMarkup(entry.cost_usd, entry.unpriced_tokens, entry.estimated_cost_usd)}</td>
     `;
     tbody.appendChild(tr);
   });
@@ -8179,14 +8182,17 @@ function renderPriceTable() {
     || `<tr><td colspan="5" class="placeholder-text">${escapeHtml(t('pricing_no_match'))}</td></tr>`;
 }
 
-// 沒有官方價格的用量顯示為未計價，不可以看起來像免費。
-function costMarkup(cost, unpricedTokens) {
+// 沒有官方價格的用量顯示為未計價，不可以看起來像免費；只能推估的費用也要標明。
+function costMarkup(cost, unpricedTokens, estimatedCost) {
   const state = unpricedState(cost, unpricedTokens);
-  if (state === 'none') return escapeHtml(formatCost(cost || 0));
+  const guess = estimatedState(cost, estimatedCost);
+  const guessHint = guess === 'none' ? '' : escapeHtml(`${t('estimated_note').replace('{cost}', formatCost(estimatedCost))}。${t('cost_note_hint')}`);
+  const guessed = guess === 'none' ? '' : `<span class="estimated" title="${guessHint}"> ${escapeHtml(t(`estimated_${guess}`))}</span>`;
+  if (state === 'none') return `${escapeHtml(formatCost(cost || 0))}${guessed}`;
   const hint = escapeHtml(t('unpriced_hint').replace('{tokens}', formatToken(unpricedTokens)));
   return state === 'all'
     ? `<span class="unpriced" title="${hint}">${escapeHtml(t('unpriced'))}</span>`
-    : `${escapeHtml(formatCost(cost))}<span class="unpriced" title="${hint}"> +${escapeHtml(t('unpriced'))}</span>`;
+    : `${escapeHtml(formatCost(cost))}${guessed}<span class="unpriced" title="${hint}"> +${escapeHtml(t('unpriced'))}</span>`;
 }
 
 function renderCostNote(elementId, summary) {

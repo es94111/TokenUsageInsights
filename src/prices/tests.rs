@@ -411,6 +411,58 @@ fn long_prompts_and_cache_writes_use_their_own_prices() {
 }
 
 #[test]
+fn fast_mode_without_a_long_prompt_price_is_not_guessed() {
+    let input = |input| Tokens {
+        input,
+        ..Tokens::default()
+    };
+    let price = |index: &PriceIndex, model: &str, tokens| {
+        index
+            .price(&usage("codex", model, "2026-12-27T00:00:00Z", tokens))
+            .map(|charge| charge.usd())
+    };
+    // 測試用的價格表只列出短提示的快速價格。
+    let index = index();
+    assert_eq!(price(&index, "gpt-6.2-sol-fast", input(272_000)), Ok(1.088));
+    let long = price(&index, "gpt-6.2-sol-fast", input(272_001));
+    assert_eq!(long, Err(Unpriced::NoRate));
+    // 內附價格檔中，官方公告過的才能使用。
+    let index = PriceIndex::new(PriceBook::bundled());
+    for (model, short, long) in [
+        ("gpt-5.4", 5.0, Err(Unpriced::NoRate)),
+        ("gpt-5.5", 12.5, Err(Unpriced::NoRate)),
+        ("gpt-6.2-sol", 4.0, Ok(2.4)),
+    ] {
+        let model = format!("{model}-fast");
+        assert_eq!(price(&index, &model, input(100_000)), Ok(short / 10.0));
+        assert_eq!(price(&index, &model, input(300_000)), long, "{model}");
+    }
+}
+
+#[test]
+fn claude_usage_without_recorded_cache_writes_is_an_estimate() {
+    let index = PriceIndex::new(PriceBook::bundled());
+    let doubts = |agent, model, cache_write_short| {
+        let tokens = Tokens {
+            input: 1_000,
+            cache_read: 1_000,
+            cache_write_short,
+            ..Tokens::default()
+        };
+        let charge = index.price(&usage(agent, model, "2026-12-27T00:00:00Z", tokens));
+        charge.unwrap().doubts
+    };
+    assert_eq!(
+        doubts("copilot", "claude-opus-5.6", 0),
+        [Doubt::CacheWrites]
+    );
+    assert_eq!(doubts("copilot", "claude-opus-5.6", 1), []);
+    assert_eq!(doubts("claude", "claude-opus-5-6", 0), []);
+    assert_eq!(doubts("pi", "anthropic/claude-opus-5-6", 0), []);
+    assert_eq!(doubts("copilot", "gpt-6.2-sol", 0), []);
+}
+
+#[test]
 fn prices_keep_six_decimals_and_reject_nonsense() {
     assert_eq!(f64::from(Price::try_from(0.003_625).unwrap()), 0.003_625);
     for bad in [-1.0, f64::NAN, f64::INFINITY, 1e9, 0.000_000_1] {

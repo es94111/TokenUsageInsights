@@ -133,6 +133,7 @@ fn by_day(period: String, entries: &[DatedUsageEntry]) -> Option<MonthlyDetailsR
                 total_reasoning_tokens: item.usage.reasoning_tokens,
                 sessions_count: item.sessions_count,
                 cost_usd: item.usage.cost_usd,
+                estimated_cost_usd: item.usage.estimated_cost_usd,
                 unpriced_tokens: item.usage.unpriced_tokens,
                 agents: item.agents,
             })
@@ -184,6 +185,7 @@ pub fn yearly(
                 total_reasoning_tokens: item.usage.reasoning_tokens,
                 sessions_count: item.sessions_count,
                 cost_usd: item.usage.cost_usd,
+                estimated_cost_usd: item.usage.estimated_cost_usd,
                 unpriced_tokens: item.usage.unpriced_tokens,
                 agents: item.agents,
             })

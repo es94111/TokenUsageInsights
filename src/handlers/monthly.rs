@@ -219,6 +219,7 @@ fn collect_model_session_details(
             duration_ms,
             total_requests,
             cost_usd: model_usage.usage.cost_usd,
+            estimated_cost_usd: model_usage.usage.estimated_cost_usd,
             unpriced_tokens: model_usage.usage.unpriced_tokens,
             session_model: session_usage.display_model.clone(),
             session_total_tokens: session_usage.usage.total_tokens,
@@ -228,6 +229,7 @@ fn collect_model_session_details(
             session_total_cache_write_tokens: session_usage.usage.cache_write_tokens,
             session_total_reasoning_tokens: session_usage.usage.reasoning_tokens,
             session_cost_usd: session_usage.usage.cost_usd,
+            session_estimated_cost_usd: session_usage.usage.estimated_cost_usd,
             session_unpriced_tokens: session_usage.usage.unpriced_tokens,
             // 以分組身分（含 parent_session_id）為準，讓前端能以完整身分
             // 單獨選取子 Agent，不會與同名獨立 session 混淆。
