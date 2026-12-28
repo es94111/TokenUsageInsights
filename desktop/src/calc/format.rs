@@ -27,6 +27,15 @@ pub fn number(value: u64) -> String {
     group(&value.to_string())
 }
 
+/// `formatNumber` of an axis tick, which may lie between two whole counts.
+pub fn count(value: f64) -> String {
+    if value.fract() == 0.0 {
+        number(value as u64)
+    } else {
+        to_fixed(value, 1)
+    }
+}
+
 fn group(digits: &str) -> String {
     let mut out = String::with_capacity(digits.len() * 4 / 3);
     for (ix, digit) in digits.chars().enumerate() {
@@ -145,4 +154,15 @@ pub fn token_rate(rate: f64) -> String {
         ""
     };
     format!("{sign}{} Token/hr", token(rate.abs()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axis_counts_may_be_halves() {
+        let shown = [0.0, 0.5, 2.0, 1400.0].map(count);
+        assert_eq!(shown, ["0", "0.5", "2", "1,400"]);
+    }
 }

@@ -11,7 +11,7 @@ use crate::{
     agents,
     calc::{format, time},
     i18n::{self, k, m, t},
-    report::{self, Page, is_all},
+    report::{self, Page, Period, is_all},
     theme::{color, mix, palette},
     ui::{self, Hot, framed_logo, label, mono, slot},
 };
@@ -96,6 +96,15 @@ impl Line {
             Self::Date(.., false) => 25.0 + 23.0,
             Self::Session(_, last) => 55.5 + if *last { 0.0 } else { 2.0 },
         }
+    }
+}
+
+/// 模型表格的標題。
+pub(super) fn title(period: &Period) -> i18n::Key {
+    match period {
+        Period::Day(_) => k::DAILY_MODELS_TITLE,
+        Period::Month(_) => k::MONTHLY_MODELS_TITLE,
+        Period::Year(_) => k::YEARLY_MODELS_TITLE,
     }
 }
 
@@ -308,10 +317,11 @@ impl Panel {
                 rows.push(self.drill(sessions, scope, window, cx));
             }
         }
-        let (title, nothing) = if page.query.period.is_day() {
-            (k::DAILY_MODELS_TITLE, k::PLACEHOLDER_NO_DAILY_MODELS)
+        let title = title(&page.query.period);
+        let nothing = if page.query.period.is_day() {
+            k::PLACEHOLDER_NO_DAILY_MODELS
         } else {
-            (k::MONTHLY_MODELS_TITLE, k::PLACEHOLDER_NO_MODELS)
+            k::PLACEHOLDER_NO_MODELS
         };
         if models.is_empty() {
             rows.push(placeholder(t(nothing, cx), cx));
@@ -456,7 +466,7 @@ impl Panel {
                     hot.bind(button.relative().bg(colors.accent.alpha(0.1 * hot.t)))
                         .role(Role::Button)
                         .aria_label(format!("{text} · {}", t(k::VIEW_DATE, cx)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.open_day(&date, cx)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_part(&date, cx)))
                         .children(hot.ring(4.0, cx))
                         .into_any_element()
                 } else {

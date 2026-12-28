@@ -12,6 +12,7 @@ use std::{
 };
 use token_panel::{
     app,
+    calc::time::set_clock,
     lane::Lane,
     panel::Panel,
     report::{self, Page, Query},
@@ -330,4 +331,114 @@ async fn a_missing_database_is_explained_and_can_be_retried(cx: &mut TestAppCont
     let (window, _) = open(missing, Store(None), load, cx).await;
     assert!(!label(window, "notice", cx).is_empty());
     assert!(has(window, "again", cx));
+}
+
+fn year(name: &str) -> (Database, impl Fn() -> Store) {
+    let database = Database::new(name);
+    let conn = Connection::open(&database.0).unwrap();
+    conn.execute(
+        "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+            source_kind, model, delta_input, delta_output, delta_cache_read, delta_total)
+         VALUES ('codex', '2025-07-04T00:00:00Z', '2025-07-04', 'old', 1, 'legacy', 'gpt-5.5',
+            10000, 0, 30000, 40000)",
+        [],
+    )
+    .unwrap();
+    let path = database.0.with_extension("json");
+    let store = move || Store(Some(path.clone()));
+    store().save(&Settings {
+        monthly: false,
+        yearly: true,
+        ..english()
+    });
+    (database, store)
+}
+
+fn row(
+    window: AnyWindowHandle,
+    id: (&'static str, usize),
+    cx: &mut TestAppContext,
+) -> Option<String> {
+    cx.update_window(window, |_, window, cx| {
+        window.render_frame(cx);
+        Some(window.try_find(id)?.label()?.to_string())
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+async fn a_year_adds_up_its_months_and_opens_them(cx: &mut TestAppContext) {
+    let (database, store) = year("year");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), store(), load, cx).await;
+    assert_eq!(label(window, "period", cx), "2026");
+    // 11 月 $0.50 加 12 月 $1.40。
+    assert!(label(window, "card-total", cx).contains("900k"));
+    assert!(label(window, "card-cost", cx).contains("$1.90"));
+    assert!(label(window, "card-sessions", cx).contains(" 4 "));
+    assert!(has(window, "yearly-trend", cx) && !has(window, "monthly-trend", cx));
+    // 由新到舊，沒有資料的月份不列出。
+    assert_eq!(
+        row(window, ("day", 0), cx).unwrap(),
+        "2026-12 · 800k · $1.40 +Unpriced"
+    );
+    assert_eq!(
+        row(window, ("day", 1), cx).unwrap(),
+        "2026-11 · 100k · $0.50"
+    );
+    assert_eq!(row(window, ("day", 2), cx), None);
+    // 總計由小到大。
+    for _ in 0..2 {
+        click_row(window, ("sort", 5), cx);
+    }
+    assert!(row(window, ("day", 0), cx).unwrap().starts_with("2026-11"));
+
+    // 點 11 月開啟月報，表格回到依日期排序；再切回年度仍是同一年。
+    click_row(window, ("day", 0), cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-11");
+    assert!(has(window, "monthly-trend", cx) && store().load().monthly);
+    click(window, "period-yearly", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026");
+    assert!(row(window, ("day", 0), cx).unwrap().starts_with("2026-12"));
+    assert!(store().load().yearly && !store().load().monthly);
+}
+
+#[gpui_kit::test]
+async fn years_can_be_stepped_picked_and_left_empty(cx: &mut TestAppContext) {
+    set_clock(|| "2026-12-02T03:00:00Z".parse().unwrap());
+    let (database, store) = year("years");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), store(), load, cx).await;
+    press(window, "secondary-[", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2025");
+    // gpt-5.5 $5 × 0.01 + 快取 $0.5 × 0.03。
+    assert!(label(window, "card-cost", cx).contains("$0.07"));
+    assert!(label(window, "card-total", cx).contains("30k (75.0%)"));
+
+    click(window, "older", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert!(label(window, "notice", cx).contains("2024"));
+    // 沒有資料的年份也留在選單裡，順序由新到舊。
+    click(window, "year-select", cx);
+    let choices: Vec<_> = (0..4)
+        .map_while(|ix| row(window, ("choice", ix), cx))
+        .collect();
+    assert_eq!(choices, ["2026", "2025", "2024"]);
+    click_row(window, ("choice", 1), cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2025");
+    click(window, "now", cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026");
+
+    // 模型展開後可以開啟某一天的日報。
+    click_row(window, ("model-toggle", 0), cx);
+    settle(cx, |cx| row(window, ("session-date", 1), cx).is_some());
+    click_row(window, ("session-date", 1), cx);
+    settle(cx, |cx| is_ready(&view, cx));
+    assert_eq!(label(window, "period", cx), "2026-12-02");
+    assert!(!store().load().yearly);
 }

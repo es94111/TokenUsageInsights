@@ -4,7 +4,7 @@ use super::{GUTTER, Panel, header, margin, scrollbar};
 use crate::{
     agents,
     i18n::{self, Key, Lang, k, t},
-    report::{Period, Query},
+    report::{Page, Period, Query},
     settings::EVERY,
     theme::{Palette, mix, palette},
     ui::{self, Hot, icon, label},
@@ -16,6 +16,7 @@ use gpui_kit::{
     base::ObservedElement, component::calendar::Calendar, deferred, div,
     prelude::FluentBuilder as _, px,
 };
+use std::mem::discriminant;
 use token_usage_insights::sync::DeviceScope;
 
 actions!(popup, [Previous, Next, First, Last, Confirm, Close]);
@@ -39,7 +40,8 @@ pub(super) struct Popup {
 pub(super) enum Which {
     Menu,
     Date,
-    Month,
+    /// 月份或年份。
+    Period,
     Device,
     Language,
     /// 會話表格的工作目錄。
@@ -125,19 +127,19 @@ impl Panel {
         items
     }
 
-    pub(super) fn months(&self) -> Vec<String> {
-        let mut months = self
-            .page
-            .as_ref()
-            .filter(|page| !page.query.period.is_day())
-            .map_or(Vec::new(), |page| page.known.clone());
-        if let Some(month) = self.wanted.period.text()
-            && !months.contains(&month)
+    /// 可以選的月份或年份。
+    pub(super) fn periods(&self) -> Vec<String> {
+        let same =
+            |page: &&Page| discriminant(&page.query.period) == discriminant(&self.wanted.period);
+        let page = self.page.as_ref().filter(same);
+        let mut periods = page.map_or(Vec::new(), |page| page.known.clone());
+        if let Some(period) = self.wanted.period.text()
+            && !periods.contains(&period)
         {
-            months.push(month);
-            months.sort_by(|a, b| b.cmp(a));
+            periods.push(period);
+            periods.sort_by(|a, b| b.cmp(a));
         }
-        months
+        periods
     }
 
     /// 每台電腦的名稱與範圍，第一個是全部。
@@ -178,8 +180,8 @@ impl Panel {
                     (name.into(), every == self.settings.every)
                 })
                 .into(),
-            Which::Month => self
-                .months()
+            Which::Period => self
+                .periods()
                 .into_iter()
                 .map(|month| {
                     let chosen = self.wanted.period.text().as_ref() == Some(&month);
@@ -215,11 +217,16 @@ impl Panel {
                     None => {}
                 }
             }
-            Which::Month => {
-                let month = self.months().get(ix).cloned();
+            Which::Period => {
+                let period = self.periods().get(ix).cloned();
                 self.close(window, cx);
-                if let Some(month) = month {
-                    self.show_period(Period::Month(Some(month)), cx);
+                if period.is_some() {
+                    let period = if self.wanted.period.is_year() {
+                        Period::Year(period)
+                    } else {
+                        Period::Month(period)
+                    };
+                    self.show_period(period, cx);
                 }
             }
             Which::Date => {}

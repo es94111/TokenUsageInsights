@@ -356,12 +356,11 @@ impl Panel {
             ("period-range", k::TAB_RANGE),
         ];
         let buttons = periods.map(|(id, name)| {
-            let daily = self.wanted.period.is_day();
             let chosen = id
-                == if daily {
-                    "period-daily"
-                } else {
-                    "period-monthly"
+                == match self.wanted.period {
+                    Period::Day(_) => "period-daily",
+                    Period::Month(_) => "period-monthly",
+                    Period::Year(_) => "period-yearly",
                 };
             let hot = Hot::new(id, 0, window, cx);
             let name = t(name, cx);
@@ -383,9 +382,12 @@ impl Panel {
                     "period-daily" => {
                         this.show_period(Period::Day(Some(time::today())), cx);
                     }
-                    // 切回月報時留在剛才看的月份。
+                    // 切回月報或年報時留在剛才看的月份或年份。
                     "period-monthly" => {
                         this.show_period(Period::Month(this.month.clone()), cx);
+                    }
+                    "period-yearly" => {
+                        this.show_period(Period::Year(this.year.clone()), cx);
                     }
                     _ => this.not_ready(cx),
                 }))
@@ -446,11 +448,7 @@ impl Panel {
             window,
             cx,
         );
-        let usage = match &page.body {
-            Some(Body::Day(report)) => &report.devices[..],
-            Some(Body::Month(report)) => &report.devices[..],
-            None => &[],
-        };
+        let usage = page.body.as_ref().map_or(&[][..], Body::devices);
         let usage = if page.query.device == DeviceScope::All {
             usage
         } else {
@@ -535,32 +533,29 @@ impl Panel {
         })
     }
 
-    /// 日期或月份：選單、前後切換與重新整理。
+    /// 日期、月份或年份：選單、前後切換與重新整理。
     fn when_picker(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
-        let daily = self.wanted.period.is_day();
+        let (daily, yearly) = (self.wanted.period.is_day(), self.wanted.period.is_year());
         let locked = self.live.is_on();
         let (name, picker) = if daily {
             let name = t(k::SELECT_DATE, cx);
             (name, self.date_box(locked, window, cx).into_any_element())
         } else {
-            let name = t(k::SELECT_MONTH, cx);
-            let shown = match self.wanted.period.text() {
-                Some(month) => month.into(),
-                None if self.is_loading() => t(k::LOADING, cx).into(),
-                None => t(k::NO_MONTH_LOGS, cx).into(),
+            let (id, name, nothing) = if yearly {
+                ("year-select", k::SELECT_YEAR, k::NO_YEAR_LOGS)
+            } else {
+                ("month-select", k::SELECT_MONTH, k::NO_MONTH_LOGS)
             };
-            let open = cx.listener(|this, _, window, cx| this.open(Which::Month, window, cx));
-            let place = self.boxes[Which::Month as usize].clone();
-            let picker = select(
-                "month-select",
-                shown,
-                name,
-                place,
-                Box::new(open),
-                window,
-                cx,
-            );
+            let name = t(name, cx);
+            let shown = match self.wanted.period.text() {
+                Some(period) => period.into(),
+                None if self.is_loading() => t(k::LOADING, cx).into(),
+                None => t(nothing, cx).into(),
+            };
+            let open = cx.listener(|this, _, window, cx| this.open(Which::Period, window, cx));
+            let place = self.boxes[Which::Period as usize].clone();
+            let picker = select(id, shown, name, place, Box::new(open), window, cx);
             (name, picker.into_any_element())
         };
         let accent = colors.is(color(0x00d2e0, 0.18), color(0x0284c7, 0.18));
@@ -594,6 +589,8 @@ impl Panel {
         };
         let names = if daily {
             [k::PREV_DAY_BTN, k::TODAY_BTN, k::NEXT_DAY_BTN]
+        } else if yearly {
+            [k::PREV_YEAR_BTN, k::THIS_YEAR_BTN, k::NEXT_YEAR_BTN]
         } else {
             [k::PREV_MONTH_BTN, k::THIS_MONTH_BTN, k::NEXT_MONTH_BTN]
         };
@@ -664,16 +661,14 @@ impl Panel {
         if self.live.is_on() {
             return;
         }
-        if !self.wanted.period.is_day() {
-            let month = report::this_month();
-            let text = format!("{} {month}", t(k::THIS_MONTH_BTN, cx));
-            self.show_period(Period::Month(Some(month)), cx);
-            self.notify(Kind::Done, text, cx);
-            return;
-        }
-        let today = time::today();
-        self.show_period(Period::Day(Some(today)), cx);
-        self.notify(Kind::Done, format!("{} {today}", t(k::TODAY_BTN, cx)), cx);
+        let (name, period) = match self.wanted.period {
+            Period::Day(_) => (k::TODAY_BTN, Period::Day(Some(time::today()))),
+            Period::Month(_) => (k::THIS_MONTH_BTN, Period::Month(Some(report::this_month()))),
+            Period::Year(_) => (k::THIS_YEAR_BTN, Period::Year(Some(report::this_year()))),
+        };
+        let text = format!("{} {}", t(name, cx), period.text().unwrap_or_default());
+        self.show_period(period, cx);
+        self.notify(Kind::Done, text, cx);
     }
 
     fn date_box(

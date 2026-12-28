@@ -1,4 +1,4 @@
-//! Token 消耗（長條）加上會話數或 Turn 數（折線）：一個項目可以是一天或一個會話。
+//! Token 消耗（長條）加上會話數或 Turn 數（折線）：一個項目可以是一天、一個月或一個會話。
 
 use super::{
     Align, CONTEXT, Drawn, Earlier, Later, OnPick, Reset, Tween, Type, ease_out_quart,
@@ -34,6 +34,8 @@ const LINE: usize = 2;
 pub enum Kind {
     /// 每一天，折線是會話數。
     Days,
+    /// 每個月，折線是會話數。整欄一起選取，三組的數量同時顯示。
+    Months,
     /// 每個會話，折線是 Turn 數，長條上方標示費用。
     Sessions,
 }
@@ -43,51 +45,77 @@ pub struct Data {
     pub labels: Vec<SharedString>,
     /// 總量、快取，以及折線的數量。
     pub series: [Vec<u64>; 3],
-    /// 每個會話的費用；`Kind::Days` 是空的。
+    /// 每個會話的費用；其他圖是空的。
     pub costs: Vec<String>,
 }
 
 impl Kind {
-    fn is_days(self) -> bool {
-        self == Self::Days
+    fn is_sessions(self) -> bool {
+        self == Self::Sessions
+    }
+
+    fn is_months(self) -> bool {
+        self == Self::Months
     }
 
     fn height(self) -> f32 {
-        if self.is_days() { 300.0 } else { 340.0 }
+        if self.is_sessions() { 340.0 } else { 300.0 }
+    }
+
+    /// 折線的粗細。
+    fn line(self) -> f32 {
+        if self.is_months() { 3.0 } else { 2.0 }
     }
 
     /// 圖例上方與右側的留白。
     fn padding(self) -> (f32, f32) {
-        if self.is_days() {
-            (0.0, 0.0)
-        } else {
+        if self.is_sessions() {
             (18.0, 8.0)
+        } else {
+            (0.0, 0.0)
         }
     }
 
     fn tension(self) -> f32 {
-        if self.is_days() { 0.2 } else { 0.3 }
+        match self {
+            Self::Days => 0.2,
+            Self::Months => 0.35,
+            Self::Sessions => 0.3,
+        }
     }
 
     fn name(self, series: usize, cx: &App) -> &'static str {
-        let keys = if self.is_days() {
-            [
+        let keys = match self {
+            Self::Days => [
                 k::CHART_MONTHLY_TOKEN_LABEL,
                 k::CHART_CACHE_LABEL,
                 k::CHART_MONTHLY_SESSION_LABEL,
-            ]
-        } else {
-            [
+            ],
+            Self::Months => [
+                k::CHART_YEARLY_TOKEN_LABEL,
+                k::CHART_CACHE_LABEL,
+                k::CHART_YEARLY_SESSION_LABEL,
+            ],
+            Self::Sessions => [
                 k::CHART_TOKEN_LABEL,
                 k::CHART_CACHE_LABEL,
                 k::CHART_TURN_LABEL,
-            ]
+            ],
         };
         t(keys[series], cx)
     }
+
+    /// 右軸的刻度。
+    fn counts(self, highest: u64, height: f32, most: f32) -> Scale {
+        match self {
+            Self::Days => Scale::counts(highest, height, most, 12.0),
+            Self::Months => Scale::nice(highest as f64),
+            Self::Sessions => Scale::turns(highest, height, most, 12.0),
+        }
+    }
 }
 
-/// 第幾組資料的第幾天。
+/// 第幾組資料的第幾天。[`Kind::Months`] 整欄一起選取，固定記成總量那一組。
 type Mark = (usize, usize);
 type Tops = [Vec<f32>; 3];
 
@@ -163,6 +191,10 @@ impl Trend {
         let found = self.frame.borrow().as_ref().and_then(|(origin, frame)| {
             let at = at - *origin;
             let (x, y): (f32, f32) = (at.x.into(), at.y.into());
+            if self.kind.is_months() {
+                let month = frame.slot_at(point(x, y))?;
+                return self.hidden.contains(&false).then_some((TOTAL, month));
+            }
             let day = frame.slot_at(point(x, y.clamp(frame.top, frame.bottom)))?;
             let drawn = self.drawn.borrow();
             let middle = frame.x(day);
@@ -200,7 +232,51 @@ impl Trend {
 }
 
 impl Data {
-    fn tip(&self, kind: Kind, (series, day): Mark, at: Point<f32>, cx: &App) -> Tip {
+    /// 年報把沒有隱藏的三組放在同一個提示框。
+    fn month_tip(
+        &self,
+        kind: Kind,
+        hidden: [bool; 3],
+        month: usize,
+        at: Point<f32>,
+        cx: &App,
+    ) -> Tip {
+        let row = |series: usize| {
+            let value = self.series[series][month];
+            let look = look(series);
+            let (fill, stroke, text) = if series == LINE {
+                let text = format!("{} Sessions", format::number(value));
+                (look.stroke, color(0xffffff, 1.0), text)
+            } else {
+                (look.fill, look.stroke, format::token(value as f64))
+            };
+            Row {
+                fill,
+                stroke,
+                edge: 1.5,
+                text: format!("{}: {text}", kind.name(series, cx)),
+            }
+        };
+        let rows = (0..3).filter(|&series| !hidden[series]).map(row).collect();
+        Tip {
+            title_size: 14.0,
+            size: 13.0,
+            radius: 8.0,
+            ..Tip::new(self.labels[month].clone(), rows, at)
+        }
+    }
+
+    fn tip(
+        &self,
+        kind: Kind,
+        hidden: [bool; 3],
+        (series, day): Mark,
+        at: Point<f32>,
+        cx: &App,
+    ) -> Tip {
+        if kind.is_months() {
+            return self.month_tip(kind, hidden, day, at, cx);
+        }
         let value = self.series[series][day];
         let label = kind.name(series, cx);
         let number = format::number(value);
@@ -213,10 +289,10 @@ impl Data {
         let row = Row {
             fill: look.fill,
             stroke: look.stroke,
-            edge: if kind.is_days() || series == LINE {
-                1.0
-            } else {
+            edge: if kind.is_sessions() && series != LINE {
                 1.5
+            } else {
+                1.0
             },
             text,
         };
@@ -259,23 +335,22 @@ impl Painting {
             top: top + above,
             right,
         };
-        let fonts = || Fonts {
-            value: 12.0,
-            date: 10.0,
+        let fonts = || {
+            let (value, date) = if self.kind.is_months() {
+                (11.0, 11.0)
+            } else {
+                (12.0, 10.0)
+            };
+            Fonts { value, date }
         };
         let highest = self.data.series[LINE].iter().copied().max();
         let right = |height: f32| {
             let most = room.height - room.top;
-            let scale = if self.kind.is_days() {
-                Scale::counts
-            } else {
-                Scale::turns
-            };
-            let scale = scale(highest.unwrap_or(0), height, most, 12.0);
+            let scale = self.kind.counts(highest.unwrap_or(0), height, most);
             let ticks = scale
                 .ticks
                 .iter()
-                .map(|tick| (scale.share(*tick), format::number(*tick as u64)))
+                .map(|tick| (scale.share(*tick), format::count(*tick)))
                 .collect();
             let title = self.right_title.clone();
             (scale, Side { ticks, title })
@@ -299,7 +374,9 @@ impl Painting {
         let colors = palette(cx);
         let data = &*self.data;
         let sides = (&self.left, Some(right));
-        frame.paint(origin, (&data.labels, true), sides, &colors, window, cx);
+        // 年報沒有直格線。
+        let columns = !self.kind.is_months();
+        frame.paint(origin, (&data.labels, columns), sides, &colors, window, cx);
 
         let ground = frame.y(0.0) - 0.5;
         let goals: Tops = std::array::from_fn(|series| {
@@ -333,7 +410,7 @@ impl Painting {
                 if data.series[series][day] == 0 || height <= 0.0 {
                     continue;
                 }
-                let tint = self.pose.tint((series, day));
+                let tint = self.tint(series, day);
                 let radius = px(6f32.min(width / 2.0).min(height / 2.0));
                 let area = Bounds {
                     origin: origin + point(px(frame.x(day) - width / 2.0), px(top)),
@@ -362,14 +439,31 @@ impl Painting {
         *self.drawn.borrow_mut() = now;
 
         if let Some(mark) = self.pose.item() {
-            let Some(&y) = goals[mark.0].get(mark.1) else {
-                return;
+            // 整欄選取時，箭頭指向三組頂端的平均高度。
+            let pointed = |series: &usize| {
+                let whole = self.kind.is_months() && !self.hidden[*series];
+                whole || (!self.kind.is_months() && *series == mark.0)
             };
-            let tip = data.tip(self.kind, mark, point(frame.x(mark.1), y), cx);
+            let ends: Vec<f32> = (0..3)
+                .filter(pointed)
+                .filter_map(|series| goals[series].get(mark.1).copied())
+                .collect();
+            if ends.is_empty() {
+                return;
+            }
+            let y = ends.iter().sum::<f32>() / ends.len() as f32;
+            let at = point(frame.x(mark.1), y);
+            let tip = data.tip(self.kind, self.hidden, mark, at, cx);
             let shift = self.pose.shift(tip.origin(frame, &colors, window, cx));
             let pose = (shift, self.pose.fade);
             tip.paint(origin, frame, pose, &colors, window, cx);
         }
+    }
+
+    /// 滑過的項目變色的程度。
+    fn tint(&self, series: usize, day: usize) -> f32 {
+        let series = if self.kind.is_months() { TOTAL } else { series };
+        self.pose.tint((series, day))
     }
 
     fn line(&self, origin: Point<Pixels>, frame: &Frame, tops: &[f32], window: &mut Window) {
@@ -379,11 +473,21 @@ impl Painting {
         let at = |(x, y): (f32, f32)| origin + point(px(x), px(y));
         let stroke = look(LINE).stroke;
         let place = (origin, frame);
-        curve(&points, self.kind.tension(), 2.0, place, stroke, window);
+        let (tension, width) = (self.kind.tension(), self.kind.line());
+        curve(&points, tension, width, place, stroke, window);
         for (day, center) in points.into_iter().enumerate() {
-            let tint = self.pose.tint((LINE, day));
-            // 半徑 4 加上線寬 2 的一半；滑過時線寬變成 1。
-            let radius = 5.0 - tint * 0.5;
+            let tint = self.tint(LINE, day);
+            let between = |from: f32, to: f32| from + (to - from) * tint;
+            let fill = mix(stroke, hover_color(stroke), tint);
+            let (radius, border, edge) = if self.kind.is_months() {
+                // 半徑 4、白框 1.5，滑過時是 6 與 1。框線以圓周為中心。
+                let border = between(1.5, 1.0);
+                let white = mix(color(0xffffff, 1.0), color(0xe6e6e6, 1.0), tint);
+                (between(4.0, 6.0) + border / 2.0, border, white)
+            } else {
+                // 半徑 4 加上線寬 2 的一半；滑過時線寬變成 1。
+                (between(5.0, 4.5), 0.0, stroke)
+            };
             let area = Bounds {
                 origin: at((center.0 - radius, center.1 - radius)),
                 size: size(px(radius * 2.0), px(radius * 2.0)),
@@ -391,9 +495,9 @@ impl Painting {
             window.paint_quad(quad(
                 area,
                 px(radius),
-                mix(stroke, hover_color(stroke), tint),
-                px(0.0),
-                stroke,
+                fill,
+                px(border),
+                edge,
                 BorderStyle::Solid,
             ));
         }
@@ -469,7 +573,7 @@ impl Render for Trend {
             .flat_map(|series| data.series[series].iter().copied())
             .max();
         // 會話圖的上方要留空間給費用。
-        let roomy = if self.kind.is_days() { 1.0 } else { 1.275 };
+        let roomy = if self.kind.is_sessions() { 1.275 } else { 1.0 };
         let tokens = Scale::nice(highest.unwrap_or(0) as f64 * roomy);
         let left = Side {
             ticks: tokens
@@ -486,7 +590,11 @@ impl Render for Trend {
                     name: self.kind.name(series, cx).into(),
                     fill: look.fill,
                     stroke: look.stroke,
-                    edge: if series == LINE { 2.0 } else { 1.5 },
+                    edge: if series == LINE {
+                        self.kind.line()
+                    } else {
+                        1.5
+                    },
                     shown: !hidden[series],
                 }
             })
@@ -502,7 +610,10 @@ impl Render for Trend {
         let height = self.legend.clone();
         let legend = legend("trend", items, 40.0, height, Rc::new(toggle), window, cx);
         let spoken: SharedString = match self.pointer.now() {
-            Some(mark) => data.tip(self.kind, mark, point(0.0, 0.0), cx).spoken(),
+            Some(mark) => {
+                let at = point(0.0, 0.0);
+                data.tip(self.kind, hidden, mark, at, cx).spoken()
+            }
             None => "".into(),
         };
         let kind = self.kind;
@@ -516,16 +627,16 @@ impl Render for Trend {
             drawn: self.drawn.clone(),
             tokens,
             left,
-            right_title: if kind.is_days() {
-                t(k::COL_SESSIONS_COUNT, cx).into()
-            } else {
+            right_title: if kind.is_sessions() {
                 t(k::COL_TURNS, cx).into()
+            } else {
+                t(k::COL_SESSIONS_COUNT, cx).into()
             },
         };
-        let (id, name) = if kind.is_days() {
-            ("monthly-trend", k::CHART_MONTHLY_TITLE)
-        } else {
-            ("session-trend", k::CHART_TREND_ARIA)
+        let (id, name) = match kind {
+            Kind::Days => ("monthly-trend", k::CHART_MONTHLY_TITLE),
+            Kind::Months => ("yearly-trend", k::CHART_YEARLY_TITLE),
+            Kind::Sessions => ("session-trend", k::CHART_TREND_ARIA),
         };
         let (above, after) = kind.padding();
         let (top, slot) = (self.legend.clone(), self.frame.clone());

@@ -116,12 +116,15 @@ pub struct Panel {
     quiet: bool,
     /// 使用者按了重新整理，完成時要說一聲。
     asked: bool,
-    /// 上次看的月份，從日報切回來時沿用。
+    /// 上次看的月份與年份，切回來時沿用。
     month: Option<String>,
+    year: Option<String>,
     /// 視窗很窄時，側欄有沒有打開。
     drawer: bool,
     stacked: Option<Entity<Stacked>>,
+    /// 月報的每日趨勢與年報的每月趨勢。
     trend: Entity<Trend>,
+    months: Entity<Trend>,
     days: monthly::Sort,
     day: daily::Day,
     live: live::Live,
@@ -156,7 +159,9 @@ impl Panel {
         focus.focus(window, cx);
         let settings = store.load();
         let open = Self::opener(cx);
-        let period = if settings.monthly {
+        let period = if settings.yearly {
+            Period::Year(None)
+        } else if settings.monthly {
             Period::Month(None)
         } else if settings.live {
             Period::Day(Some(time::today()))
@@ -164,7 +169,7 @@ impl Panel {
             Period::Day(None)
         };
         let day = daily::Day::new(&lane, &settings, window, cx);
-        let live = settings.live && !settings.monthly;
+        let live = settings.live && period.is_day();
         let mut this = Self {
             lane,
             load,
@@ -181,9 +186,11 @@ impl Panel {
             quiet: false,
             asked: false,
             month: None,
+            year: None,
             drawer: false,
             stacked: None,
-            trend: cx.new(|cx| Trend::new(trend::Kind::Days, open, cx)),
+            trend: cx.new(|cx| Trend::new(trend::Kind::Days, open.clone(), cx)),
+            months: cx.new(|cx| Trend::new(trend::Kind::Months, open, cx)),
             days: monthly::Sort::default(),
             day,
             live: live::Live::default(),
@@ -220,28 +227,32 @@ impl Panel {
         self
     }
 
-    /// 點月報圖表的某一天要開啟那天的日報。
+    /// 點月報圖表的某一天開啟那天的日報，點年報的某一個月開啟那個月。
     fn opener(cx: &mut Context<Self>) -> OnPick {
         let panel = cx.entity().downgrade();
         Rc::new(move |ix, _, cx| {
             panel
                 .update(cx, |panel, cx| {
-                    let report = panel.page.as_ref().and_then(Page::month);
-                    let day = report.and_then(|report| report.daily_breakdown.get(ix));
-                    if let Some(date) = day.map(|day| day.date.clone()) {
-                        panel.open_day(&date, cx);
+                    let report = panel.page.as_ref().and_then(Page::overview);
+                    let part = report.as_ref().and_then(|report| report.parts.get(ix));
+                    if let Some(period) = part.map(|part| part.period.to_string()) {
+                        panel.open_part(&period, cx);
                     }
                 })
                 .ok();
         })
     }
 
-    /// 從月報或模型明細點進某一天。
-    fn open_day(&mut self, date: &str, cx: &mut Context<Self>) {
-        if let Some(day) = time::date(date) {
-            self.scroll.set_offset(Default::default());
-            self.show_period(Period::Day(Some(day)), cx);
-        }
+    /// 從月報、年報或模型明細點進某一天或某一個月。
+    fn open_part(&mut self, period: &str, cx: &mut Context<Self>) {
+        let period = match time::date(period) {
+            Some(day) => Period::Day(Some(day)),
+            None if report::is_month(period) => Period::Month(Some(period.into())),
+            // 記錄檔的日期不正確時，沒有可以開啟的報表。
+            None => return,
+        };
+        self.scroll.set_offset(Default::default());
+        self.show_period(period, cx);
     }
 
     pub fn is_loading(&self) -> bool {
@@ -285,16 +296,26 @@ impl Panel {
                     DeviceScope::Local => page.devices.is_empty(),
                     DeviceScope::Remote(id) => !page.devices.iter().any(|device| device.id == *id),
                 };
-                let (agent, monthly) = (page.query.agent.clone(), !page.query.period.is_day());
+                let period = page.query.period.clone();
                 // 讀到了才記住，否則下次會開在讀不到的地方。
-                if self.settings.agent != agent || self.settings.monthly != monthly {
-                    self.save(|settings| {
-                        settings.agent = agent;
-                        settings.monthly = monthly;
-                    });
+                let settings = Settings {
+                    agent: page.query.agent.clone(),
+                    monthly: matches!(period, Period::Month(_)),
+                    yearly: period.is_year(),
+                    ..self.settings.clone()
+                };
+                if self.settings != settings {
+                    self.save(|old| *old = settings);
                 }
-                if monthly {
-                    self.month = page.query.period.text();
+                let before = self.page.as_ref().map(|page| page.query.period.is_year());
+                if before != Some(period.is_year()) {
+                    // 月報與年報共用一個表格，換報表時回到預設的排序。
+                    self.days = monthly::Sort::default();
+                }
+                match &period {
+                    Period::Day(_) => {}
+                    Period::Month(month) => self.month = month.clone(),
+                    Period::Year(year) => self.year = year.clone(),
                 }
                 self.page = Some(page);
                 if gone {
@@ -309,10 +330,10 @@ impl Panel {
                     return;
                 }
                 if std::mem::take(&mut self.asked) {
-                    let done = if monthly {
-                        k::MONTHLY_RELOAD_SUCCESS
-                    } else {
-                        k::RELOAD_SUCCESS
+                    let done = match period {
+                        Period::Day(_) => k::RELOAD_SUCCESS,
+                        Period::Month(_) => k::MONTHLY_RELOAD_SUCCESS,
+                        Period::Year(_) => k::YEARLY_RELOAD_SUCCESS,
                     };
                     self.notify(Kind::Done, t(done, cx), cx);
                 }
@@ -339,10 +360,10 @@ impl Panel {
 
     /// 讀取失敗時的說法。
     fn failure(&self) -> i18n::Key {
-        if self.wanted.period.is_day() {
-            k::LOAD_FAILED
-        } else {
-            k::MONTHLY_LOAD_FAILED
+        match self.wanted.period {
+            Period::Day(_) => k::LOAD_FAILED,
+            Period::Month(_) => k::MONTHLY_LOAD_FAILED,
+            Period::Year(_) => k::YEARLY_LOAD_FAILED,
         }
     }
 
@@ -460,41 +481,46 @@ impl Panel {
 
     fn rebuild_charts(&mut self, cx: &mut Context<Self>) {
         self.rebuild_stacked(cx);
-        let report = self.page.as_ref().and_then(Page::month);
+        let report = self.page.as_ref().and_then(Page::overview);
         let Some(report) = report else { return };
-        let days = &report.daily_breakdown;
+        let parts = &report.parts;
         let data = trend::Data {
-            labels: monthly::day_labels(days),
+            labels: monthly::labels(&report),
             series: [
-                days.iter().map(|day| day.total_tokens).collect(),
-                days.iter().map(|day| day.total_cache_read_tokens).collect(),
-                days.iter().map(|day| day.sessions_count as u64).collect(),
+                parts.iter().map(|part| part.tokens).collect(),
+                parts.iter().map(|part| part.cache).collect(),
+                parts.iter().map(|part| part.sessions as u64).collect(),
             ],
             costs: Vec::new(),
         };
-        self.trend.update(cx, |trend, cx| trend.show(data, cx));
+        let trend = if report.yearly {
+            &self.months
+        } else {
+            &self.trend
+        };
+        trend.update(cx, |trend, cx| trend.show(data, cx));
     }
 
     fn rebuild_stacked(&mut self, cx: &mut Context<Self>) {
         let metric = self.settings.metric();
         let page = self.page.as_ref().filter(|page| is_all(&page.query.agent));
-        let report = page.and_then(Page::month);
+        let report = page.and_then(Page::overview);
         let data = report.map(|report| {
-            let days = &report.daily_breakdown;
-            let agents = report.agent_breakdown.keys().map(|id| Agent {
+            let agents = report.agents.keys().map(|id| Agent {
                 id: id.clone().into(),
                 name: agents::name(id).into(),
                 color: agents::color(id),
-                values: days
+                values: report
+                    .parts
                     .iter()
-                    .map(|day| match (day.agents.get(id), metric) {
+                    .map(|part| match (part.agents.get(id), metric) {
                         (None, _) => 0.0,
                         (Some(usage), Metric::Cost) => usage.cost_usd,
                         (Some(usage), Metric::Tokens) => usage.total_tokens as f64,
                     })
                     .collect(),
             });
-            (monthly::day_labels(days), agents.collect())
+            (monthly::labels(&report), agents.collect())
         });
         let open = Self::opener(cx);
         self.stacked = data
@@ -559,7 +585,10 @@ impl Panel {
         let room = self.room(sidebar, window);
         match &page.body {
             Some(Body::Day(report)) => self.daily(page, report, room, window, cx),
-            Some(Body::Month(report)) => self.monthly(page, report, room, window, cx),
+            Some(Body::Month(_) | Body::Year(_)) => match page.overview() {
+                Some(report) => self.overview(page, &report, room, window, cx),
+                None => div(),
+            },
             None => self.no_data(page, window, cx),
         }
     }

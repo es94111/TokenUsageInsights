@@ -4,7 +4,7 @@ use super::{Panel, cards::card};
 use crate::{
     agents,
     i18n::{self, k, m, t, t_agent},
-    report::{Page, is_all},
+    report::{Page, Period, is_all},
     theme::{MONO, SANS, mix, palette},
     ui::{self, Hot, icon, label, logo},
 };
@@ -26,16 +26,22 @@ impl Panel {
                 t_agent(k::EMPTY_TITLE, agent, cx).to_string(),
                 k::EMPTY_DESC,
             )
-        } else if page.query.period.is_day() {
-            (
-                m::no_data_for_date(language, whole_name(agent, cx), period),
-                k::NO_DATA_FOR_DATE_DESC,
-            )
         } else {
-            (
-                m::no_data_for_month(language, whole_name(agent, cx), period),
-                k::NO_DATA_FOR_MONTH_DESC,
-            )
+            let name = whole_name(agent, cx);
+            match page.query.period {
+                Period::Day(_) => (
+                    m::no_data_for_date(language, name, period),
+                    k::NO_DATA_FOR_DATE_DESC,
+                ),
+                Period::Month(_) => (
+                    m::no_data_for_month(language, name, period),
+                    k::NO_DATA_FOR_MONTH_DESC,
+                ),
+                Period::Year(_) => (
+                    m::no_data_for_year(language, name, period),
+                    k::NO_DATA_FOR_YEAR_DESC,
+                ),
+            }
         };
         let text = t_agent(text, agent, cx);
         let side = if never { 40 } else { 56 };

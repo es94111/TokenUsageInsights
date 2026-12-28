@@ -1,4 +1,4 @@
-//! 每日各 Agent 用量堆疊圖。
+//! 每日或每月各 Agent 用量堆疊圖。
 
 use super::{
     CONTEXT, Drawn, Earlier, Later, OnPick, Reset, Tween, ease_out_quart,
@@ -33,7 +33,7 @@ pub struct Agent {
     pub id: SharedString,
     pub name: SharedString,
     pub color: Hsla,
-    /// 每天一個值。
+    /// 每天或每個月一個值。
     pub values: Vec<f64>,
 }
 

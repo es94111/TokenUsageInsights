@@ -1,8 +1,9 @@
-//! 月報的內容：指標卡、Agent 分佈、兩張圖與三個表格。
+//! 月報與年報的內容：指標卡、Agent 分佈、兩張圖與三個表格。
 
 use super::{
     Panel,
     cards::{self, Stat, TABLE_INSET, card, heading, pill},
+    models,
     table::{
         self, Columns, Cost, badge, badge_width, cell_label, frame, head, head_label, placeholder,
         plain_head, plain_row, sort_head, text_width, widest,
@@ -11,8 +12,8 @@ use super::{
 use crate::{
     calc::format,
     chart::stacked::Metric,
-    i18n::{k, t},
-    report::{Page, is_all},
+    i18n::{self, Key, k, m, t},
+    report::{Overview, Page, Part, is_all},
     theme::{mix, palette},
     ui::{self, Hot, label, mono, slot},
 };
@@ -21,12 +22,15 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use std::cmp::Reverse;
-use token_usage_insights::handlers::{MonthlyDailyBreakdown, MonthlyDetailsResponse};
+use token_usage_insights::reporting::DaySummary;
 
-pub(super) fn day_labels(days: &[MonthlyDailyBreakdown]) -> Vec<SharedString> {
-    days.iter()
-        .map(|day| day.date.get(5..).unwrap_or(&day.date).to_string().into())
-        .collect()
+/// 圖表的標籤：月報是 `12-23`，年報是 `2026-12`。
+pub(super) fn labels(report: &Overview) -> Vec<SharedString> {
+    let label = |part: &Part| {
+        let short = part.period.get(5..).filter(|_| !report.yearly);
+        short.unwrap_or(part.period).to_string().into()
+    };
+    report.parts.iter().map(label).collect()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -61,43 +65,48 @@ impl Sort {
         self.by = by;
     }
 
-    fn apply(self, days: &mut [&MonthlyDailyBreakdown]) {
-        let value = |day: &MonthlyDailyBreakdown| match self.by {
+    fn apply(self, parts: &mut [&Part]) {
+        let value = |part: &Part| match self.by {
             By::Date => 0.0,
-            By::Input => day.total_input_tokens as f64,
-            By::Output => day.total_output_tokens as f64,
-            By::Reasoning => day.total_reasoning_tokens as f64,
-            By::Cache => day.total_cache_read_tokens as f64,
-            By::Total => day.total_tokens as f64,
-            By::Cost => day.cost_usd,
+            By::Input => part.input as f64,
+            By::Output => part.output as f64,
+            By::Reasoning => part.reasoning as f64,
+            By::Cache => part.cache as f64,
+            By::Total => part.tokens as f64,
+            By::Cost => part.cost,
         };
-        days.sort_by(|a, b| {
-            let order = value(a).total_cmp(&value(b)).then(a.date.cmp(&b.date));
+        parts.sort_by(|a, b| {
+            let order = value(a).total_cmp(&value(b)).then(a.period.cmp(b.period));
             if self.rising { order } else { order.reverse() }
         });
     }
 }
 
 impl Panel {
-    pub(super) fn monthly(
+    pub(super) fn overview(
         &self,
         page: &Page,
-        report: &MonthlyDetailsResponse,
+        report: &Overview,
         room: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let gap = |height: f32| div().h(px(height)).flex_none();
         let all = is_all(&page.query.agent);
-        let stats = cards::stats(month_stats(report, cx), room, window, cx);
+        let stats = if report.yearly {
+            year_stats(report.summary, cx)
+        } else {
+            month_stats(report.summary, cx)
+        };
+        let stats = cards::stats(stats, room, window, cx);
         let mut parts = vec![stats.into_any_element()];
         if all {
             parts.push(gap(28.0).into_any_element());
-            let agents = (&report.summary, &report.agent_breakdown);
+            let agents = (report.summary, report.agents);
             let share = self.share(agents, room - TABLE_INSET, window, cx);
             parts.push(share.into_any_element());
             parts.push(gap(16.0).into_any_element());
-            parts.push(self.stacked_card(window, cx).into_any_element());
+            parts.push(self.stacked_card(report, window, cx).into_any_element());
             parts.push(gap(27.5).into_any_element());
         } else {
             parts.push(gap(42.0).into_any_element());
@@ -121,7 +130,7 @@ impl Panel {
         ui::column().w_full().children(parts)
     }
 
-    fn stacked_card(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn stacked_card(&self, report: &Overview, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let colors = palette(cx);
         let chosen = self.settings.metric();
         let choices = [
@@ -175,7 +184,17 @@ impl Panel {
                     .h(px(36.0))
                     .justify_between()
                     .gap(px(16.0))
-                    .child(heading(t(k::AGENT_TREND_TITLE_MONTHLY, cx), cx))
+                    .child(heading(
+                        t(
+                            if report.yearly {
+                                k::AGENT_TREND_TITLE_YEARLY
+                            } else {
+                                k::AGENT_TREND_TITLE_MONTHLY
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ))
                     .child(
                         div()
                             .flex()
@@ -192,8 +211,15 @@ impl Panel {
             .children(self.stacked.clone())
     }
 
-    fn trend_card(&self, report: &MonthlyDetailsResponse, cx: &App) -> Div {
+    fn trend_card(&self, report: &Overview, cx: &App) -> Div {
         let colors = palette(cx);
+        if report.yearly {
+            // 年報的會話數在上方的卡片裡。
+            return card(cx)
+                .gap(px(16.0))
+                .child(heading(t(k::CHART_YEARLY_TITLE, cx), cx))
+                .child(self.months.clone());
+        }
         let sessions = format::number(report.summary.total_sessions as u64);
         card(cx)
             .gap(px(16.0))
@@ -222,31 +248,38 @@ impl Panel {
 
     fn days(
         &self,
-        report: &MonthlyDetailsResponse,
+        report: &Overview,
         room: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         const PAD: f32 = 10.0;
         let colors = palette(cx);
-        let mut days: Vec<_> = report.daily_breakdown.iter().collect();
+        let mut days: Vec<_> = report.parts.iter().collect();
         self.days.apply(&mut days);
         let lines: Vec<_> = days
             .iter()
             .map(|day| {
                 let texts = [
-                    day.date.clone(),
-                    format::token(day.total_input_tokens as f64),
-                    format::token(day.total_output_tokens as f64),
-                    format::token(day.total_reasoning_tokens as f64),
-                    format::token(day.total_cache_read_tokens as f64),
-                    format::token(day.total_tokens as f64),
+                    day.period.to_string(),
+                    format::token(day.input as f64),
+                    format::token(day.output as f64),
+                    format::token(day.reasoning as f64),
+                    format::token(day.cache as f64),
+                    format::token(day.tokens as f64),
                 ];
-                (texts, Cost::new(day.cost_usd, day.unpriced_tokens, cx))
+                (texts, Cost::new(day.cost, day.unpriced, cx))
             })
             .collect();
         let heads = [
-            (By::Date, k::COL_DATE),
+            (
+                By::Date,
+                if report.yearly {
+                    k::COL_MONTH
+                } else {
+                    k::COL_DATE
+                },
+            ),
             (By::Input, k::COL_INPUT),
             (By::Output, k::COL_OUTPUT),
             (By::Reasoning, k::COL_REASONING),
@@ -315,7 +348,7 @@ impl Panel {
             .role(Role::Row)
             .aria_label(format!("{date} · {} · {}", texts[5], cost.spoken()))
             .cursor_pointer()
-            .on_click(cx.listener(move |this, _, _, cx| this.open_day(&date, cx)))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_part(&date, cx)))
             .children(cells)
             .child(
                 columns
@@ -324,7 +357,14 @@ impl Panel {
             );
             body.push(row.into_any_element());
         }
-        let name = t(k::MONTHLY_DAILY_SUMMARY_TITLE, cx);
+        let name = t(
+            if report.yearly {
+                k::YEARLY_MONTHLY_SUMMARY_TITLE
+            } else {
+                k::MONTHLY_DAILY_SUMMARY_TITLE
+            },
+            cx,
+        );
         card(cx).gap(px(18.0)).child(heading(name, cx)).child(frame(
             "days",
             name,
@@ -337,7 +377,7 @@ impl Panel {
 
     fn projects(
         &self,
-        report: &MonthlyDetailsResponse,
+        report: &Overview,
         room: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -425,7 +465,14 @@ impl Panel {
         if lines.is_empty() {
             rows.push(placeholder(t(k::PLACEHOLDER_NO_PROJECTS, cx), cx));
         }
-        let name = t(k::MONTHLY_PROJECTS_TITLE, cx);
+        let name = t(
+            if report.yearly {
+                k::YEARLY_PROJECTS_TITLE
+            } else {
+                k::MONTHLY_PROJECTS_TITLE
+            },
+            cx,
+        );
         card(cx).gap(px(18.0)).child(heading(name, cx)).child(frame(
             "projects",
             name,
@@ -439,7 +486,7 @@ impl Panel {
     fn model_card(
         &self,
         page: &Page,
-        report: &MonthlyDetailsResponse,
+        report: &Overview,
         room: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -451,18 +498,64 @@ impl Panel {
             .into_any_element();
         card(cx)
             .gap(px(18.0))
-            .child(heading(t(k::MONTHLY_MODELS_TITLE, cx), cx))
+            .child(heading(t(models::title(&page.query.period), cx), cx))
             .child(table)
     }
 }
 
-fn month_stats(report: &MonthlyDetailsResponse, cx: &App) -> [Stat; 5] {
-    let sum = &report.summary;
-    let share = |id, icon, name, part: u64| {
-        let percent = format::percent(part as f64, sum.total_tokens as f64);
-        Stat::new(id, icon, t(name, cx), format::token(part as f64))
-            .note(format!("{}: {percent}", t(k::RATIO_LABEL, cx)))
-    };
+/// 卡片的標題、數量與佔總量的比例。
+fn share(
+    (id, icon, name): (&'static str, &'static str, Key),
+    part: u64,
+    sum: &DaySummary,
+    cx: &App,
+) -> Stat {
+    let percent = format::percent(part as f64, sum.total_tokens as f64);
+    Stat::new(id, icon, t(name, cx), format::token(part as f64))
+        .note(format!("{}: {percent}", t(k::RATIO_LABEL, cx)))
+}
+
+fn year_stats(sum: &DaySummary, cx: &App) -> [Stat; 5] {
+    let tokens = |count: u64| format::token(count as f64);
+    let cache = sum.total_cache_read_tokens;
+    let percent = format::percent(cache as f64, sum.total_tokens as f64);
+    let requests = format::number(sum.total_requests);
+    [
+        Stat::new(
+            "card-total",
+            "calendar",
+            t(k::YEARLY_TOKENS_LABEL, cx),
+            tokens(sum.total_tokens),
+        )
+        .note(format!(
+            "{}: {} ({percent})",
+            t(k::CACHE_READ_LABEL, cx),
+            tokens(cache)
+        )),
+        share(
+            ("card-input", "input", k::YEARLY_INPUT_LABEL),
+            sum.total_input_tokens,
+            sum,
+            cx,
+        ),
+        share(
+            ("card-output", "output", k::YEARLY_OUTPUT_LABEL),
+            sum.total_output_tokens,
+            sum,
+            cx,
+        ),
+        Stat::new(
+            "card-sessions",
+            "sessions",
+            t(k::YEARLY_SESSIONS_LABEL, cx),
+            sum.total_sessions.to_string(),
+        )
+        .note(m::yearly_requests_count(i18n::lang(cx), requests)),
+        Stat::cost(sum, cx),
+    ]
+}
+
+fn month_stats(sum: &DaySummary, cx: &App) -> [Stat; 5] {
     [
         Stat::new(
             "card-total",
@@ -471,22 +564,22 @@ fn month_stats(report: &MonthlyDetailsResponse, cx: &App) -> [Stat; 5] {
             format::token(sum.total_tokens as f64),
         ),
         share(
-            "card-input",
-            "input",
-            k::MONTHLY_INPUT_LABEL,
+            ("card-input", "input", k::MONTHLY_INPUT_LABEL),
             sum.total_input_tokens,
+            sum,
+            cx,
         ),
         share(
-            "card-cache",
-            "cache",
-            k::MONTHLY_CACHE_INPUT_LABEL,
+            ("card-cache", "cache", k::MONTHLY_CACHE_INPUT_LABEL),
             sum.total_cache_read_tokens,
+            sum,
+            cx,
         ),
         share(
-            "card-output",
-            "output",
-            k::MONTHLY_OUTPUT_LABEL,
+            ("card-output", "output", k::MONTHLY_OUTPUT_LABEL),
             sum.total_output_tokens,
+            sum,
+            cx,
         ),
         Stat::cost(sum, cx),
     ]

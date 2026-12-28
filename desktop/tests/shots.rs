@@ -38,6 +38,7 @@ use Do::*;
 struct Scene {
     name: &'static str,
     monthly: bool,
+    yearly: bool,
     dark: bool,
     agent: &'static str,
     language: &'static str,
@@ -49,6 +50,7 @@ const fn scene(name: &'static str, size: (f32, f32), steps: &'static [Do]) -> Sc
     Scene {
         name,
         monthly: true,
+        yearly: false,
         dark: true,
         agent: "all",
         language: "zh-TW",
@@ -126,6 +128,42 @@ fn days() -> Vec<Scene> {
             agent: "pi",
             ..day("day-no-data-dark", 900.0, &[Press("secondary-[")])
         },
+    ]
+}
+
+fn years() -> Vec<Scene> {
+    let year = |name, height, steps| Scene {
+        yearly: true,
+        ..scene(name, (1440.0, height), steps)
+    };
+    let light = |scene: Scene| Scene {
+        dark: false,
+        ..scene
+    };
+    const LONG: f32 = 3400.0;
+    // 游標座標和原版截圖時相同：七月、十二月與堆疊圖的七月。
+    const TIP: &[Do] = &[Hover(917.0, 1489.0)];
+    const LAST: &[Do] = &[Hover(1301.0, 1392.0)];
+    const STACKED: &[Do] = &[Hover(929.0, 1079.0)];
+    vec![
+        year("year-dark", LONG, &[]),
+        light(year("year-light", LONG, &[])),
+        year("year-tip-dark", LONG, TIP),
+        light(year("year-tip-light", LONG, TIP)),
+        year("year-tip-last-dark", LONG, LAST),
+        year("year-stack-tip-dark", LONG, STACKED),
+        light(year("year-stack-tip-light", LONG, STACKED)),
+        year("year-2025-dark", LONG, &[Press("secondary-[")]),
+        Scene {
+            agent: "claude",
+            ..year("year-claude-dark", LONG, &[])
+        },
+        year("year-page-dark", 900.0, &[]),
+        year(
+            "year-no-data-dark",
+            900.0,
+            &[Press("secondary-["), Press("secondary-[")],
+        ),
     ]
 }
 
@@ -215,6 +253,7 @@ fn custom(text: &str) -> Scene {
             None => match part {
                 "light" => made.dark = false,
                 "monthly" => made.monthly = true,
+                "yearly" => made.yearly = true,
                 "zh-TW" | "zh-CN" | "en" | "ja" | "ko" => made.language = leak(part),
                 _ if part.starts_with(|c: char| c.is_ascii_digit()) => made.size = numbers(part),
                 _ => made.agent = leak(part),
@@ -237,7 +276,8 @@ fn main() {
     });
     let custom = std::env::var("SCENE").ok().map(|text| custom(&text));
     let is_custom = custom.is_some();
-    let listed = scenes().into_iter().chain(days()).filter(|_| !is_custom);
+    let listed = scenes().into_iter().chain(days()).chain(years());
+    let listed = listed.filter(|_| !is_custom);
     for scene in custom.into_iter().chain(listed) {
         if !is_custom && !only.split(',').any(|part| scene.name.contains(part)) {
             continue;
@@ -250,6 +290,7 @@ fn main() {
         let settings = Settings {
             dark: scene.dark,
             monthly: scene.monthly,
+            yearly: scene.yearly,
             language: Some(scene.language.into()),
             agent: scene.agent.into(),
             ..Settings::default()

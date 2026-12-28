@@ -18,6 +18,8 @@ pub struct Settings {
     pub by_tokens: bool,
     /// 開啟時先看月報，否則是日報。
     pub monthly: bool,
+    /// 開啟時先看年報，優先於 `monthly`。
+    pub yearly: bool,
     /// 日報的圖表是會話趨勢，否則是 K 線。
     pub trend: bool,
     /// 每根 K 棒幾分鐘。
@@ -36,6 +38,7 @@ impl Default for Settings {
             agent: agents::ALL.into(),
             by_tokens: false,
             monthly: false,
+            yearly: false,
             trend: false,
             minutes: 60,
             live: false,

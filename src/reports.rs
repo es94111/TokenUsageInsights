@@ -144,6 +144,15 @@ fn by_day(period: String, entries: &[DatedUsageEntry]) -> Option<MonthlyDetailsR
     })
 }
 
+/// 有資料的年份，由新到舊。
+pub fn years(
+    conn: &Connection,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<String>, String> {
+    db::get_available_years(conn, assistant, scope)
+}
+
 pub fn yearly(
     conn: &Connection,
     year: &str,
