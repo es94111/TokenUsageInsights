@@ -70,7 +70,7 @@ impl Panel {
             .cut()
         });
         // 收合側欄後，標題要讓出展開按鈕的位置。
-        let hidden = self.settings.collapsed || is_narrow(window);
+        let hidden = self.collapsed || is_narrow(window);
         let shift = if hidden { 42.0 } else { 0.0 };
         div()
             .absolute()
@@ -167,8 +167,12 @@ fn square(
         .bg(mix(colors.surface_1, colors.surface_hover, hot.t))
         .active(|style| style.top(px(0.0)))
         .child(icon(glyph, 20.0, tint))
-        .children(hot.ring(8.0, cx))
-        .when(hot.t > 0.0, |button| button.child(tooltip(name, hot.t, cx)))
+        .children(hot.outer_ring(8.0, cx))
+        // 和原版一樣，用鍵盤移到按鈕時也要顯示。
+        .when(hot.t > 0.0 || hot.focused, |button| {
+            let shown = if hot.focused { 1.0 } else { hot.t };
+            button.child(tooltip(name, shown, cx))
+        })
 }
 
 /// 標題列按鈕的說明：下方 8，帶一個小三角形，由下往上移入 4。

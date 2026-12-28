@@ -4,7 +4,7 @@ use super::{
     Panel,
     cards::{card, heading, pill},
     notice::prose,
-    table::{self, Columns, Cost, cell_label, frame, head, head_label, text_width, widest},
+    table::{self, Columns, Cost, cell_label, frame, head_label, text_width, widest},
 };
 use crate::{
     agents,
@@ -81,7 +81,7 @@ impl Panel {
         const PAD: f32 = 8.0;
         let colors = palette(cx);
         let all = sum;
-        let numbers = |usage: &token_usage_insights::reporting::AgentBreakdown| {
+        let numbers = |usage: &AgentBreakdown| {
             [
                 format::number(usage.total_sessions as u64),
                 format::token(usage.total_input_tokens as f64),
@@ -100,13 +100,15 @@ impl Panel {
         let lines: Vec<_> = rows
             .iter()
             .map(|(id, usage)| {
-                let cost = Cost::new(usage.total_cost_usd, usage.unpriced_tokens, cx);
+                let (cost, estimated) = (usage.total_cost_usd, usage.estimated_cost_usd);
+                let cost = Cost::new(cost, estimated, usage.unpriced_tokens, cx);
                 (*id, *usage, numbers(usage), cost)
             })
             .collect();
-        // 標示放在右邊的空格，合計的金額才會和上面各列對齊。
-        let total_cost = Cost::new(all.total_cost_usd, all.unpriced_tokens, cx);
-        let (total_cost, total_note) = total_cost.split(cx);
+        // 標示放在右邊的空格，欄位才不會被撐寬。
+        let (cost, estimated) = (all.total_cost_usd, all.estimated_cost_usd);
+        let total_cost = Cost::new(cost, estimated, all.unpriced_tokens, cx);
+        let (total_cost, total_notes) = total_cost.split(cx);
         let keys = [
             k::COL_ASSISTANT,
             k::COL_SESSIONS_COUNT,
@@ -148,17 +150,19 @@ impl Panel {
                 .map(|(title, body)| text(title).max(*body) + PAD * 2.0)
                 .collect()
         };
-        // 一行放不下時，標題在括號或空白的地方折成兩行。
-        let full = need(&wide);
-        let folded = full.iter().sum::<f32>() > room.max(760.0) + 0.5;
+        // 一行放不下時，標題在括號或空白的地方折行。
         let narrowest = |text| {
-            let (first, second) = fold(text);
-            wide(first).max(second.map_or(0.0, wide))
+            let words = fold(text, |_| false).into_iter();
+            words.map(wide).fold(0.0, f32::max)
         };
-        let content = if folded { need(&narrowest) } else { full };
-        let inner: Vec<f32> = content.iter().map(|width| width - PAD * 2.0).collect();
-        let content_width = |ix: usize| inner[ix] + 0.5;
-        let columns = Columns::new(content, room, 760.0);
+        let columns = Columns::between(need(&narrowest), need(&wide), room, 760.0);
+        let titles: Vec<_> = (titles.iter().enumerate())
+            .map(|(ix, title)| {
+                let room = columns.width(ix) - PAD * 2.0 + 0.5;
+                fold(title, |text| wide(text) <= room)
+            })
+            .collect();
+        let tall = titles.iter().map(Vec::len).max().unwrap_or(1);
         let place = |ix: usize| {
             let cell = columns.cell(ix, PAD);
             if is_number(ix) {
@@ -167,19 +171,13 @@ impl Panel {
                 cell
             }
         };
-        let heads = titles.iter().enumerate().map(|(ix, title)| {
-            if !folded {
-                let title = head_label(title, colors.secondary);
+        let heads = titles.iter().enumerate().map(|(ix, lines)| {
+            if tall == 1 {
+                let title = head_label(lines[0], colors.secondary);
                 return place(ix).child(title).into_any_element();
             }
-            // 原本就放得下的標題不折。
-            let (first, second) = if wide(title) <= content_width(ix) {
-                (*title, None)
-            } else {
-                fold(title)
-            };
-            let lines = [Some(first), second].into_iter().flatten();
-            let lines = lines.map(|text| head_label(text, colors.secondary).height(14.4));
+            let lines = lines.iter();
+            let lines = lines.map(|text| head_label(text, colors.secondary).height(table::LINE));
             place(ix)
                 .items_end()
                 .pb(px(9.0))
@@ -190,12 +188,8 @@ impl Panel {
                 )
                 .into_any_element()
         });
-        let mut body = vec![if folded {
-            table::tall_head(heads, cx)
-        } else {
-            head(heads, cx)
-        }];
-        let top = table::TOP + if folded { table::EXTRA } else { 0.0 };
+        let mut body = vec![table::tall_head(tall, heads, cx)];
+        let top = table::top(tall);
         for (ix, (id, usage, numbers, cost)) in lines.iter().enumerate() {
             let id = SharedString::from((*id).clone());
             let hot = Hot::new(("share", ix), 160, window, cx);
@@ -204,6 +198,8 @@ impl Panel {
             let mut cells = vec![
                 place(0)
                     .gap(px(14.0))
+                    // 原版的標誌與名稱比數字高 2。
+                    .pb(px(4.0))
                     .child(framed_logo(&id, 18, cx))
                     .child(cell_label(
                         name.clone(),
@@ -221,7 +217,7 @@ impl Panel {
                 all.total_tokens as f64,
                 cx,
             )));
-            cells.push(place(7).child(cost.element(("share-cost", ix), cx)));
+            cells.push(place(7).child(cost.at_end(("share-cost", ix), cx)));
             cells.push(place(8).child(meter(&id, usage.total_cost_usd, all.total_cost_usd, cx)));
             body.push(
                 hot.bind(div())
@@ -265,8 +261,8 @@ impl Panel {
             place(ix + 1).child(cell_label(text.clone(), ui::BOLD, colors.text))
         }));
         cells.push(place(6));
-        cells.push(place(7).child(total_cost.element(("share-cost", lines.len()), cx)));
-        cells.push(place(8).children(total_note));
+        cells.push(place(7).child(total_cost.at_end(("share-cost", lines.len()), cx)));
+        cells.push(place(8).gap(px(4.0)).children(total_notes));
         body.push(
             div()
                 .flex()
@@ -291,13 +287,22 @@ impl Panel {
     }
 }
 
-/// 表頭折成兩行的位置：括號之前，沒有括號時是第一個空白。
-fn fold(text: &'static str) -> (&'static str, Option<&'static str>) {
-    let at = text.find(['(', '（']).filter(|&at| at > 0);
-    match at.or_else(|| text.find(' ')) {
-        Some(at) => (text[..at].trim_end(), Some(text[at..].trim_start())),
-        None => (text, None),
+/// 表頭折行，只能在空白或全形括號之前。每一行盡量放到 `fits` 不允許為止。
+fn fold(text: &'static str, fits: impl Fn(&'static str) -> bool) -> Vec<&'static str> {
+    let breaks = text.char_indices().skip(1);
+    let breaks = breaks.filter(|(_, c)| matches!(c, ' ' | '（'));
+    let mut lines = Vec::new();
+    let (mut start, mut end) = (0, 0);
+    for next in breaks.map(|(at, _)| at).chain([text.len()]) {
+        let line = text[start..end].trim();
+        if !line.is_empty() && !fits(text[start..next].trim()) {
+            lines.push(line);
+            start = end;
+        }
+        end = next;
     }
+    lines.push(text[start..].trim());
+    lines
 }
 
 /// 佔比條與圖例。費用都是 0 時改用 Token。

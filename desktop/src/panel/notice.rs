@@ -195,5 +195,5 @@ fn big_button(
         .bg(ground)
         .active(|style| style.top(px(0.0)))
         .child(label(name, 14.0, weight, tint))
-        .children(hot.ring(8.0, cx))
+        .children(hot.outer_ring(8.0, cx))
 }

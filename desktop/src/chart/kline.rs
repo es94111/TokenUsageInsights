@@ -454,7 +454,7 @@ impl Kline {
                 ui::REGULAR,
                 mix(colors.secondary, colors.accent, lit),
             ))
-            .when(able, |button| button.children(hot.ring(6.0, cx)))
+            .when(able, |button| button.children(hot.outer_ring(6.0, cx)))
     }
 }
 

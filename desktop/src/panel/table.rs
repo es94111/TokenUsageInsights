@@ -5,7 +5,7 @@ use crate::{
     calc::format,
     i18n::{Key, k, m, t},
     theme::{color, mix, palette},
-    ui::{self, Hot, Label, icon, label, mono},
+    ui::{self, Hot, Label, icon, label, mono, slot},
 };
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, Hsla, InteractiveElement as _, IntoElement,
@@ -19,6 +19,8 @@ pub const ARROW: f32 = HEAD_SIZE * 0.6 + 0.4608 + 4.0 + 16.0;
 /// 原版表頭的高度，資料列從這裡開始算。
 pub const TOP: f32 = 32.891;
 const HEAD: f32 = 33.0;
+/// 表頭每多一行文字增加的高度。
+pub const LINE: f32 = 14.4;
 /// 表頭與內文的字級。
 pub const HEAD_SIZE: f32 = 11.52;
 pub const SIZE: f32 = 13.12;
@@ -40,10 +42,26 @@ impl Columns {
         }
     }
 
+    /// 每欄有最窄（文字折行）與最寬的寬度。放不下最寬的時候，依兩者的差距分配。
+    pub fn between(narrow: Vec<f32>, wide: Vec<f32>, room: f32, least: f32) -> Self {
+        let total = room.max(least);
+        let (short, long) = (narrow.iter().sum::<f32>(), wide.iter().sum::<f32>());
+        if long <= total + 0.5 {
+            return Self::new(wide, room, least);
+        }
+        let part = ((total - short) / (long - short)).max(0.0);
+        let widths = narrow.iter().zip(&wide);
+        Self::fixed(widths.map(|(a, b)| a + (b - a) * part).collect())
+    }
+
     /// 每一欄的寬度已經決定，放不下就捲動。
     pub fn fixed(widths: Vec<f32>) -> Self {
         let total = widths.iter().sum();
         Self { widths, total }
+    }
+
+    pub fn width(&self, ix: usize) -> f32 {
+        self.widths[ix]
     }
 
     /// 一格。最後一欄吃下對齊像素時剩下的零頭。
@@ -87,13 +105,18 @@ pub fn cell_label(
     mono(text, SIZE, weight, color)
 }
 
-/// 表頭折成兩行時的高度，以及比平常多出來的部分。
-const TALL: f32 = 47.0;
-pub const EXTRA: f32 = TALL - HEAD;
+/// 表頭有 `lines` 行文字時的高度。
+pub fn top(lines: usize) -> f32 {
+    TOP + LINE * lines.saturating_sub(1) as f32
+}
 
 /// 文字可以折行的表頭。
-pub fn tall_head(cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
-    head_of(TALL, cells, cx)
+pub fn tall_head(
+    lines: usize,
+    cells: impl IntoIterator<Item = AnyElement>,
+    cx: &App,
+) -> AnyElement {
+    head_of(slot(0.0, top(lines), 0), cells, cx)
 }
 
 pub fn head(cells: impl IntoIterator<Item = AnyElement>, cx: &App) -> AnyElement {
@@ -250,25 +273,56 @@ pub fn cost_text(cost: f64, unpriced: u64, cx: &App) -> (String, Option<String>)
     }
 }
 
+/// 費用卡與說明裡的「推估 $1.23」。
+pub fn estimated(cost: f64, cx: &App) -> String {
+    let cost = match cost {
+        // 不到一分錢時顯示更多位數，否則看起來像沒有費用。
+        cost if cost < 0.01 => format::chart_cost(cost),
+        cost => format::cost(cost),
+    };
+    m::estimated_note(crate::i18n::lang(cx), cost)
+}
+
 pub struct Cost {
     text: String,
+    /// 跟在金額後面的「推估」或「含推估」。
+    guess: Option<&'static str>,
     note: Option<String>,
     /// 完全沒有價格，`text` 是「未計價」。
     missing: bool,
-    /// 沒有價格的用量。
+    /// 沒有價格的用量，以及只能推估的金額。
     hint: Option<SharedString>,
     color: Hsla,
 }
 
 impl Cost {
-    pub fn new(cost: f64, unpriced: u64, cx: &App) -> Self {
+    pub fn new(cost: f64, estimate: f64, unpriced: u64, cx: &App) -> Self {
         let (text, note) = cost_text(cost, unpriced, cx);
-        let hint = (unpriced > 0).then(|| {
-            let tokens = format::token(unpriced as f64);
-            m::unpriced_hint(crate::i18n::lang(cx), tokens).into()
+        // 加總會有極小的誤差，差不到 0.01% 就視為全部。
+        let guess = (estimate > 0.0).then(|| {
+            let all = estimate >= cost * 0.9999;
+            t(
+                if all {
+                    k::ESTIMATED_ALL
+                } else {
+                    k::ESTIMATED_SOME
+                },
+                cx,
+            )
         });
+        let mut hints = Vec::new();
+        if unpriced > 0 {
+            let tokens = format::token(unpriced as f64);
+            hints.push(m::unpriced_hint(crate::i18n::lang(cx), tokens));
+        }
+        if guess.is_some() {
+            hints.push(estimated(estimate, cx));
+            hints.push(t(k::COST_NOTE_HINT, cx).into());
+        }
+        let hint = (!hints.is_empty()).then(|| hints.join("\n").into());
         Self {
             text,
+            guess,
             missing: note.is_none() && unpriced > 0,
             note,
             hint,
@@ -283,45 +337,64 @@ impl Cost {
 
     /// 給螢幕報讀軟體的文字，和畫面相同。
     pub fn spoken(&self) -> String {
-        match &self.note {
-            Some(note) => format!("{} {note}", self.text),
-            None => self.text.clone(),
+        let mut spoken = self.text.clone();
+        for note in self.guess.into_iter().chain(self.note.as_deref()) {
+            spoken.push(' ');
+            spoken.push_str(note);
         }
+        spoken
     }
 
     pub fn width(&self, window: &gpui_kit::Window, cx: &App) -> f32 {
-        let (text, note) = self.labels(cx);
-        text.width(window, cx) + note.map_or(0.0, |note| note.width(window, cx) + 6.0)
+        let (text, notes) = self.labels(cx);
+        let gaps = 4.0 * notes.len().saturating_sub(1) as f32;
+        let notes: f32 = notes.iter().map(|note| note.width(window, cx)).sum();
+        text.width(window, cx).max(notes + gaps)
     }
 
-    /// 把「+未計價」拆出來放在別的地方。
-    pub fn split(mut self, cx: &App) -> (Self, Option<Label>) {
-        let (_, note) = self.labels(cx);
-        self.note = None;
-        (self, note)
+    /// 把標示拆出來放在別的地方。
+    pub fn split(mut self, cx: &App) -> (Self, Vec<Label>) {
+        let (_, notes) = self.labels(cx);
+        (self.guess, self.note) = (None, None);
+        (self, notes)
     }
 
-    fn labels(&self, cx: &App) -> (Label, Option<Label>) {
-        let gold = palette(cx).gold;
-        let note = self.note.clone();
+    fn labels(&self, cx: &App) -> (Label, Vec<Label>) {
+        let colors = palette(cx);
+        let small = |text: String, tint| mono(text, 10.0, ui::SEMIBOLD, tint).height(12.0);
+        let guess = self.guess.map(|text| small(text.into(), colors.muted));
+        let note = self.note.clone().map(|text| small(text, colors.gold));
+        let tint = if self.missing {
+            colors.gold
+        } else {
+            self.color
+        };
         (
-            cell_label(
-                self.text.clone(),
-                ui::BOLD,
-                if self.missing { gold } else { self.color },
-            ),
-            note.map(|note| mono(note, 11.52, ui::SEMIBOLD, gold)),
+            cell_label(self.text.clone(), ui::BOLD, tint),
+            guess.into_iter().chain(note).collect(),
         )
     }
 
+    /// 標示放在金額下方，金額才能上下對齊。
     pub fn element(&self, id: (&'static str, usize), cx: &App) -> impl IntoElement + use<> {
-        let (text, note) = self.labels(cx);
-        ui::row()
+        self.aligned(id, false, cx)
+    }
+
+    /// 金額靠右的表格。
+    pub fn at_end(&self, id: (&'static str, usize), cx: &App) -> impl IntoElement + use<> {
+        self.aligned(id, true, cx)
+    }
+
+    fn aligned(&self, id: (&'static str, usize), end: bool, cx: &App) -> impl IntoElement + use<> {
+        let (text, notes) = self.labels(cx);
+        let notes = (!notes.is_empty()).then(|| ui::row().gap(px(4.0)).children(notes));
+        ui::column()
             .id(id)
-            .gap(px(6.0))
+            .flex_none()
+            .when(end, |cost| cost.items_end())
             .when_some(self.hint.clone(), |cost, hint| cost.tooltip(ui::hint(hint)))
             .child(text)
-            .children(note)
+            .children(notes)
     }
 }
 
@@ -383,5 +456,22 @@ mod tests {
         }
         assert!((columns.widths[6] - 242.656).abs() < 0.1);
         assert_eq!(Columns::new(content, 700.0, 940.0).total, 940.0);
+    }
+
+    /// 原版韓文分佈表量到的欄寬：900 寬時折行，並把剩下的空間分給折行的欄。
+    #[test]
+    fn folded_columns_share_what_is_left() {
+        let narrow = vec![166.1, 67.6, 63.2, 63.2, 63.2, 63.2, 120.0, 63.2, 120.0];
+        let mut wide = narrow.clone();
+        (wide[1], wide[7]) = (85.4, 109.3);
+        let columns = Columns::between(narrow.clone(), wide.clone(), 800.0, 760.0);
+        assert!((columns.total - 800.0).abs() < 0.1);
+        for (ours, theirs) in [(1, 70.4), (7, 70.5)] {
+            let ours = columns.widths[ours];
+            assert!((ours - theirs).abs() < 0.3, "{ours} {theirs}");
+        }
+        // 連最窄的寬度都放不下時就捲動。
+        let columns = Columns::between(narrow, wide, 684.0, 760.0);
+        assert!((columns.total - 789.7).abs() < 0.1);
     }
 }

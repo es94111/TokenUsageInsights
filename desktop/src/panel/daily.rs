@@ -583,7 +583,7 @@ impl Panel {
             .bg(colors.surface_2)
             .child(option(k::CHART_MODE_TREND, slide))
             .child(option(k::CHART_MODE_KLINE, 1.0 - slide))
-            .children(hot.ring(8.0, cx))
+            .children(hot.outer_ring(8.0, cx))
     }
 
     /// 整天的摘要，平移圖表不會改變它。
@@ -725,7 +725,7 @@ impl Panel {
                 .border_color(edge)
                 .bg(ground)
                 .child(mono(name, 11.52, ui::SEMIBOLD, tint).natural())
-                .children(hot.ring(6.0, cx))
+                .children(hot.outer_ring(6.0, cx))
         });
         div()
             .flex()

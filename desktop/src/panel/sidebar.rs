@@ -171,7 +171,7 @@ impl Panel {
                 14.0,
                 mix(colors.secondary, colors.accent, hot.t),
             ))
-            .children(hot.ring(16.0, cx));
+            .children(hot.outer_ring(16.0, cx));
         let sheet = div()
             .absolute()
             .top_0()
@@ -201,7 +201,7 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = palette(cx);
-        let collapsed = self.settings.collapsed || narrow;
+        let collapsed = self.collapsed || narrow;
         let goal = if collapsed { 1.0 } else { 0.0 };
         let ease = gpui_kit::base::Transition::new(std::time::Duration::from_millis(300));
         let turn = gpui_kit::base::transition("toggle-turn", goal, ease, window, cx);
@@ -271,7 +271,7 @@ impl Panel {
                 ui::BOLD,
                 mix(colors.secondary, colors.text, lit),
             ))
-            .children(hot.ring(6.0, cx));
+            .children(hot.outer_ring(6.0, cx));
         let everything = lifted(all, colors.dark).child(everything);
         let ids: Vec<_> = agents::ids().collect();
         let rows: Vec<_> = ids
@@ -481,11 +481,9 @@ impl Panel {
                 );
                 let share = usage.total_tokens as f32 / total.max(1) as f32;
                 let sessions = m::device_sessions(i18n::lang(cx), usage.total_sessions as u64);
-                let cost = match super::table::cost_text(usage.cost_usd, usage.unpriced_tokens, cx)
-                {
-                    (cost, Some(note)) => format!("{cost} {note}"),
-                    (cost, None) => cost,
-                };
+                let (cost, estimated) = (usage.cost_usd, usage.estimated_cost_usd);
+                let cost = super::table::Cost::new(cost, estimated, usage.unpriced_tokens, cx);
+                let cost = cost.spoken();
                 let tokens = format::token(usage.total_tokens as f64);
                 let stale = known
                     .and_then(|device| device.published_at.as_deref())
@@ -551,6 +549,8 @@ impl Panel {
             let shown = match self.wanted.period.text() {
                 Some(period) => period.into(),
                 None if self.is_loading() => t(k::LOADING, cx).into(),
+                // 讀取失敗不等於沒有資料。
+                None if self.error.is_some() => "-".into(),
                 None => t(nothing, cx).into(),
             };
             let open = cx.listener(|this, _, window, cx| this.open(Which::Period, window, cx));
@@ -584,7 +584,7 @@ impl Panel {
                 .border_color(mix(accent, colors.accent, lit))
                 .bg(mix(ground, raised, lit))
                 .active(|style| style.top(px(0.0)))
-                .children(hot.ring(8.0, cx));
+                .children(hot.outer_ring(8.0, cx));
             (face, tint)
         };
         let names = if daily {
@@ -637,7 +637,7 @@ impl Panel {
             } else {
                 glyph
             })
-            .children(hot.ring(8.0, cx));
+            .children(hot.outer_ring(8.0, cx));
         ui::column()
             .gap(px(if daily { 9.0 } else { 12.0 }))
             .child(title(name, cx))
@@ -713,7 +713,7 @@ impl Panel {
                 field.child(icon("calendar", 14.0, tint))
             })
             .child(ui::remember(self.boxes[Which::Date as usize].clone()))
-            .children(hot.ring(8.0, cx))
+            .children(hot.outer_ring(8.0, cx))
     }
 }
 
@@ -773,7 +773,7 @@ fn select(
                     .border_color(colors.border_focus),
             )
         })
-        .children(hot.ring(8.0, cx))
+        .children(hot.outer_ring(8.0, cx))
 }
 
 const _: () = assert!(INNER + 32.0 + GUTTER + 1.0 == SIDEBAR);

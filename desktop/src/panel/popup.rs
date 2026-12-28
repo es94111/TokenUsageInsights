@@ -588,7 +588,7 @@ impl Panel {
                     .child(label(shown, 12.48, ui::MEDIUM, colors.text))
                     .child(icon("chevron-down", 12.0, colors.text))
                     .child(ui::remember(place))
-                    .children(hot.ring(10.0, cx)),
+                    .children(hot.outer_ring(10.0, cx)),
             )
     }
 }

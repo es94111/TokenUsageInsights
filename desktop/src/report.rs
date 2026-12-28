@@ -96,6 +96,8 @@ pub struct Part<'a> {
     pub reasoning: u64,
     pub sessions: usize,
     pub cost: f64,
+    /// `cost` 之中只能推估的部分。
+    pub estimated: f64,
     pub unpriced: u64,
     pub agents: &'a BTreeMap<String, AgentPeriodUsage>,
 }
@@ -111,6 +113,7 @@ impl<'a> From<&'a MonthlyDailyBreakdown> for Part<'a> {
             reasoning: day.total_reasoning_tokens,
             sessions: day.sessions_count,
             cost: day.cost_usd,
+            estimated: day.estimated_cost_usd,
             unpriced: day.unpriced_tokens,
             agents: &day.agents,
         }
@@ -128,6 +131,7 @@ impl<'a> From<&'a YearlyMonthlyBreakdown> for Part<'a> {
             reasoning: month.total_reasoning_tokens,
             sessions: month.sessions_count,
             cost: month.cost_usd,
+            estimated: month.estimated_cost_usd,
             unpriced: month.unpriced_tokens,
             agents: &month.agents,
         }

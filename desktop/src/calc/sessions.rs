@@ -224,6 +224,7 @@ pub fn agents<'a>(
         agent.total_cache_read_tokens += session.total_cache_read_tokens;
         agent.total_reasoning_tokens += session.total_reasoning_tokens;
         agent.total_cost_usd += session.cost_usd;
+        agent.estimated_cost_usd += session.estimated_cost_usd;
         agent.unpriced_tokens += session.unpriced_tokens;
     }
     agents

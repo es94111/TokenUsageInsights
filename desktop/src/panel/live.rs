@@ -152,7 +152,7 @@ impl Panel {
                     .rounded_full()
                     .bg(knob),
             )
-            .children(hot.ring(11.0, cx));
+            .children(hot.outer_ring(11.0, cx));
         // 外圍 3 寬的光暈。圓形的陰影會被畫成方形，所以疊兩個圓。
         let dot = div()
             .relative()
@@ -225,7 +225,7 @@ impl Panel {
             .child(label(shown, 11.0, ui::REGULAR, colors.text))
             .child(icon("chevron-down", 11.0, colors.text))
             .child(ui::remember(self.boxes[Which::Every as usize].clone()))
-            .children(hot.ring(8.0, cx));
+            .children(hot.outer_ring(8.0, cx));
         ui::column()
             .pt(px(8.0))
             .gap(px(8.0))

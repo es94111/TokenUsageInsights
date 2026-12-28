@@ -589,7 +589,7 @@ async fn a_narrow_window_puts_the_sidebar_over_the_page(cx: &mut TestAppContext)
     test.cx.executor().advance_clock(Duration::from_millis(400));
     assert!(test.label("agent-all").is_none());
     // 寬視窗的設定不受影響。
-    assert!(!database.store().load().collapsed);
+    assert_ne!(database.store().load().collapsed, Some(true));
 }
 
 #[gpui_kit::test]

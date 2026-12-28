@@ -187,7 +187,12 @@ impl Panel {
                         let cached = format::token(cached as f64);
                         format!("{}{cached}", t(k::CACHE_PREFIX, cx))
                     }),
-                    Cost::new(model.cost_usd, model.unpriced_tokens, cx),
+                    Cost::new(
+                        model.cost_usd,
+                        model.estimated_cost_usd,
+                        model.unpriced_tokens,
+                        cx,
+                    ),
                 )
             })
             .collect();
@@ -376,7 +381,7 @@ impl Panel {
                         ui::BOLD,
                         mix(colors.text, colors.accent, hot.t),
                     ))
-                    .children(hot.ring(6.0, cx));
+                    .children(hot.outer_ring(6.0, cx));
                 ui::row()
                     .h(px(64.0))
                     .justify_center()

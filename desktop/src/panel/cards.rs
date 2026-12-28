@@ -88,12 +88,7 @@ impl Stat {
             stat = stat.note(m::unpriced_note(language, tokens));
         }
         if sum.estimated_cost_usd > 0.0 {
-            let cost = match sum.estimated_cost_usd {
-                // 不到一分錢時顯示更多位數，否則看起來像沒有費用。
-                cost if cost < 0.01 => format::chart_cost(cost),
-                cost => format::cost(cost),
-            };
-            stat = stat.note(m::estimated_note(language, cost));
+            stat = stat.note(super::table::estimated(sum.estimated_cost_usd, cx));
         }
         if !stat.notes.is_empty() {
             stat = stat.hint(t(k::COST_NOTE_HINT, cx).into());

@@ -343,7 +343,10 @@ impl Painting {
             };
             Fonts { value, date }
         };
-        let highest = self.data.series[LINE].iter().copied().max();
+        // 會話圖的上限是另外指定的，隱藏折線也不會變；其他兩張圖只看畫出來的資料。
+        let hidden = self.hidden[LINE] && !self.kind.is_sessions();
+        let line = self.data.series[LINE].iter().copied();
+        let highest = line.max().filter(|_| !hidden);
         let right = |height: f32| {
             let most = room.height - room.top;
             let scale = self.kind.counts(highest.unwrap_or(0), height, most);

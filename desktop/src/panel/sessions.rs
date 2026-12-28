@@ -31,9 +31,10 @@ use gpui_kit::{
 use token_usage_insights::handlers::{SessionSummary, UsageDetailsResponse};
 
 const PAD: f32 = 10.0;
-/// 名稱欄與 Model 欄扣掉內距的寬度。
-const NAME: f32 = 190.0;
-const MODEL: f32 = 170.0;
+/// 名稱最寬多少。
+const NAME: f32 = 250.0;
+/// 視窗夠寬時，這兩欄最先變寬，但不會超過這裡的寬度。
+const MOST: [(By, f32); 2] = [(By::Model, 210.0), (By::Cwd, 300.0)];
 /// 畫面上下各多畫這麼多，捲動時才不會看到空白。
 const EXTRA: f32 = 400.0;
 
@@ -53,6 +54,38 @@ const HEADS: [(By, Key, f32); 13] = [
     (By::Time, k::COL_TIME, 0.0),
     (By::Cwd, k::COL_PROJECT_CWD, 240.0),
 ];
+
+/// 名稱欄與 Model 欄扣掉內距的寬度。
+#[derive(Clone, Copy)]
+struct Rooms {
+    name: f32,
+    model: f32,
+}
+
+/// 把多出來的空間分給各欄，規則是量原版得到的：先讓 [`MOST`] 的兩欄變寬，之後依比例
+/// 分給其他欄。
+fn spread(widths: &mut [f32], heads: &[(By, Key, f32)], room: f32) {
+    let spare = (room - widths.iter().sum::<f32>()).max(0.0);
+    let most = |by: By| MOST.into_iter().find(|(limited, _)| *limited == by);
+    let wants: Vec<f32> = (heads.iter().zip(widths.iter()))
+        .map(|((by, ..), width)| most(*by).map_or(0.0, |(_, most)| (most - width).max(0.0)))
+        .collect();
+    let wanted = wants.iter().sum::<f32>();
+    let given = spare.min(wanted);
+    if wanted > 0.0 {
+        for (width, want) in widths.iter_mut().zip(wants) {
+            *width += want * given / wanted;
+        }
+    }
+    let is_open = |(by, ..): &(By, Key, f32)| most(*by).is_none();
+    let open = heads.iter().zip(widths.iter());
+    let sum: f32 = open.filter(|(head, _)| is_open(head)).map(|(_, w)| w).sum();
+    for (head, width) in heads.iter().zip(widths) {
+        if is_open(head) {
+            *width *= 1.0 + (spare - given) / sum;
+        }
+    }
+}
 
 /// 名稱欄或 Model 欄裡的徽章。
 struct Chip {
@@ -97,7 +130,14 @@ fn stack(lines: Vec<Vec<Chip>>, gap: f32) -> Div {
 }
 
 /// 子代理的小徽章：文字、底與框的顏色。
-fn small(text: String, dark: u32, light: u32, colors: &Palette, window: &Window, cx: &App) -> Chip {
+fn small(
+    text: String,
+    (dark, light): (u32, u32),
+    room: f32,
+    colors: &Palette,
+    window: &Window,
+    cx: &App,
+) -> Chip {
     let hex = if colors.dark { dark } else { light };
     let (ground, edge) = if colors.dark {
         (0.1, 0.25)
@@ -115,7 +155,7 @@ fn small(text: String, dark: u32, light: u32, colors: &Palette, window: &Window,
     let element = ui::row()
         .h(px(16.0))
         .flex_none()
-        .max_w(px(NAME))
+        .max_w(px(room))
         .px(px(5.0))
         .rounded(px(8.0))
         .border_1()
@@ -124,7 +164,7 @@ fn small(text: String, dark: u32, light: u32, colors: &Palette, window: &Window,
         .child(text.cut());
     // 下方 3 的外距也算進高度。
     Chip {
-        width: width.min(NAME),
+        width: width.min(room),
         height: 19.0,
         element: div().h(px(19.0)).child(element),
     }
@@ -267,7 +307,7 @@ impl Panel {
             .child(mono(shown, 12.48, ui::MEDIUM, colors.text).natural().cut())
             .child(icon("chevron-down", 12.0, colors.text))
             .child(ui::remember(self.boxes[Which::Folder as usize].clone()))
-            .children(hot.ring(8.0, cx));
+            .children(hot.outer_ring(8.0, cx));
         let caption = label(
             t(k::SESSION_CWD_FILTER_LABEL, cx),
             11.52,
@@ -370,13 +410,19 @@ impl Panel {
     }
 
     /// 名稱欄的徽章。
-    fn name_chips(&self, session: &SessionSummary, window: &Window, cx: &App) -> Vec<Chip> {
+    fn name_chips(
+        &self,
+        session: &SessionSummary,
+        room: f32,
+        window: &Window,
+        cx: &App,
+    ) -> Vec<Chip> {
         let colors = palette(cx);
         let mut chips = Vec::new();
         let nested = is_child(session);
         if nested {
             let name = t(k::SUBAGENT_LABEL, cx).to_string();
-            chips.push(small(name, 0xa78bfa, 0x7c3aed, &colors, window, cx));
+            chips.push(small(name, (0xa78bfa, 0x7c3aed), room, &colors, window, cx));
         }
         if session.assistant_type != "cursor"
             && let Some(source) = source_badge(&session.source_kind, &session.assistant_type, cx)
@@ -390,23 +436,23 @@ impl Panel {
             let nickname = session.agent_nickname.as_deref().unwrap_or_default().trim();
             if !nickname.is_empty() {
                 let name = ui::one_line(nickname);
-                chips.push(small(name, 0x2dd4bf, 0x0d9488, &colors, window, cx));
+                chips.push(small(name, (0x2dd4bf, 0x0d9488), room, &colors, window, cx));
             }
             if let Some(role) = role(session) {
-                chips.push(small(role, 0xf43f5e, 0xe11d48, &colors, window, cx));
+                chips.push(small(role, (0xf43f5e, 0xe11d48), room, &colors, window, cx));
             }
         }
         chips
     }
 
-    fn model_chips(&self, session: &SessionSummary, cx: &App) -> Vec<Chip> {
+    fn model_chips(&self, session: &SessionSummary, room: f32, cx: &App) -> Vec<Chip> {
         let colors = palette(cx);
         let model = ui::one_line(&session.model);
         let mut chips = vec![Chip {
-            width: badge_width(&model).min(MODEL),
+            width: badge_width(&model).min(room),
             height: 23.75,
             element: tinted(color(0x9b51e0, 0.1), color(0x9b51e0, 0.2))
-                .max_w(px(MODEL))
+                .max_w(px(room))
                 .child(mono(model, 11.0, ui::MEDIUM, colors.badge_text).cut()),
         }];
         if session.assistant_type == "cursor"
@@ -439,17 +485,26 @@ impl Panel {
         chips
     }
 
-    fn row_height(&self, session: &SessionSummary, row: &Row, window: &Window, cx: &App) -> f32 {
+    fn row_height(
+        &self,
+        session: &SessionSummary,
+        row: &Row,
+        rooms: Rooms,
+        window: &Window,
+        cx: &App,
+    ) -> f32 {
         let nested = is_child(session);
         let (gap, room) = if nested {
-            (4.0, NAME - row.depth as f32 * 16.0)
+            (4.0, rooms.name - row.depth as f32 * 16.0)
         } else {
-            (0.0, NAME)
+            (0.0, rooms.name)
         };
-        let (_, chips) = wrap(self.name_chips(session, window, cx), room, gap);
+        let chips = self.name_chips(session, rooms.name, window, cx);
+        let (_, chips) = wrap(chips, room, gap);
         // 名稱 16.4、編號 13.75 加上方 2；子代理的徽章列下方還有 3。
         let name = 16.406 + 15.75 + chips + if nested { 3.0 } else { 0.0 };
-        let (_, model) = wrap(self.model_chips(session, cx), MODEL, 6.0);
+        let model = self.model_chips(session, rooms.model, cx);
+        let (_, model) = wrap(model, rooms.model, 6.0);
         name.max(model).max(24.0) + 19.0
     }
 
@@ -470,7 +525,8 @@ impl Panel {
         let costs: Vec<_> = (rows.iter())
             .map(|row| {
                 let session = &report.sessions[row.ix];
-                Cost::new(session.cost_usd, session.unpriced_tokens, cx).color(colors.accent)
+                let (cost, estimated) = (session.cost_usd, session.estimated_cost_usd);
+                Cost::new(cost, estimated, session.unpriced_tokens, cx).color(colors.accent)
             })
             .collect();
         let widths = heads.iter().map(|(by, name, least)| {
@@ -499,11 +555,7 @@ impl Panel {
             ((title + table::ARROW).max(body) + PAD * 2.0).max(least)
         });
         let mut widths: Vec<f32> = widths.collect();
-        let spare = room - widths.iter().sum::<f32>();
-        // 視窗很寬時，剩下的空間給最後的路徑欄。
-        if let Some(last) = widths.last_mut() {
-            *last += spare.max(0.0);
-        }
+        spread(&mut widths, &heads, room);
         let columns = Columns::fixed(widths);
         let sort = self.day.sort;
         let titles: Vec<_> = (heads.iter().enumerate())
@@ -571,11 +623,16 @@ impl Panel {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let rows = &self.day.shown.rows;
+        let model = heads.iter().position(|(by, ..)| *by == By::Model);
+        let rooms = Rooms {
+            name: (columns.width(0) - PAD * 2.0).min(NAME),
+            model: model.map_or(0.0, |ix| columns.width(ix) - PAD * 2.0),
+        };
         let mut tops = Vec::with_capacity(rows.len() + 1);
         let mut sum = 0.0;
         tops.push(0.0);
         for row in rows {
-            sum += self.row_height(&report.sessions[row.ix], row, window, cx);
+            sum += self.row_height(&report.sessions[row.ix], row, rooms, window, cx);
             // 版面只能對齊到半個像素，先取好才不會越差越多。
             tops.push((sum * 2.0_f32).round() / 2.0);
         }
@@ -618,6 +675,7 @@ impl Panel {
             let lit = root == Some(rows[ix].root);
             let place = Place {
                 ix,
+                rooms,
                 height,
                 lit,
                 last: ix + 1 == rows.len(),
@@ -660,10 +718,11 @@ impl Panel {
                 let cell = columns.cell(at, PAD);
                 let text = |tint| cell_label(value(*by, session), ui::MEDIUM, tint);
                 match by {
-                    By::Name => cell.child(self.session_name(session, row, ix, window, cx)),
+                    By::Name => cell.child(self.session_name(session, row, place, window, cx)),
                     By::Agent => cell.child(agent_badge(&session.assistant_type, cx)),
                     By::Model => {
-                        let (lines, _) = wrap(self.model_chips(session, cx), MODEL, 6.0);
+                        let room = place.rooms.model;
+                        let (lines, _) = wrap(self.model_chips(session, room, cx), room, 6.0);
                         cell.child(stack(lines, 6.0))
                     }
                     By::Turns => cell.child(badge(session.max_turn_no.to_string(), false, cx)),
@@ -745,7 +804,7 @@ impl Panel {
         &self,
         session: &SessionSummary,
         row: &Row,
-        ix: usize,
+        Place { ix, rooms, .. }: Place,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -753,7 +812,8 @@ impl Panel {
         let nested = is_child(session);
         let indent = if nested { row.depth as f32 * 16.0 } else { 0.0 };
         let gap = if nested { 4.0 } else { 0.0 };
-        let (lines, _) = wrap(self.name_chips(session, window, cx), NAME - indent, gap);
+        let chips = self.name_chips(session, rooms.name, window, cx);
+        let (lines, _) = wrap(chips, rooms.name - indent, gap);
         let hot = Hot::new(("session-name", ix), 0, window, cx);
         let text = title(session);
         let full = SharedString::from(text.clone());
@@ -801,7 +861,7 @@ impl Panel {
         });
         let column = ui::column()
             .relative()
-            .w(px(NAME))
+            .w(px(rooms.name))
             .pl(px(indent))
             .children(connector);
         if nested {
@@ -833,6 +893,7 @@ impl Panel {
 
 #[derive(Clone, Copy)]
 struct Place {
+    rooms: Rooms,
     ix: usize,
     height: f32,
     lit: bool,

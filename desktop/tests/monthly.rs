@@ -267,7 +267,7 @@ async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
     press(window, "enter", cx);
     assert!(!store().load().dark);
     press(window, "secondary-b", cx);
-    assert!(store().load().collapsed);
+    assert_eq!(store().load().collapsed, Some(true));
 }
 
 /// 兩個視窗都用鍵盤操作過時，曾經互相蓋掉對方的焦點，永遠重畫不完。

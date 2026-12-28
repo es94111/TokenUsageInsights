@@ -76,6 +76,15 @@ fn margin(window: &Window) -> f32 {
 }
 
 /// 這麼窄時側欄平常收起，打開時蓋在內容上面。
+/// 後端的錯誤是「中文說明: 原因」。畫面已經用目前的語言說明是什麼失敗，其他語言只留原因。
+fn reason(error: &str, language: i18n::Lang) -> &str {
+    let chinese = matches!(language, i18n::Lang::ZhTw | i18n::Lang::ZhCn);
+    match error.split_once(": ") {
+        Some((head, reason)) if !chinese && !head.is_ascii() => reason,
+        _ => error,
+    }
+}
+
 fn is_narrow(window: &Window) -> bool {
     f32::from(window.viewport_size().width) <= 992.0
 }
@@ -121,6 +130,8 @@ pub struct Panel {
     year: Option<String>,
     /// 視窗很窄時，側欄有沒有打開。
     drawer: bool,
+    /// 側欄是否收合。
+    collapsed: bool,
     stacked: Option<Entity<Stacked>>,
     /// 月報的每日趨勢與年報的每月趨勢。
     trend: Entity<Trend>,
@@ -170,6 +181,9 @@ impl Panel {
         };
         let day = daily::Day::new(&lane, &settings, window, cx);
         let live = settings.live && period.is_day();
+        // 還沒有自己收合過時，視窗較窄就先收起來。
+        let width = f32::from(window.viewport_size().width);
+        let collapsed = settings.collapsed.unwrap_or(width <= 1024.0);
         let mut this = Self {
             lane,
             load,
@@ -188,6 +202,7 @@ impl Panel {
             month: None,
             year: None,
             drawer: false,
+            collapsed,
             stacked: None,
             trend: cx.new(|cx| Trend::new(trend::Kind::Days, open.clone(), cx)),
             months: cx.new(|cx| Trend::new(trend::Kind::Months, open, cx)),
@@ -342,6 +357,7 @@ impl Panel {
                 self.refresh_sessions(same, cx);
             }
             Err(error) => {
+                let error = reason(&error, i18n::lang(cx)).to_string();
                 self.live.finished(false);
                 self.asked = false;
                 match &self.page {
@@ -409,7 +425,9 @@ impl Panel {
         if is_narrow(window) {
             self.drawer = !self.drawer;
         } else {
-            self.save(|settings| settings.collapsed = !settings.collapsed);
+            self.collapsed = !self.collapsed;
+            let collapsed = Some(self.collapsed);
+            self.save(|settings| settings.collapsed = collapsed);
         }
         cx.notify();
     }
@@ -785,7 +803,7 @@ impl Render for Panel {
         let colors = palette(cx);
         let narrow = is_narrow(window);
         self.drawer &= narrow;
-        let goal = if self.settings.collapsed || narrow {
+        let goal = if self.collapsed || narrow {
             0.0
         } else {
             SIDEBAR
@@ -912,5 +930,19 @@ impl Render for Panel {
                 )
             })
             .child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use i18n::Lang;
+
+    #[test]
+    fn errors_keep_only_the_reason_in_other_languages() {
+        let error = "讀取電腦清單失敗: file is not a database";
+        assert_eq!(reason(error, Lang::En), "file is not a database");
+        assert_eq!(reason(error, Lang::ZhTw), error);
+        assert_eq!(reason("disk I/O error: 5", Lang::En), "disk I/O error: 5");
     }
 }

@@ -34,6 +34,17 @@ fn nice(range: f64) -> f64 {
     step * power
 }
 
+/// 第 `n` 個刻度。直接相乘會得到 0.30000000000000004 這種數字。
+fn tick(n: f64, step: f64) -> f64 {
+    let factor = 10f64.powf((-step.log10().floor()).max(0.0));
+    let exact = n * step;
+    if factor > 1.0 && factor < 1e15 {
+        (exact * factor).round() / factor
+    } else {
+        exact
+    }
+}
+
 impl Scale {
     /// 上限是間距的整數倍，最多 10 格。
     pub fn nice(highest: f64) -> Self {
@@ -46,8 +57,8 @@ impl Scale {
         let count = (highest / step).ceil() as usize;
         Self {
             min: 0.0,
-            max: step * count as f64,
-            ticks: (0..=count).map(|n| n as f64 * step).collect(),
+            max: tick(count as f64, step),
+            ticks: (0..=count).map(|n| tick(n as f64, step)).collect(),
         }
     }
 
@@ -63,7 +74,7 @@ impl Scale {
         let first = (min / step).floor() as i64;
         let last = (max / step).ceil() as i64;
         let inner = (first..=last)
-            .map(|n| n as f64 * step)
+            .map(|n| tick(n as f64, step))
             .filter(|tick| tick - min >= near && max - tick >= near);
         let ticks = std::iter::once(min).chain(inner).chain([max]).collect();
         Self { min, max, ticks }
@@ -458,6 +469,8 @@ mod tests {
         let tokens = Scale::nice(700_524_790.0);
         assert_eq!((tokens.max, tokens.ticks.len()), (8e8, 9));
         assert_eq!(Scale::nice(0.0).max, 1.0);
+        let tenths = [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0];
+        assert_eq!(Scale::nice(0.0).ticks, tenths);
         assert_eq!(Scale::nice(10.0).ticks.len(), 11);
     }
 

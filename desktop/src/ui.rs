@@ -338,6 +338,11 @@ impl Hot {
     pub fn ring(&self, radius: f32, cx: &App) -> Option<Div> {
         self.focused.then(|| ring(radius, cx))
     }
+
+    /// 有框線的元件從框線內側起算，要再往外 1。
+    pub fn outer_ring(&self, radius: f32, cx: &App) -> Option<Div> {
+        self.ring(radius, cx).map(|ring| ring.m(px(-1.0)))
+    }
 }
 
 pub fn ring(radius: f32, cx: &App) -> Div {
@@ -476,6 +481,8 @@ fn shift((start, end): (Pixels, Pixels), (from, to): (Pixels, Pixels)) -> Pixels
 fn scroll_into_view(mut target: Bounds<Pixels>, areas: Vec<Area>) {
     /// 和邊緣保持的距離。
     const SPACE: Pixels = px(16.0);
+    /// 表格的內距；第一欄的文字才不會貼著外框。
+    const EDGE: Pixels = px(12.0);
     for area in areas.into_iter().rev() {
         let view = match area {
             Area::Page(scroll, covered) => {
@@ -491,7 +498,10 @@ fn scroll_into_view(mut target: Bounds<Pixels>, areas: Vec<Area>) {
             }
             Area::Table(scroll) => {
                 let view = scroll.bounds();
-                let by = shift((target.left(), target.right()), (view.left(), view.right()));
+                let by = shift(
+                    (target.left() - EDGE, target.right() + EDGE),
+                    (view.left(), view.right()),
+                );
                 let mut offset = scroll.offset();
                 let x = (offset.x + by).clamp(-scroll.max_offset().x, px(0.0));
                 target.origin.x += x - offset.x;

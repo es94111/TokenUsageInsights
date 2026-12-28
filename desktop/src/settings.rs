@@ -13,7 +13,8 @@ pub struct Settings {
     pub dark: bool,
     /// 語言代碼，省略代表跟隨電腦。
     pub language: Option<String>,
-    pub collapsed: bool,
+    /// 側欄是否收合；省略代表依視窗寬度決定。
+    pub collapsed: Option<bool>,
     pub agent: String,
     pub by_tokens: bool,
     /// 開啟時先看月報，否則是日報。
@@ -34,7 +35,7 @@ impl Default for Settings {
             // 原版不跟隨系統，第一次開啟就是深色。
             dark: true,
             language: None,
-            collapsed: false,
+            collapsed: None,
             agent: agents::ALL.into(),
             by_tokens: false,
             monthly: false,

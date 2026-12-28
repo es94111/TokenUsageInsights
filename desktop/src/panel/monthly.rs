@@ -18,8 +18,8 @@ use crate::{
     ui::{self, Hot, label, mono, slot},
 };
 use gpui_kit::{
-    App, Context, Div, IntoElement, ParentElement as _, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Window, div, px,
 };
 use std::cmp::Reverse;
 use token_usage_insights::reporting::DaySummary;
@@ -175,7 +175,7 @@ impl Panel {
                 .border_color(edge)
                 .bg(ground)
                 .child(label(name, 11.52, ui::SEMIBOLD, tint))
-                .children(hot.ring(6.0, cx))
+                .children(hot.outer_ring(6.0, cx))
         });
         card(cx)
             .gap(px(16.0))
@@ -268,7 +268,7 @@ impl Panel {
                     format::token(day.cache as f64),
                     format::token(day.tokens as f64),
                 ];
-                (texts, Cost::new(day.cost, day.unpriced, cx))
+                (texts, Cost::new(day.cost, day.estimated, day.unpriced, cx))
             })
             .collect();
         let heads = [
@@ -395,7 +395,12 @@ impl Panel {
                     SharedString::from(ui::one_line(&project.cwd)),
                     format!("{} Sessions", project.sessions_count),
                     format::token(project.total_tokens as f64),
-                    Cost::new(project.cost_usd, project.unpriced_tokens, cx),
+                    Cost::new(
+                        project.cost_usd,
+                        project.estimated_cost_usd,
+                        project.unpriced_tokens,
+                        cx,
+                    ),
                 )
             })
             .collect();
@@ -433,7 +438,6 @@ impl Panel {
                         "{path} · {sessions} · {tokens} · {}",
                         cost.spoken()
                     ))
-                    .tooltip(ui::hint(path.clone()))
                     .child(columns.cell(0, PAD).justify_center().child(badge(
                         rank.clone(),
                         ix < 3,
@@ -442,6 +446,8 @@ impl Panel {
                     .child(
                         columns
                             .cell(1, PAD)
+                            .id(("project-path", ix))
+                            .tooltip(ui::hint(path.clone()))
                             .child(mono(path.clone(), 11.0, ui::MEDIUM, colors.secondary).cut()),
                     )
                     .child(
