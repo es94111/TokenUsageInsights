@@ -78,6 +78,8 @@ pub(super) struct Day {
     /// 選取的工作目錄；`None` 是全部。
     pub folder: Option<String>,
     pub folders: Vec<(String, String)>,
+    /// 網址指定的工作目錄，讀到當天的資料後才能比對。
+    asked: Option<String>,
     pub shown: Shown,
     pub search: Entity<InputState>,
     query: String,
@@ -192,6 +194,7 @@ impl Day {
             sort: Sort::default(),
             folder: None,
             folders: Vec::new(),
+            asked: None,
             shown: Shown::default(),
             search,
             query: String::new(),
@@ -219,6 +222,20 @@ impl Day {
                 search.set_value("", window, cx);
             }
         });
+    }
+
+    /// 正在搜尋或只看某個目錄。
+    pub fn is_filtered(&self) -> bool {
+        self.folder.is_some() || !self.query.is_empty()
+    }
+
+    pub fn folder(&self) -> Option<String> {
+        self.folder.clone()
+    }
+
+    /// 下一次讀到資料時只看這個目錄。
+    pub fn ask_folder(&mut self, folder: Option<String>) {
+        self.asked = folder;
     }
 
     fn in_folder(&self, session: &SessionSummary) -> bool {
@@ -308,6 +325,9 @@ impl Panel {
         };
         let day = &mut self.day;
         day.folders = sessions::folders(&report.sessions, &report.home_dir);
+        if let Some(asked) = day.asked.take() {
+            day.folder = sessions::find_folder(&day.folders, &asked, &report.home_dir);
+        }
         let known = |folder: &String| day.folders.iter().any(|(id, _)| id == folder);
         day.folder = day.folder.take().filter(known);
         let kept: Vec<_> = (report.sessions.iter())
@@ -496,6 +516,7 @@ impl Panel {
             .border_color(gold.alpha(0.38))
             .bg(gold.alpha(0.1))
             .child(mono(t(k::CHART_EXPERIMENTAL, cx), 10.4, ui::BOLD, gold).height(10.4));
+        let name = heading(t(title, cx), cx);
         let head = div()
             .flex()
             .items_start()
@@ -507,9 +528,9 @@ impl Panel {
                     .min_w_0()
                     .child(
                         ui::row()
-                            .h(px(22.0))
+                            .h(px(name.tall(cx)))
                             .gap(px(8.0))
-                            .child(heading(t(title, cx), cx))
+                            .child(name)
                             .when(!trend, |row| row.child(badge)),
                     )
                     .child(

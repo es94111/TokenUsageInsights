@@ -47,6 +47,12 @@ fn load_status(dir: &Path) -> FeedStatus {
         .unwrap_or_default()
 }
 
+/// 看板上次存檔的時間；改變時代表有新的價格。
+pub fn saved_at() -> Option<std::time::SystemTime> {
+    let saved = fs::metadata(directory().join("v1.json")).ok()?;
+    saved.modified().ok()
+}
+
 /// 套用上次下載的價格。比程式內附的版本舊、或檔案損壞時不使用。
 pub fn load_saved() {
     if let Ok(content) = fs::read(directory().join("v1.json")) {

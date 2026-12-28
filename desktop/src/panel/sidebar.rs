@@ -616,7 +616,7 @@ impl Panel {
 
         let hot = Hot::new("reload", 180, window, cx);
         let glyph = icon("refresh", 16.8, mix(colors.secondary, colors.accent, hot.t));
-        let busy = self.is_loading() && self.quiet;
+        let busy = self.is_busy() && self.quiet;
         let reload = hot
             .bind(div())
             .role(Role::Button)

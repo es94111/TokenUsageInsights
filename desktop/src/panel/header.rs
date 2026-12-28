@@ -8,9 +8,9 @@ use crate::{
     ui::{self, Hot, icon, label},
 };
 use gpui_kit::{
-    App, Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role,
-    SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
-    canvas, deferred, div, point, prelude::FluentBuilder as _, px,
+    App, Context, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window, canvas, deferred,
+    div, point, prelude::FluentBuilder as _, px,
 };
 
 /// 視窗越窄標題越小，和原版的 `clamp()` 相同。
@@ -107,7 +107,7 @@ impl Panel {
                                     .spacing(size * -0.02)
                                     .height(size * 1.15),
                             )
-                            .when(self.is_loading(), |row| {
+                            .when(self.is_busy(), |row| {
                                 row.child(spin(icon("refresh", 17.6, colors.accent), 900))
                             }),
                     )
@@ -175,10 +175,13 @@ fn square(
         })
 }
 
-/// 標題列按鈕的說明：下方 8，帶一個小三角形，由下往上移入 4。
+/// 標題列按鈕的說明：下方 8，由下往上移入 4。小三角形和原版一樣疊在上緣裡面。
 fn tooltip(text: &'static str, t: f32, cx: &App) -> impl IntoElement + use<> {
     let colors = palette(cx);
     let ground = color(0x111827, if colors.dark { 1.0 } else { 0.9 }).opacity(t);
+    let shade = colors
+        .is(color(0x000000, 0.85), color(0x111827, 0.9))
+        .opacity(t);
     let arrow = canvas(
         |_, _, _| {},
         move |area, _, window, _| {
@@ -187,28 +190,32 @@ fn tooltip(text: &'static str, t: f32, cx: &App) -> impl IntoElement + use<> {
             path.line_to(area.origin + point(area.size.width / 2.0, px(0.0)));
             path.line_to(area.origin + point(area.size.width, area.size.height));
             if let Ok(path) = path.build() {
-                window.paint_path(path, ground);
+                window.paint_path(path, shade);
             }
         },
     )
+    .absolute()
+    .top(px(-1.0))
+    .left(gpui_kit::relative(0.5))
+    .ml(px(-6.0))
     .w(px(12.0))
     .h(px(6.0));
+    let bubble = ui::row()
+        .relative()
+        .h(px(26.0))
+        .px(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(color(0xffffff, 0.12 * t))
+        .bg(ground)
+        .shadow(colors.floating())
+        .child(label(text, 12.0, ui::MEDIUM, color(0xf8fafc, t)))
+        .child(arrow);
     // 靠近視窗邊緣，用自己的寬度置中後再由視窗範圍修正。
-    let bubble: Div = ui::column().items_center().child(arrow).child(
-        ui::row()
-            .h(px(26.0))
-            .px(px(10.0))
-            .rounded(px(8.0))
-            .border_1()
-            .border_color(color(0xffffff, 0.12 * t))
-            .bg(ground)
-            .shadow(colors.floating())
-            .child(label(text, 12.0, ui::MEDIUM, color(0xf8fafc, t))),
-    );
     deferred(
         div()
             .absolute()
-            .top(px(43.0 + 4.0 * (1.0 - t)))
+            .top(px(49.0 + 4.0 * (1.0 - t)))
             .left(px(-200.0))
             .w(px(440.0))
             .flex()

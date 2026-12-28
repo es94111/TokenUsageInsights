@@ -60,6 +60,8 @@ enum Item {
     Export,
     Import,
     History,
+    CopyLink,
+    OpenLink,
     Theme,
     Prices,
     Setup,
@@ -74,6 +76,8 @@ impl Item {
             Self::Export => ("export", 17.0, k::BTN_EXPORT_DAY_TITLE),
             Self::Import => ("import", 17.0, k::BTN_IMPORT_DAY_TITLE),
             Self::History => ("history", 17.0, k::BTN_IMPORT_HISTORY_TITLE),
+            Self::CopyLink => ("link", 16.3, k::PANEL_COPY_LINK),
+            Self::OpenLink => ("open-link", 16.3, k::PANEL_OPEN_LINK),
             Self::Theme if dark => ("theme-sun", 16.3, k::THEME_TOGGLE_TITLE_DARK),
             Self::Theme => ("theme-moon", 16.3, k::THEME_TOGGLE_TITLE_LIGHT),
             Self::Prices => ("cost", 16.3, k::BTN_PRICING_SHEET),
@@ -126,6 +130,7 @@ impl Panel {
         if self.wanted.agent != agents::ALL {
             items.extend([Item::Export, Item::Import, Item::History]);
         }
+        items.extend([Item::CopyLink, Item::OpenLink]);
         items.extend([Item::Theme, Item::Prices, Item::Setup, Item::Repository]);
         items
     }
@@ -215,6 +220,8 @@ impl Panel {
                 self.close(window, cx);
                 match item {
                     Some(Item::Theme) => self.toggle_theme(cx),
+                    Some(Item::CopyLink) => self.copy_link(cx),
+                    Some(Item::OpenLink) => self.paste_link(cx),
                     Some(Item::Repository) => cx.open_url(REPOSITORY),
                     Some(_) => self.not_ready(cx),
                     None => {}
@@ -276,6 +283,14 @@ impl Panel {
             return;
         };
         let count = self.count(kind, cx) as isize;
+        let items = self.items();
+        // 選單分成三組，中間隔著分隔線；捲動時以整組為單位。
+        let place = |ix: usize| match items.get(ix) {
+            _ if kind != Which::Menu => ix,
+            Some(Item::Theme) => 2,
+            Some(Item::Prices | Item::Setup | Item::Repository) => 4,
+            _ => 0,
+        };
         let Some(popup) = self.popup.as_mut().filter(|_| count > 0) else {
             return;
         };
@@ -285,7 +300,7 @@ impl Panel {
             None => count - 1,
         };
         popup.active = Some(next as usize);
-        popup.scroll.scroll_to_item(next as usize);
+        popup.scroll.scroll_to_item(place(next as usize));
         cx.notify();
     }
 
@@ -488,12 +503,21 @@ impl Panel {
                     .into_any_element()
             })
             .collect();
+        let room = f32::from(window.viewport_size().height);
+        let room = room - header::button_top(window) - 42.0 - 8.0 - self.strip(window) - 12.0;
         let help = rows.split_off(prices);
         let looks = rows.split_off(theme);
         floating(&colors)
             .id("menu")
             .test_support()
             .role(Role::Menu)
+            // 視窗很矮時可以捲動。
+            .max_h(px(room.max(120.0)))
+            .overflow_y_scroll()
+            .restrict_scroll_to_axis()
+            .when(popup.kind == Which::Menu, |menu| {
+                menu.track_scroll(&popup.scroll)
+            })
             .w(px(272.0))
             .p(px(8.0))
             .flex()
@@ -623,7 +647,7 @@ fn glyph_box(icon: impl IntoElement) -> Div {
 
 fn group(name: Key, cx: &App) -> Div {
     let name = t(name, cx).to_uppercase();
-    ui::column().gap(px(2.0)).child(
+    ui::column().flex_none().gap(px(2.0)).child(
         ui::row()
             .h(px(26.0))
             .px(px(10.0))
@@ -633,5 +657,10 @@ fn group(name: Key, cx: &App) -> Div {
 }
 
 fn divider(colors: &Palette) -> Div {
-    div().h(px(1.0)).my(px(4.0)).mx(px(6.0)).bg(colors.border)
+    div()
+        .flex_none()
+        .h(px(1.0))
+        .my(px(4.0))
+        .mx(px(6.0))
+        .bg(colors.border)
 }

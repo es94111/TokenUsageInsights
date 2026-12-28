@@ -138,6 +138,28 @@ pub fn font(family: &'static str, weight: FontWeight, cx: &App) -> Font {
     }
 }
 
+/// 字型的上緣、下緣與行距，單位是 em。
+type Edges = (f32, f32, f32);
+
+/// 內附的 IBM Plex Sans 與 Mono 相同。
+pub const PLEX: Edges = (1.025, 0.275, 0.0);
+
+/// 內附字型沒有的字由系統字型補上，行高會跟著變。數值取自 macOS 的字型。
+pub fn edges(text: &str, language: Lang) -> Option<Edges> {
+    const PINGFANG: Edges = (1.06, 0.34, 0.0);
+    const HIRAGINO: Edges = (0.88, 0.12, 0.5);
+    const GOTHIC: Edges = (0.9, 0.3, 0.0);
+    let wide = |c: char| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{d7ff}' | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}');
+    let hangul = |c: char| matches!(c, '\u{1100}'..='\u{11ff}' | '\u{ac00}'..='\u{d7ff}');
+    let first = text.chars().find(|c| wide(*c))?;
+    Some(match language {
+        _ if hangul(first) => GOTHIC,
+        Lang::Ja => HIRAGINO,
+        Lang::Ko => GOTHIC,
+        Lang::ZhTw | Lang::ZhCn | Lang::En => PINGFANG,
+    })
+}
+
 /// The first Han font, for text that is drawn as SVG.
 pub fn han_font(cx: &App) -> String {
     let fonts = cx.global::<Language>().fallbacks.fallback_list();

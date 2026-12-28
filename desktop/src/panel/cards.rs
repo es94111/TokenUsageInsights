@@ -27,7 +27,7 @@ pub(super) fn card(cx: &App) -> Div {
 }
 
 pub(super) fn heading(text: &'static str, cx: &App) -> ui::Label {
-    label(text, 15.68, ui::BOLD, palette(cx).text).height(22.0)
+    label(text, 15.68, ui::BOLD, palette(cx).text)
 }
 
 pub(super) fn pill(cx: &App) -> Div {
@@ -115,13 +115,15 @@ pub(super) fn stats(stats: [Stat; 5], room: f32, window: &mut Window, cx: &mut A
     let mut rows = Vec::new();
     while stats.peek().is_some() {
         let row: Vec<_> = stats.by_ref().take(columns).collect();
-        // 同一列都和有說明的那一張一樣高。
-        let tall = row.iter().any(|stat| !stat.notes.is_empty());
+        // 同一列都和說明最高的那一張一樣高。
+        let notes = row.iter().flat_map(|stat| &stat.notes);
+        let note = notes.map(|note| note_label(note.clone(), cx).tall(cx));
+        let extra = note.map(|tall| tall + 4.0).fold(0.0, f32::max);
         // 空位的內距和框線要和卡片相同，平分後才會一樣寬。
         let empty = (row.len()..columns).map(|_| div().flex_1().min_w_0().px(px(17.0)));
         let cards: Vec<_> = row
             .into_iter()
-            .map(|stat| stat_card(stat, tall, side, window, cx).into_any_element())
+            .map(|stat| stat_card(stat, extra, side, window, cx).into_any_element())
             .collect();
         // 由版面平分，各自取整數會讓後面的卡片越來越偏。
         rows.push(div().flex().gap(px(12.0)).children(cards).children(empty));
@@ -129,9 +131,13 @@ pub(super) fn stats(stats: [Stat; 5], room: f32, window: &mut Window, cx: &mut A
     ui::column().gap(px(12.0)).children(rows)
 }
 
+fn note_label(note: String, cx: &App) -> ui::Label {
+    label(note, 11.0, ui::REGULAR, palette(cx).muted)
+}
+
 fn stat_card(
     stat: Stat,
-    tall: bool,
+    extra: f32,
     side: f32,
     window: &mut Window,
     cx: &mut App,
@@ -156,10 +162,9 @@ fn stat_card(
     let many = stat.notes.len() > 1;
     let gap = [0.0, 4.0, 2.0][stat.notes.len().min(2)];
     let notes = stat.notes.into_iter().map(|note| {
-        let note = label(note, 11.0, ui::REGULAR, colors.muted);
-        note.height(if many { 14.0 } else { 16.0 }).cut()
+        let note = note_label(note, cx);
+        if many { note.height(14.0) } else { note }.cut()
     });
-    let extra = if tall { 20.0 } else { 0.0 };
     hot.watch(ui::row())
         .when_some(stat.hint, |card, hint| card.tooltip(ui::hint(hint.into())))
         .role(Role::Group)

@@ -722,3 +722,114 @@ async fn an_unreadable_date_is_never_opened_first(cx: &mut TestAppContext) {
     test.click("period-yearly");
     assert_eq!(test.label("period").unwrap(), "2026");
 }
+
+impl Test<'_> {
+    /// 另一個連線寫入一筆用量，和看板在背景同步時相同。
+    fn arrive(&mut self, database: &Database, at: &str, id: &str, tokens: i64) {
+        let conn = Connection::open(&database.0).unwrap();
+        conn.execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id,
+                session_name, turn_no, source_kind, model, cwd, delta_input, delta_output,
+                delta_total)
+             VALUES ('codex', ?1, substr(?1, 1, 10), ?2, ?2, 9, 'legacy', 'gpt-5.5', '/work/a',
+                ?3, 0, ?3)",
+            (at, id, tokens),
+        )
+        .unwrap();
+    }
+
+    /// 時鐘往前走，等背景的檢查與讀取都結束。
+    fn pass(&mut self, seconds: u64) {
+        for _ in 0..seconds * 2 {
+            self.cx.executor().advance_clock(Duration::from_millis(500));
+            for _ in 0..10 {
+                self.cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        self.ready();
+    }
+
+    fn total(&mut self) -> String {
+        self.label("card-total").unwrap()
+    }
+
+    fn toasts(&mut self) -> usize {
+        let shown = |ix: &usize| self.label(("toast-box", *ix)).is_some();
+        (1usize..20).filter(shown).count()
+    }
+}
+
+#[gpui_kit::test]
+async fn new_usage_appears_without_a_reload(cx: &mut TestAppContext) {
+    let database = Database::new("follow");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.pass(3);
+    assert!(test.total().contains("840k"));
+    test.arrive(&database, "2026-12-02T02:50:00Z", "fresh", 60_000);
+    test.pass(5);
+    assert!(test.total().contains("900k"), "{}", test.total());
+    assert!(test.sessions().contains(&"fresh".to_string()));
+    assert_eq!(test.toasts(), 0);
+
+    // 清單開著時不換掉底下的內容，關閉後才補上。
+    test.click("folder");
+    test.arrive(&database, "2026-12-02T02:55:00Z", "later", 100_000);
+    test.pass(5);
+    assert!(test.total().contains("900k"));
+    test.press("escape");
+    test.pass(5);
+    assert!(test.total().contains("1m"), "{}", test.total());
+}
+
+#[gpui_kit::test]
+async fn the_latest_day_follows_new_usage_but_an_older_day_stays(cx: &mut TestAppContext) {
+    let database = Database::new("next-day");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    test.pass(3);
+    test.arrive(&database, "2026-12-03T00:10:00Z", "new-day", 5_000);
+    test.pass(5);
+    assert_eq!(test.label("period").unwrap(), "2026-12-03");
+    test.press("secondary-[");
+    test.arrive(&database, "2026-12-04T00:10:00Z", "newer-day", 5_000);
+    test.pass(5);
+    assert_eq!(test.label("period").unwrap(), "2026-12-02");
+}
+
+#[gpui_kit::test]
+async fn a_link_opens_its_report_and_can_be_copied(cx: &mut TestAppContext) {
+    let database = Database::new("link");
+    let mut test = Test::new(&database, |_| {}, cx).await;
+    let open = |test: &mut Test, text: &str| {
+        let item = ClipboardItem::new_string(text.to_string());
+        test.cx.write_to_clipboard(item);
+        test.press("secondary-shift-o");
+    };
+    open(
+        &mut test,
+        "http://localhost:3003/?agent=codex&tab=daily&date=2026-12-02&dir=b&chart=trend",
+    );
+    assert_eq!(test.label("period").unwrap(), "2026-12-02");
+    assert_eq!(test.sessions(), ["free"]);
+    let saved = database.store().load();
+    assert!(saved.agent == "codex" && saved.trend);
+    test.press("secondary-shift-c");
+    let copied = test.cx.read_from_clipboard().unwrap().text().unwrap();
+    for part in [
+        "agent=codex",
+        "date=2026-12-02",
+        "dir=%2Fwork%2Fb",
+        "chart=trend",
+    ] {
+        assert!(copied.contains(part), "{copied}");
+    }
+
+    open(&mut test, "?tab=yearly&date=2026&agent=all");
+    assert_eq!(test.label("period").unwrap(), "2026");
+    // 複製的網址可以回到同一份報表。
+    open(&mut test, &copied);
+    assert_eq!(test.sessions(), ["free"]);
+    // 其他文字不會改變畫面。
+    open(&mut test, "https://example.com/?tab=yearly");
+    assert_eq!(test.label("period").unwrap(), "2026-12-02");
+}

@@ -112,6 +112,48 @@ impl Stacked {
         }
     }
 
+    pub fn hidden_agents(&self) -> Vec<SharedString> {
+        let agents = self.data.agents.iter().zip(&self.hidden);
+        let hidden = agents.filter(|(_, hidden)| **hidden);
+        hidden.map(|(agent, _)| agent.id.clone()).collect()
+    }
+
+    /// 同一份報表有新的資料：從目前的高度移動過去，隱藏的 Agent 保持隱藏。
+    pub fn show(
+        &mut self,
+        labels: Vec<SharedString>,
+        mut agents: Vec<Agent>,
+        cx: &mut Context<Self>,
+    ) {
+        sort_agents(&mut agents);
+        let old = |agent: &Agent| {
+            let mut old = self.data.agents.iter();
+            old.position(|old| old.id == agent.id)
+        };
+        let drawn = self.drawn.borrow();
+        let from = agents.iter().map(|agent| {
+            let bars = old(agent).and_then(|ix| drawn.get(ix));
+            bars.cloned().unwrap_or_default()
+        });
+        self.from = Rc::new(from.collect());
+        let hidden = agents.iter();
+        let hidden = hidden.map(|agent| old(agent).is_some_and(|ix| self.hidden[ix]));
+        self.hidden = hidden.collect();
+        drop(drawn);
+        if self.data.labels != labels {
+            self.pointer.set(None, cx);
+            // 重畫之前滑鼠還會用舊的版面換算位置，指到已經不存在的項目。
+            self.frame.take();
+        }
+        self.data = Rc::new(Data {
+            labels,
+            agents,
+            metric: self.data.metric,
+        });
+        self.grow = Tween::new(1000, cx);
+        cx.notify();
+    }
+
     fn point_at(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
         let slot = self.frame.borrow().as_ref().and_then(|(origin, frame)| {
             let at = at - *origin;

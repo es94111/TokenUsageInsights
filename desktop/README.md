@@ -5,6 +5,7 @@ Token 戰情室的桌面程式，用 [GPUI Kit](https://github.com/longbridge/gp
 - 直接呼叫後端函式庫，不開任何連接埠。
 - 只用唯讀連線讀資料庫，不收集也不修改資料，可以和看板同時執行。
 - 主題、語言、選取的 Agent、報表與圖表的選項存在資料庫旁的 `panel.json`。
+- 看板收到新的用量時，畫面會在幾秒內自動更新；正在選東西時會等選完。
 - 日報以 UTC 切日，時間用這台電腦的時區顯示，和看板相同。
 
 ## 執行
@@ -17,6 +18,16 @@ cargo run --release
 ```
 
 用另一個資料夾的資料庫測試：`INSIGHTS_DIR=<資料夾> cargo run --release`
+
+## 用網址開啟報表
+
+格式和網頁相同，兩邊複製的網址可以互相開啟：
+
+```bash
+cargo run --release -- 'http://localhost:3003/?agent=claude&tab=daily&date=2026-12-23&dir=~/work&chart=trend'
+```
+
+也可以在「更多」選單複製目前報表的網址（⌘⇧C），或開啟剪貼簿裡的網址（⌘⇧O）。只接受這台電腦的看板網址，不會連線。打包成 App 後，`token-usage-insights://` 開頭的網址也能直接開啟。
 
 ## 測試
 
@@ -35,6 +46,7 @@ SCENE="demo light 1440x900 click:140,455 press:left" DB=<資料庫> SHOTS=<輸�
 - 顏色與尺寸以原版網頁實際量到的值為準，不是 `DESIGN.md`，兩者不同。
 - 表格與圖表的版面規則在 `panel/table.rs` 和 `chart/frame.rs`，測試用原版量到的數值核對。
 - K 線、會話階層與費用文字的規則在 `calc/`，要和 `static/chart-utils.js`、`static/session-utils.js` 一起改。
+- 文字的行高由用到的字型決定（`i18n::edges`），每種語言不同，和 Chrome 相同。
 - 會話表格只畫看得到的列。一天可能有數百個會話，全部畫出來會很慢。
 - 記錄檔裡的文字都不可信。顯示前要去掉控制字元並限制長度。
 - 所有文字放在 `locales/*.json`。五種語言缺一個，或 `{佔位符}` 不同，就無法建置。

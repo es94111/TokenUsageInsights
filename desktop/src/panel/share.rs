@@ -242,7 +242,16 @@ impl Panel {
                     })
                     .bg(colors.surface_selected.opacity(hot.t))
                     .children(cells)
-                    .children(hot.focused.then(|| ui::inner_ring(2.0, cx)))
+                    // 整列都能點，但和原版一樣只框住名稱。
+                    .children(hot.focused.then(|| {
+                        ui::ring(6.0, cx)
+                            .right_auto()
+                            .bottom_auto()
+                            .top(px(1.5))
+                            .left(px(-2.0))
+                            .w(px(text_width(&name) + 52.0))
+                            .h(px(34.0))
+                    }))
                     .into_any_element(),
             );
         }
@@ -380,7 +389,6 @@ fn strip(sum: &DaySummary, rows: &[Row<'_>], cx: &App) -> Div {
         .child(
             ui::row()
                 .flex_wrap()
-                .min_h(px(17.0))
                 .gap_x(px(16.0))
                 .gap_y(px(8.0))
                 .child(label(t(name, cx), 12.0, ui::BOLD, colors.muted))

@@ -14,6 +14,84 @@ use crate::session_search::{self, SessionSearchResponse};
 use crate::sync::{report::usage_by_device, DeviceScope};
 use rusqlite::Connection;
 
+/// 用量、其他電腦與價格的摘要。內容相同時，每一份報表也會相同。
+#[derive(Clone, Debug, PartialEq)]
+struct Content {
+    /// 列數、最大的編號與各項 Token。重新匯入的列會換編號。
+    usage: [f64; 7],
+    remote: [f64; 3],
+    devices: String,
+    prices: u64,
+}
+
+/// 資料目前的樣子，用來判斷畫面需不需要更新。
+#[derive(Clone, Debug)]
+pub struct Version {
+    /// 其他連線每次寫入都會改變，不代表用量有變。
+    commits: i64,
+    saved_prices: Option<std::time::SystemTime>,
+    content: Content,
+}
+
+impl Version {
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.content == other.content
+    }
+}
+
+/// 沒有人寫入時只需要幾微秒，可以經常呼叫。必須一直使用同一個連線。
+pub fn version(conn: &Connection, before: Option<&Version>) -> Result<Version, String> {
+    fn numbers<const N: usize>(conn: &Connection, query: &str) -> rusqlite::Result<[f64; N]> {
+        conn.query_row(query, [], |row| {
+            let mut found = [0.0; N];
+            for (ix, value) in found.iter_mut().enumerate() {
+                *value = row.get::<_, Option<f64>>(ix)?.unwrap_or(0.0);
+            }
+            Ok(found)
+        })
+    }
+    let describe = |error: rusqlite::Error| format!("無法檢查用量有沒有更新: {error}");
+    let commits = conn
+        .query_row("PRAGMA data_version", [], |row| row.get(0))
+        .map_err(describe)?;
+    let saved_prices = crate::prices::feed::saved_at();
+    let new_prices = before.is_none_or(|before| before.saved_prices != saved_prices);
+    if let Some(before) = before.filter(|before| !new_prices && before.commits == commits) {
+        return Ok(before.clone());
+    }
+    if new_prices {
+        crate::prices::feed::load_saved();
+    }
+    let content = Content {
+        usage: numbers(
+            conn,
+            "SELECT COUNT(*) * 1.0, MAX(id) * 1.0, TOTAL(delta_input), TOTAL(delta_output),
+                TOTAL(delta_cache_read), TOTAL(delta_cache_write), TOTAL(delta_total)
+             FROM usage_entries",
+        )
+        .map_err(describe)?,
+        remote: numbers(
+            conn,
+            "SELECT COUNT(*) * 1.0, MAX(rowid) * 1.0, TOTAL(delta_total) FROM remote_usage_entries",
+        )
+        .map_err(describe)?,
+        devices: conn
+            .query_row(
+                "SELECT COALESCE(GROUP_CONCAT(device_id || name || published_at), '')
+                 FROM (SELECT * FROM sync_devices ORDER BY device_id)",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(describe)?,
+        prices: crate::prices::current().book().revision,
+    };
+    Ok(Version {
+        commits,
+        saved_prices,
+        content,
+    })
+}
+
 pub fn daily(
     conn: &Connection,
     date: &str,
@@ -195,4 +273,52 @@ pub fn yearly(
         agent_breakdown: report.agent_breakdown,
         devices: usage_by_device(dated_entries(&entries), &pricing_rules),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_new_usage_changes_the_version() {
+        let path = std::env::temp_dir().join(format!("tui-version-{}.db", uuid::Uuid::now_v7()));
+        let writer = Connection::open(&path).unwrap();
+        crate::db::init_db(&writer).unwrap();
+        let reader = Connection::open(&path).unwrap();
+        let add = |id: &str| {
+            writer
+                .execute(
+                    "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id,
+                        turn_no, source_kind, model, delta_input, delta_output, delta_total)
+                     VALUES ('codex', '', '2026-12-01', ?1, 1, 'legacy', 'm', 5, 0, 5)",
+                    [id],
+                )
+                .unwrap();
+        };
+        add("a");
+        let first = version(&reader, None).unwrap();
+        // 看板經常只更新同步進度，那不算新的用量。
+        writer
+            .execute("INSERT INTO sync_state VALUES ('x', 1, 1)", [])
+            .unwrap();
+        let second = version(&reader, Some(&first)).unwrap();
+        assert!(second.is_same(&first) && second.commits != first.commits);
+        // 重新匯入後 Token 相同，內容仍可能不同。
+        writer.execute("DELETE FROM usage_entries", []).unwrap();
+        add("b");
+        add("c");
+        writer
+            .execute("DELETE FROM usage_entries WHERE session_id = 'b'", [])
+            .unwrap();
+        let third = version(&reader, Some(&second)).unwrap();
+        assert!(!third.is_same(&second));
+        writer
+            .execute(
+                "INSERT INTO sync_devices VALUES ('d', 'Office', 'macos', '1', '2026-12-01')",
+                [],
+            )
+            .unwrap();
+        assert!(!version(&reader, Some(&third)).unwrap().is_same(&third));
+        std::fs::remove_file(path).unwrap();
+    }
 }

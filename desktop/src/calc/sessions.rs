@@ -303,6 +303,34 @@ pub fn folders(sessions: &[SessionSummary], home: &str) -> Vec<(String, String)>
     found
 }
 
+/// 網址裡的工作目錄：完整路徑、`~` 開頭，或只有一個目錄符合的結尾。
+pub fn find_folder(folders: &[(String, String)], wanted: &str, home: &str) -> Option<String> {
+    let wanted = match wanted.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            format!("{}{rest}", clean(home))
+        }
+        _ => wanted.to_string(),
+    };
+    let key = folder(&wanted);
+    if folders.iter().any(|(id, _)| *id == key) {
+        return Some(key);
+    }
+    let end = clean(&wanted).to_lowercase();
+    let matches = |path: &str| {
+        let path = path.to_lowercase();
+        // 要從一層目錄的開頭算起，`insights` 不可以符合 `my-insights`。
+        path.strip_suffix(&end)
+            .is_some_and(|before| before.is_empty() || before.ends_with(['/', '\\']))
+    };
+    let mut found = folders
+        .iter()
+        .filter(|(id, shown)| matches(id) || matches(shown));
+    match (found.next(), found.next()) {
+        (Some((id, _)), None) if !end.is_empty() => Some(id.clone()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,6 +369,27 @@ mod tests {
         let all: Vec<_> = (0..sessions.len()).collect();
         let name = |row: &Row| format!("{}{}", "-".repeat(row.depth), sessions[row.ix].session_id);
         rows(sessions, &all, sort).iter().map(name).collect()
+    }
+
+    #[test]
+    fn a_folder_can_be_named_by_its_end() {
+        let folders = ["/home/me/work/insights", "/home/me/my-insights", "/srv/web"];
+        let folders: Vec<_> = folders
+            .map(|path| (folder(path), short(path, "/home/me")))
+            .into();
+        let find = |text| find_folder(&folders, text, "/home/me");
+        let insights = Some("/home/me/work/insights".to_string());
+        for text in [
+            "/home/me/work/insights/",
+            "~/work/insights",
+            "insights",
+            "Work/Insights",
+        ] {
+            assert_eq!(find(text), insights, "{text}");
+        }
+        for text in ["sights", "nowhere", "/", ""] {
+            assert_eq!(find(text), None, "{text}");
+        }
     }
 
     #[test]

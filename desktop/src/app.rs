@@ -25,6 +25,8 @@ pub fn init(settings: &Settings, cx: &mut App) {
         bind("secondary-]", panel::Newer, page, cx),
         bind("secondary-b", panel::ToggleSidebar, page, cx),
         bind("secondary-k", panel::Search, page, cx),
+        bind("secondary-shift-c", panel::CopyLink, page, cx),
+        bind("secondary-shift-o", panel::OpenLink, page, cx),
         bind("up", panel::LineUp, page, cx),
         bind("down", panel::LineDown, page, cx),
         bind("pageup", panel::PageUp, page, cx),

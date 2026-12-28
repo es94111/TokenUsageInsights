@@ -7484,11 +7484,12 @@ dependencies = [
  "serde_json",
  "sys-locale",
  "token-usage-insights",
+ "url",
 ]
 
 [[package]]
 name = "token-usage-insights"
-version = "1.14.0"
+version = "1.14.1"
 dependencies = [
  "axum",
  "base64 0.22.1",

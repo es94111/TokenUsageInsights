@@ -100,7 +100,8 @@ fn wrap(chips: Vec<Chip>, room: f32, gap: f32) -> (Vec<Vec<Chip>>, f32) {
     let mut used = 0.0;
     for chip in chips {
         match lines.last_mut() {
-            Some(line) if used + gap + chip.width <= room + 0.5 => {
+            // 原版只超出 0.02 也會換行。
+            Some(line) if used + gap + chip.width <= room + 0.01 => {
                 used += gap + chip.width;
                 line.push(chip);
             }
@@ -390,7 +391,11 @@ impl Panel {
                         .relative()
                         .size(px(16.0))
                         .justify_center()
-                        .child(icon("close", 12.0, mix(colors.muted, colors.text, clear.t)))
+                        .child(icon(
+                            "clear",
+                            12.0,
+                            colors.is(color(0xffffff, 1.0), color(0x34609f, 1.0)),
+                        ))
                         .children(clear.ring(4.0, cx)),
                 )
             })

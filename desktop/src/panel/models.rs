@@ -581,11 +581,16 @@ impl Panel {
 }
 
 /// 「›」，展開時轉 90 度。
-fn chevron(turn: f32, tint: gpui_kit::Hsla) -> impl IntoElement {
+fn chevron(turn: f32, tint: gpui_kit::Hsla) -> AnyElement {
     use gpui_kit::{Transformation, radians};
-    ui::icon("angle", 10.56, tint).with_transformation(Transformation::rotate(radians(
-        std::f32::consts::FRAC_PI_2 * turn,
-    )))
+    if turn <= 0.0 {
+        // 原版是一個字。轉動時才改用圖形，因為文字不能旋轉。
+        let sign = mono("›", 17.6, ui::MEDIUM, tint).height(17.6);
+        return sign.into_any_element();
+    }
+    let turn = Transformation::rotate(radians(std::f32::consts::FRAC_PI_2 * turn));
+    let icon = ui::icon("angle", 10.56, tint).with_transformation(turn);
+    icon.into_any_element()
 }
 
 /// 有工具顏色與標誌的徽章。

@@ -2,6 +2,7 @@
 
 mod cards;
 mod daily;
+mod follow;
 mod header;
 mod live;
 mod models;
@@ -23,13 +24,14 @@ use crate::{
     },
     i18n::{self, Lang, k, t},
     lane::Lane,
+    link::{Link, Tab},
     report::{self, Body, Page, Period, Query, is_all},
     settings::{Settings, Store},
     theme::{self, palette},
     ui::{self, icon, label, mono, quart},
 };
 use gpui_kit::{
-    App, AppContext as _, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    App, AppContext as _, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, FocusHandle,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _, Window,
     WindowControlArea, actions,
@@ -63,6 +65,8 @@ actions!(
         Bottom,
         SpaceDown,
         SpaceUp,
+        CopyLink,
+        OpenLink,
     ]
 );
 
@@ -139,6 +143,7 @@ pub struct Panel {
     days: monthly::Sort,
     day: daily::Day,
     live: live::Live,
+    follow: follow::Follow,
     models: models::Drill,
     popup: Option<Popup>,
     toasts: Vec<Toast>,
@@ -209,6 +214,7 @@ impl Panel {
             days: monthly::Sort::default(),
             day,
             live: live::Live::default(),
+            follow: follow::Follow::default(),
             models: models::Drill::default(),
             popup: None,
             toasts: Vec::new(),
@@ -229,6 +235,7 @@ impl Panel {
                 cx.on_focus_lost(window, |this, window, cx| this.focus.focus(window, cx)),
             ],
         };
+        this.start_following(cx);
         this.fetch(cx);
         if live {
             this.start_live(cx);
@@ -270,8 +277,85 @@ impl Panel {
         self.show_period(period, cx);
     }
 
+    /// 開啟網址指定的報表；沒有寫明的部分保持目前的樣子。
+    pub fn open_link(&mut self, link: &Link, cx: &mut Context<Self>) {
+        let now = match self.wanted.period {
+            Period::Day(_) => Tab::Day,
+            Period::Month(_) => Tab::Month,
+            Period::Year(_) => Tab::Year,
+        };
+        let tab = link.tab.unwrap_or(now);
+        if tab == Tab::Range {
+            self.not_ready(cx);
+            return;
+        }
+        let period = if tab == now && link.date.is_none() {
+            self.wanted.period.clone()
+        } else {
+            link.period(tab)
+        };
+        let query = Query {
+            agent: link.agent.clone().unwrap_or(self.wanted.agent.clone()),
+            device: link.device.clone().unwrap_or(self.wanted.device.clone()),
+            period,
+        };
+        // 網址指定了某一天，就不再固定看今天。
+        self.stop_live(cx);
+        if let Some(trend) = link.trend {
+            self.save(|settings| settings.trend = trend);
+            self.rebuild_day_chart(cx);
+        }
+        self.day.ask_folder(link.folder.clone());
+        self.popup = None;
+        self.scroll.set_offset(Default::default());
+        self.show(query, cx);
+    }
+
+    /// 目前這份報表的網址。
+    pub fn link(&self) -> Link {
+        let query = &self.wanted;
+        let is_day = query.period.is_day();
+        Link {
+            agent: Some(query.agent.clone()),
+            tab: Some(match query.period {
+                Period::Day(_) => Tab::Day,
+                Period::Month(_) => Tab::Month,
+                Period::Year(_) => Tab::Year,
+            }),
+            date: query.period.text(),
+            device: (query.device != DeviceScope::All).then(|| query.device.clone()),
+            folder: self.day.folder().filter(|_| is_day),
+            trend: is_day.then_some(self.settings.trend),
+        }
+    }
+
+    fn copy_link(&mut self, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(self.link().url()));
+        self.notify(Kind::Done, t(k::PANEL_LINK_COPIED, cx), cx);
+    }
+
+    /// 開啟剪貼簿裡的報表網址。
+    fn paste_link(&mut self, cx: &mut Context<Self>) {
+        let text = cx.read_from_clipboard().and_then(|item| item.text());
+        match text.as_deref().and_then(Link::parse) {
+            Some(link) => self.open_link(&link, cx),
+            None => self.notify(Kind::Info, t(k::PANEL_LINK_INVALID, cx), cx),
+        }
+    }
+
+    /// 堆疊圖中被隱藏的 Agent。
+    pub fn hidden_agents(&self, cx: &App) -> Vec<SharedString> {
+        let chart = self.stacked.as_ref();
+        chart.map_or(Vec::new(), |chart| chart.read(cx).hidden_agents())
+    }
+
     pub fn is_loading(&self) -> bool {
         self.query.is_some()
+    }
+
+    /// 要不要讓使用者知道正在讀取。
+    fn is_busy(&self) -> bool {
+        self.is_loading() && !self.follow.quietly
     }
 
     fn is_dimmed(&self) -> bool {
@@ -286,6 +370,7 @@ impl Panel {
     fn fetch(&mut self, cx: &mut Context<Self>) {
         // 讀取執行緒一次只做一件事，先停掉舊的查詢才不用排在它後面。
         self.query = None;
+        self.follow.quietly = false;
         self.quiet = (self.page.as_ref()).is_some_and(|page| page.query == self.wanted);
         let (load, wanted) = (self.load.clone(), self.wanted.clone());
         let pending = self.lane.read(move |conn| load(conn, &wanted));
@@ -298,6 +383,7 @@ impl Panel {
 
     fn receive(&mut self, result: Result<Page, String>, cx: &mut Context<Self>) {
         self.query = None;
+        let quietly = self.followed(cx);
         match result {
             Ok(page) => {
                 let same = (self.page.as_ref()).is_some_and(|old| old.query == page.query);
@@ -347,7 +433,7 @@ impl Panel {
                     self.notify(Kind::Done, t(done, cx), cx);
                 }
                 self.day_loaded(same_day, cx);
-                self.rebuild_charts(cx);
+                self.rebuild_charts(same, cx);
                 self.refresh_sessions(same, cx);
                 if gone {
                     // 那台電腦的資料已經移除，選單也不見了，只能由程式換回全部。畫面上的列
@@ -369,6 +455,8 @@ impl Panel {
                 self.asked = false;
                 match &self.page {
                     // 退回還看得到的那一份，標題才不會配上別的月份的內容。
+                    // 自動更新失敗時不打擾使用者，下次再試。
+                    Some(_) if quietly => {}
                     Some(page) => {
                         let text = format!("{}: {error}", t(self.failure(), cx));
                         let query = page.query.clone();
@@ -509,13 +597,13 @@ impl Panel {
     fn set_metric(&mut self, metric: Metric, cx: &mut Context<Self>) {
         if self.settings.metric() != metric {
             self.save(|settings| settings.by_tokens = metric == Metric::Tokens);
-            self.rebuild_stacked(cx);
+            self.rebuild_stacked(false, cx);
             cx.notify();
         }
     }
 
-    fn rebuild_charts(&mut self, cx: &mut Context<Self>) {
-        self.rebuild_stacked(cx);
+    fn rebuild_charts(&mut self, same: bool, cx: &mut Context<Self>) {
+        self.rebuild_stacked(same, cx);
         let report = self.page.as_ref().and_then(Page::overview);
         let Some(report) = report else { return };
         let parts = &report.parts;
@@ -536,7 +624,8 @@ impl Panel {
         trend.update(cx, |trend, cx| trend.show(data, cx));
     }
 
-    fn rebuild_stacked(&mut self, cx: &mut Context<Self>) {
+    /// `same` 代表仍是同一份報表，圖表從目前的樣子移動過去。
+    fn rebuild_stacked(&mut self, same: bool, cx: &mut Context<Self>) {
         let metric = self.settings.metric();
         let page = self.page.as_ref().filter(|page| is_all(&page.query.agent));
         let report = page.and_then(Page::overview);
@@ -555,8 +644,13 @@ impl Panel {
                     })
                     .collect(),
             });
-            (monthly::labels(&report), agents.collect())
+            (monthly::labels(&report), agents.collect::<Vec<_>>())
         });
+        if let (true, Some(chart), Some(_)) = (same, &self.stacked, &data) {
+            let (labels, agents) = data.unwrap_or_default();
+            chart.update(cx, |chart, cx| chart.show(labels, agents, cx));
+            return;
+        }
         let open = Self::opener(cx);
         self.stacked = data
             .map(|(labels, agents)| cx.new(|cx| Stacked::new(labels, agents, metric, open, cx)));
@@ -900,6 +994,8 @@ impl Render for Panel {
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
             .on_action(cx.listener(|this, _: &popup::Close, window, cx| this.dismiss(window, cx)))
+            .on_action(cx.listener(|this, _: &CopyLink, _, cx| this.copy_link(cx)))
+            .on_action(cx.listener(|this, _: &OpenLink, _, cx| this.paste_link(cx)))
             .on_action(cx.listener(|this, _: &LineUp, window, cx| {
                 this.scroll_page(|at, _| at - 40.0, window, cx)
             }))

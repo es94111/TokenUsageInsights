@@ -260,10 +260,13 @@ async fn the_menu_works_with_the_keyboard_alone(cx: &mut TestAppContext) {
     assert!(!has(window, "menu", cx));
     assert!(focused(cx), "關閉後焦點要回到按鈕");
 
-    // 同步、主題……第二項是切換主題。
     press(window, "enter", cx);
-    press(window, "down", cx);
-    press(window, "down", cx);
+    let theme = (0usize..)
+        .map_while(|ix| row(window, ("menu-item", ix), cx))
+        .position(|name| name.contains("Theme"));
+    for _ in 0..=theme.expect("選單裡沒有切換主題") {
+        press(window, "down", cx);
+    }
     press(window, "enter", cx);
     assert!(!store().load().dark);
     press(window, "secondary-b", cx);
@@ -532,4 +535,70 @@ async fn a_list_stays_inside_a_short_window(cx: &mut TestAppContext) {
         })
         .unwrap();
     assert!(first.top() > px(0.0) && last.bottom() < field.top());
+}
+
+/// 自動更新後，圖表隱藏的 Agent 與選到的月份都要保持原樣。
+#[gpui_kit::test]
+async fn an_automatic_update_keeps_the_charts_as_they_were(cx: &mut TestAppContext) {
+    let (database, store) = year("keep");
+    let load = Arc::new(report::load);
+    let (window, view) = open(database.0.clone(), store(), load, cx).await;
+    // 圖例第一個是費用最高的 Codex。
+    click_row(window, ("agent", 0), cx);
+    let conn = Connection::open(&database.0).unwrap();
+    let pass = |cx: &mut TestAppContext| {
+        for _ in 0..12 {
+            cx.executor().advance_clock(Duration::from_millis(500));
+            for _ in 0..10 {
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        settle(cx, |cx| is_ready(&view, cx));
+    };
+    pass(cx);
+    let before = view.read_with(cx, |view, cx| view.hidden_agents(cx));
+    assert_eq!(before, ["codex"]);
+    conn.execute(
+        "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+            source_kind, model, delta_input, delta_output, delta_total)
+         VALUES ('claude', '2026-12-02T00:00:00Z', '2026-12-02', 'more', 1, 'legacy',
+            'claude-opus-5-6', 9000000, 0, 9000000)",
+        [],
+    )
+    .unwrap();
+    pass(cx);
+    assert!(label(window, "card-total", cx).contains("9.9m"));
+    let after = view.read_with(cx, |view, cx| view.hidden_agents(cx));
+    assert_eq!(after, ["codex"]);
+}
+
+/// 最小的視窗裡，選單最後一項也要看得到。
+#[gpui_kit::test]
+async fn the_whole_menu_can_be_reached_in_a_short_window(cx: &mut TestAppContext) {
+    let database = Database::new("short-menu");
+    let load = Arc::new(report::load);
+    let store = || Store(Some(database.0.with_extension("json")));
+    store().save(&Settings {
+        agent: "codex".into(),
+        ..english()
+    });
+    let (window, _) = open(database.0.clone(), store(), load, cx).await;
+    cx.simulate_window_resize(window, size(px(900.), px(600.)));
+    click(window, "more", cx);
+    let last = (0usize..)
+        .map_while(|ix| row(window, ("menu-item", ix), cx))
+        .count()
+        - 1;
+    press(window, "end", cx);
+    let shown = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let (menu, item) = (window.find("menu"), window.find(("menu-item", last)));
+            (menu.bounds(), item.bounds())
+        })
+        .unwrap();
+    assert!(shown.0.bottom() <= px(600.0), "{shown:?}");
+    assert!(shown.1.bottom() <= shown.0.bottom(), "{shown:?}");
 }

@@ -94,22 +94,30 @@ impl Label {
         Self { height, ..self }
     }
 
-    /// 行高，以及基線離行頂多遠。
-    fn line(&self) -> (f32, f32) {
-        let edge = |em: f32| (self.size * em).round();
-        let (ascent, descent) = (edge(1.025), edge(0.275));
-        match self.height {
-            Some(height) => {
-                let lead = (height - ascent - descent) / 2.0;
-                (height, lead.floor() + ascent)
-            }
-            None if self.text.is_ascii() => (ascent + descent, ascent),
-            // 蘋方的上下緣。
-            None => {
-                let ascent = ascent.max(edge(1.06));
-                (ascent + descent.max(edge(0.34)), ascent)
-            }
+    /// 行高，以及基線離行頂多遠。沒有指定行高時，和 Chrome 一樣由用到的字型決定。
+    fn line(&self, language: i18n::Lang) -> (f32, f32) {
+        // Chrome 把剛好一半的值往下取。
+        let edge = |em: f32| (self.size * em - 0.001).round();
+        let (ascent, descent) = (edge(i18n::PLEX.0), edge(i18n::PLEX.1));
+        if let Some(height) = self.height {
+            let lead = (height - ascent - descent) / 2.0;
+            return (height, lead.floor() + ascent);
         }
+        let Some((above, below, gap)) = i18n::edges(&self.text, language) else {
+            return (ascent + descent, ascent);
+        };
+        let (above, below) = (edge(above), edge(below));
+        // 行距平均分在上下兩側。
+        let whole = (above + below + self.size * gap).round();
+        let above = above + ((whole - above - below) / 2.0).floor();
+        let below = whole - above;
+        let ascent = ascent.max(above);
+        (ascent + descent.max(below), ascent)
+    }
+
+    /// 這一行會有多高。
+    pub fn tall(&self, cx: &App) -> f32 {
+        self.line(i18n::lang(cx)).0
     }
 
     /// 放不下時縮短並加上「…」。
@@ -135,7 +143,13 @@ impl Label {
             .shape_line(text, px(self.size), &[run], None);
         let glyphs: usize = line.runs.iter().map(|run| run.glyphs.len()).sum();
         let width = f32::from(line.width) + self.spacing * glyphs as f32;
-        Shaped { line, width }
+        let (height, baseline) = self.line(i18n::lang(cx));
+        Shaped {
+            line,
+            width,
+            height,
+            baseline,
+        }
     }
 
     pub fn width(&self, window: &Window, cx: &App) -> f32 {
@@ -147,7 +161,7 @@ impl Label {
     }
 
     fn paint_at(&self, shaped: &Shaped, bounds: Bounds<Pixels>, window: &mut Window) {
-        let baseline = bounds.origin + point(px(0.0), px(self.line().1));
+        let baseline = bounds.origin + point(px(0.0), px(shaped.baseline));
         window.paint_layer(|window| {
             let mut drawn = 0.0;
             for run in &shaped.line.runs {
@@ -177,6 +191,8 @@ impl Label {
 pub struct Shaped {
     line: gpui_kit::ShapedLine,
     width: f32,
+    height: f32,
+    baseline: f32,
 }
 
 impl Element for Label {
@@ -201,7 +217,7 @@ impl Element for Label {
         let shaped = self.shape(self.text.clone(), window, cx);
         let mut style = Style::default();
         style.size.width = px(shaped.width).into();
-        style.size.height = px(self.line().0).into();
+        style.size.height = px(shaped.height).into();
         style.flex_shrink = 0.0;
         if self.cut {
             style.flex_shrink = 1.0;
@@ -224,7 +240,13 @@ impl Element for Label {
         if self.cut && shaped.width > room + 0.6 {
             let keep = room - self.shape("…".into(), window, cx).width;
             let end = shaped.line.index_for_x(px(keep.max(0.0))).unwrap_or(0);
-            *shaped = self.shape(format!("{}…", &self.text[..end]).into(), window, cx);
+            let short = self.shape(format!("{}…", &self.text[..end]).into(), window, cx);
+            // 截短後可能只剩英文，位置仍照原本的文字。
+            *shaped = Shaped {
+                height: shaped.height,
+                baseline: shaped.baseline,
+                ..short
+            };
         }
     }
 
@@ -616,15 +638,31 @@ mod tests {
 
     #[test]
     fn lines_match_the_boxes_chrome_reports() {
-        let line = |text: &'static str, size, height: Option<f32>| {
+        use i18n::Lang::{En, Ja, Ko, ZhTw};
+        let line = |text: &'static str, size, height: Option<f32>, language| {
             let text = label(text, size, REGULAR, Hsla::default());
-            Label { height, ..text }.line()
+            Label { height, ..text }.line(language)
         };
-        assert_eq!(line("2026-11", 28.0, Some(32.1875)), (32.1875, 26.0));
-        assert_eq!(line("Codex", 12.0, None), (15.0, 12.0));
-        assert_eq!(line("當月每日彙總", 15.68, None), (22.0, 17.0));
-        assert_eq!(line("資料載入中…", 13.6, None), (19.0, 14.0));
-        assert_eq!(line("全部 Agent", 12.8, None), (18.0, 14.0));
+        let fixed = line("2026-11", 28.0, Some(32.1875), ZhTw);
+        assert_eq!(fixed, (32.1875, 26.0));
+        for (text, size, language, expected) in [
+            ("Codex", 12.0, ZhTw, (15.0, 12.0)),
+            ("當月每日彙總", 15.68, ZhTw, (22.0, 17.0)),
+            ("資料載入中…", 13.6, ZhTw, (19.0, 14.0)),
+            ("全部 Agent", 12.8, ZhTw, (18.0, 14.0)),
+            ("Usage · 5…", 15.68, En, (20.0, 16.0)),
+            ("Usage", 20.0, En, (25.0, 20.0)),
+            ("用量", 11.0, En, (16.0, 12.0)),
+            ("使用量の分布", 10.0, Ja, (15.0, 11.0)),
+            ("使用量の分布", 13.12, Ja, (21.0, 15.0)),
+            ("使用量の分布", 14.4, Ja, (22.0, 16.0)),
+            ("使用量の分布", 15.68, Ja, (24.0, 18.0)),
+            ("사용량 분석", 11.0, Ko, (14.0, 11.0)),
+            ("사용량 분석", 12.0, Ko, (16.0, 12.0)),
+            ("사용량 분석", 15.68, Ko, (21.0, 16.0)),
+        ] {
+            assert_eq!(line(text, size, None, language), expected, "{text} {size}");
+        }
     }
 
     #[test]

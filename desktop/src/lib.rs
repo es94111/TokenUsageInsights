@@ -7,6 +7,7 @@ pub mod calc;
 pub mod chart;
 pub mod i18n;
 pub mod lane;
+pub mod link;
 pub mod panel;
 pub mod report;
 pub mod settings;
