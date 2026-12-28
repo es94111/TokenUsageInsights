@@ -58,6 +58,8 @@ fn parse_token_stats(usage: &Value) -> Option<TokenStats> {
     let output = value_as_u64(usage.get("output")).unwrap_or(0);
     let cache_read = value_as_u64(usage.get("cacheRead"));
     let cache_write = value_as_u64(usage.get("cacheWrite"));
+    // 保存 1 小時的寫入比較貴，只有 Anthropic 會分開列出。
+    let cache_write_1h = value_as_u64(usage.get("cacheWrite1h"));
     let reasoning = value_as_u64(usage.get("reasoning"));
     let total = value_as_u64(usage.get("totalTokens")).unwrap_or_else(|| {
         input
@@ -75,8 +77,8 @@ fn parse_token_stats(usage: &Value) -> Option<TokenStats> {
         output,
         cache_read: cache_read.filter(|value| *value > 0),
         cache_write: cache_write.filter(|value| *value > 0),
-        cache_write_5m: None,
-        cache_write_1h: None,
+        cache_write_5m: cache_write_1h.map(|long| cache_write.unwrap_or(0).saturating_sub(long)),
+        cache_write_1h,
         reasoning: reasoning.filter(|value| *value > 0),
         total,
     })
@@ -88,6 +90,56 @@ pub(crate) fn parse_reported_cost(usage: &Value) -> Option<f64> {
         .and_then(|cost| cost.get("total"))
         .and_then(Value::as_f64)
         .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// 這一行花費的用量，以及它屬於哪個模型。
+pub(crate) struct Spent<'a> {
+    pub usage: Option<&'a Value>,
+    pub model: Model<'a>,
+}
+
+pub(crate) enum Model<'a> {
+    Named(Option<&'a str>),
+    /// 摘要由對話當時的模型產生。
+    Current,
+    /// 工具或外掛自行呼叫的模型，記錄沒有寫明。
+    Unknown,
+}
+
+/// 回覆以外，壓縮摘要、分支摘要、快取保溫與工具也會另外花費用量。
+///
+/// 每一個回傳值占用一個回合編號；用量與對話內容都用這個規則編號，兩邊才會對得起來。
+pub(crate) fn spent(entry: &Value) -> Option<Spent<'_>> {
+    let usage = entry.get("usage").filter(|usage| usage.is_object());
+    match entry.get("type").and_then(Value::as_str)? {
+        "message" => {
+            let message = entry.get("message")?;
+            let usage = message.get("usage").filter(|usage| usage.is_object());
+            match message.get("role").and_then(Value::as_str)? {
+                "assistant" => Some(Spent {
+                    usage,
+                    model: Model::Named(message.get("model").and_then(Value::as_str)),
+                }),
+                "toolResult" => usage.map(|usage| Spent {
+                    usage: Some(usage),
+                    model: Model::Unknown,
+                }),
+                _ => None,
+            }
+        }
+        "usage" => usage.map(|usage| Spent {
+            usage: Some(usage),
+            model: Model::Named(entry.get("model").and_then(Value::as_str)),
+        }),
+        "compaction" | "branch_summary" => usage.map(|usage| Spent {
+            usage: Some(usage),
+            model: match entry.get("fromHook").and_then(Value::as_bool) {
+                Some(true) => Model::Unknown,
+                _ => Model::Current,
+            },
+        }),
+        _ => None,
+    }
 }
 
 struct SessionHeaderInfo {
@@ -145,10 +197,9 @@ fn read_session_header(path: &Path) -> SessionHeaderInfo {
 }
 
 /// Parses one Pi/OMP session JSONL file into per-turn [`UsageEntry`] rows.
-/// Each assistant message that carries a `usage` object is treated as a
-/// complete, self-contained turn (Pi/OMP already report token counts and
-/// cost per assistant turn, unlike providers that require delta accumulation
-/// across streaming chunks).
+/// Every record accepted by [`spent`] is a complete, self-contained turn
+/// (Pi/OMP already report token counts and cost per call, unlike providers
+/// that require delta accumulation across streaming chunks).
 pub(crate) fn parse_session_usage_file(
     path: &Path,
     source_kind: &str,
@@ -159,8 +210,9 @@ pub(crate) fn parse_session_usage_file(
     let header = read_session_header(path);
     let transcript_path = path.to_string_lossy().into_owned();
     let mut entries = Vec::new();
-    let mut turn_no = 1u32;
+    let mut turn_no = 0u32;
     let mut session_name: Option<String> = None;
+    let mut current_model: Option<String> = None;
 
     for line in reader.lines() {
         let Ok(line) = line else {
@@ -184,26 +236,34 @@ pub(crate) fn parse_session_usage_file(
             continue;
         }
 
-        if entry_type != "message" {
+        if entry_type == "model_change" {
+            // Pi 寫 `modelId`，OMP 寫 `model`。
+            let changed = entry_value
+                .get("modelId")
+                .or_else(|| entry_value.get("model"));
+            current_model = changed.and_then(Value::as_str).map(str::to_string);
             continue;
         }
-        let Some(message) = entry_value.get("message") else {
+
+        let Some(spent) = spent(&entry_value) else {
             continue;
         };
-        if message.get("role").and_then(Value::as_str) != Some("assistant") {
-            continue;
+        turn_no += 1;
+        let model = match spent.model {
+            Model::Named(model) => model.map(str::to_string),
+            Model::Current => current_model.clone(),
+            Model::Unknown => None,
+        };
+        if entry_type == "message" && model.is_some() {
+            current_model.clone_from(&model);
         }
-        let Some(usage) = message.get("usage") else {
+        let Some(usage) = spent.usage else {
             continue;
         };
         let Some(tokens) = parse_token_stats(usage) else {
             continue;
         };
         let reported_cost_usd = parse_reported_cost(usage);
-        let model = message
-            .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let timestamp = entry_value
             .get("timestamp")
             .and_then(Value::as_str)
@@ -237,7 +297,6 @@ pub(crate) fn parse_session_usage_file(
             agent_role: None,
             reasoning_effort: None,
         });
-        turn_no += 1;
     }
 
     Ok(entries)
@@ -352,6 +411,58 @@ mod tests {
         assert_eq!(
             entry.cost.as_ref().and_then(|cost| cost.reported_cost_usd),
             Some(0.0031)
+        );
+    }
+
+    #[test]
+    fn every_kind_of_spending_is_counted_with_its_model() {
+        let root = temp_jsonl_path("spending");
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("session.jsonl");
+        let usage = |input: u64| {
+            serde_json::json!({"input": input, "output": 1, "cacheRead": 0, "cacheWrite": 300,
+                "cacheWrite1h": 100, "totalTokens": input + 301, "cost": {"total": 0}})
+        };
+        let lines = [
+            serde_json::json!({"type": "session", "id": "s", "cwd": "/tmp/project"}),
+            serde_json::json!({"type": "model_change", "modelId": "model-a"}),
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "model": "model-a", "usage": usage(1)}}),
+            // 中斷的回覆沒有用量，但仍占一個回合。
+            serde_json::json!({"type": "message", "message": {"role": "assistant", "model": "model-a"}}),
+            serde_json::json!({"type": "message", "message": {"role": "toolResult", "usage": usage(3)}}),
+            serde_json::json!({"type": "compaction", "summary": "s", "usage": usage(4)}),
+            serde_json::json!({"type": "compaction", "summary": "s", "fromHook": true, "usage": usage(5)}),
+            serde_json::json!({"type": "compaction", "summary": "s"}),
+            serde_json::json!({"type": "model_change", "modelId": "model-b"}),
+            serde_json::json!({"type": "branch_summary", "summary": "s", "usage": usage(6)}),
+            serde_json::json!({"type": "usage", "kind": "cache_warm", "provider": "p", "model": "model-c", "usage": usage(7)}),
+        ];
+        fs::write(&path, lines.map(|line| format!("{line}\n")).concat()).unwrap();
+
+        let entries = parse_session_usage_file(&path, SOURCE_KIND).unwrap();
+
+        fs::remove_dir_all(&root).ok();
+        let found: Vec<_> = entries
+            .iter()
+            .map(|entry| {
+                let tokens = entry.tokens.as_ref().unwrap();
+                assert_eq!(
+                    (tokens.cache_write_5m, tokens.cache_write_1h),
+                    (Some(200), Some(100))
+                );
+                (entry.turn_no, tokens.input, entry.model.as_deref())
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (1, 1, Some("model-a")),
+                (3, 3, None),
+                (4, 4, Some("model-a")),
+                (5, 5, None),
+                (6, 6, Some("model-b")),
+                (7, 7, Some("model-c")),
+            ]
         );
     }
 

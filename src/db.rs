@@ -356,6 +356,8 @@ const COPILOT_CACHED_INPUT_MIGRATION_KEY: &str = "migration:copilot_cached_input
 const CLAUDE_SHARED_HISTORY_MIGRATION_KEY: &str = "migration:claude_shared_history_v1";
 /// 同一次 Copilot 呼叫曾同時記在上層對話與子代理。
 const COPILOT_SUBAGENT_TWIN_MIGRATION_KEY: &str = "migration:copilot_subagent_twins_v1";
+/// 重新讀取 Pi 與 OMP 的記錄檔，補上摘要、快取保溫的用量與 1 小時的快取寫入。
+const PI_ALL_SPENDING_MIGRATION_KEY: &str = "migration:pi_all_spending_v1";
 const CLAUDE_CACHE_WRITE_PRICING_MIGRATION_KEY: &str = "migration:claude_cache_write_pricing_v1";
 const SESSION_NAME_SELECTION_MIGRATION_KEY: &str = "migration:session_name_selection_v1";
 static IMPORT_BATCH_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1518,6 +1520,14 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
         COPILOT_SUBAGENT_TWIN_MIGRATION_KEY,
         remove_copilot_subagent_twins,
     )?;
+    run_once(conn, PI_ALL_SPENDING_MIGRATION_KEY, |conn| {
+        // 記錄檔已經不在的對話保留原本的用量。
+        conn.execute(
+            "DELETE FROM sync_state WHERE filename LIKE 'pi:%' OR filename LIKE 'omp:%'",
+            [],
+        )?;
+        Ok(0)
+    })?;
 
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS search_indexed_files (
@@ -8030,14 +8040,14 @@ fn insert_usage_entries(
         tx.execute(
             "INSERT INTO usage_entries (
                     assistant_type, source_kind, usage_identity, timestamp, date, session_id, session_name, transcript_path, cwd, version, turn_no, model, model_id,
-                    tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_reasoning, tokens_total,
-                    delta_input, delta_output, delta_cache_read, delta_cache_write, delta_reasoning, delta_total,
+                    tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, tokens_cache_write_5m, tokens_cache_write_1h, tokens_reasoning, tokens_total,
+                    delta_input, delta_output, delta_cache_read, delta_cache_write, delta_cache_write_5m, delta_cache_write_1h, delta_reasoning, delta_total,
                     duration_ms, premium_requests, reported_cost_usd, reasoning_effort, source_dir_key,
                     parent_session_id, agent_nickname, agent_role
                 ) VALUES (
                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
-                    ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?, ?, ?, ?,
                     ?, ?, ?, ?, ?,
                     ?, ?, ?
                 )",
@@ -8059,12 +8069,16 @@ fn insert_usage_entries(
                 tokens.map(|value| value.output as i64),
                 tokens.and_then(|value| value.cache_read.map(|v| v as i64)),
                 tokens.and_then(|value| value.cache_write.map(|v| v as i64)),
+                tokens.and_then(|value| value.cache_write_5m.map(|v| v as i64)),
+                tokens.and_then(|value| value.cache_write_1h.map(|v| v as i64)),
                 tokens.and_then(|value| value.reasoning.map(|v| v as i64)),
                 tokens.map(|value| value.total as i64),
                 delta.map(|value| value.input as i64),
                 delta.map(|value| value.output as i64),
                 delta.and_then(|value| value.cache_read.map(|v| v as i64)),
                 delta.and_then(|value| value.cache_write.map(|v| v as i64)),
+                delta.and_then(|value| value.cache_write_5m.map(|v| v as i64)),
+                delta.and_then(|value| value.cache_write_1h.map(|v| v as i64)),
                 delta.and_then(|value| value.reasoning.map(|v| v as i64)),
                 delta.map(|value| value.total as i64),
                 cost.and_then(|value| value.total_api_duration_ms.map(|v| v as i64)),
@@ -27491,6 +27505,46 @@ mod tests {
             .unwrap();
         assert_eq!(count_after_resync, 1);
 
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pi_sessions_from_older_versions_are_read_again() {
+        let root = temp_jsonl_path("pi-reread");
+        let session_dir = root.join("agent").join("sessions").join("--tmp--p");
+        fs::create_dir_all(&session_dir).unwrap();
+        fs::write(
+            session_dir.join("a.jsonl"),
+            concat!(
+                r#"{"type":"session","version":3,"id":"s","timestamp":"2026-12-03T14:00:00.000Z","cwd":"/tmp/p"}"#, "\n",
+                r#"{"type":"message","timestamp":"2026-12-03T14:00:02.000Z","message":{"role":"assistant","model":"m","usage":{"input":10,"output":5,"cacheWrite":30,"cacheWrite1h":20,"totalTokens":45}}}"#, "\n",
+                r#"{"type":"compaction","timestamp":"2026-12-03T14:00:03.000Z","summary":"s","usage":{"input":1,"output":1,"totalTokens":2}}"#, "\n"
+            ),
+        )
+        .unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_pi_usage_logs(&mut conn, &root).unwrap();
+        // 舊版只留下回覆，也沒有 1 小時的快取寫入。
+        conn.execute_batch(
+            "DELETE FROM usage_entries WHERE turn_no = 2;
+             UPDATE usage_entries SET delta_cache_write_5m = NULL, delta_cache_write_1h = NULL;
+             DELETE FROM sync_state WHERE filename = 'migration:pi_all_spending_v1';",
+        )
+        .unwrap();
+
+        init_db(&conn).unwrap();
+        sync_pi_usage_logs(&mut conn, &root).unwrap();
+
+        let (rows, total, short, long): (u64, u64, u64, u64) = conn
+            .query_row(
+                "SELECT COUNT(*), SUM(delta_total), SUM(delta_cache_write_5m), SUM(delta_cache_write_1h)
+                 FROM usage_entries WHERE assistant_type = 'pi'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!((rows, total, short, long), (2, 47, 10, 20));
         let _ = fs::remove_dir_all(root);
     }
 

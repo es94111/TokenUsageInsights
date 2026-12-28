@@ -3221,7 +3221,7 @@ fn parse_pi_family_timeline(
     metadata: &mut HashMap<String, serde_json::Value>,
     session_label: &str,
 ) {
-    let mut turn_no = 1u32;
+    let mut turn_no = 0u32;
     let mut current_model = UNKNOWN_MODEL.to_string();
     let mut tool_indices: HashMap<String, usize> = HashMap::new();
     let mut session_started = false;
@@ -3242,6 +3242,9 @@ fn parse_pi_family_timeline(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        if crate::pi::spent(&entry).is_some() {
+            turn_no += 1;
+        }
 
         if entry_type == "session" {
             if !session_started {
@@ -3306,7 +3309,7 @@ fn parse_pi_family_timeline(
                         timestamp,
                         prompt,
                         context: None,
-                        turn_no,
+                        turn_no: turn_no + 1,
                     });
                 }
             }
@@ -3385,7 +3388,6 @@ fn parse_pi_family_timeline(
                         reasoning_effort: None,
                     });
                 }
-                turn_no += 1;
             }
             "toolResult" => {
                 let call_id = message
@@ -4187,6 +4189,30 @@ mod pi_family_tests {
             tool_step,
             Some(("file.txt".to_string(), "success".to_string()))
         );
+    }
+
+    #[test]
+    fn pi_replies_after_a_paid_summary_keep_their_own_usage() {
+        let reader = make_reader(&[
+            r#"{"type":"message","message":{"role":"user","content":"first"}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"one"}],"model":"m","usage":{"input":1}}}"#,
+            r#"{"type":"compaction","summary":"short","usage":{"input":2}}"#,
+            r#"{"type":"message","message":{"role":"user","content":"second"}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":"two"}],"model":"m","usage":{"input":3}}}"#,
+        ]);
+        let (mut timeline, mut metadata) = (Vec::new(), HashMap::new());
+
+        parse_pi_timeline(reader, &HashMap::new(), &mut timeline, &mut metadata);
+
+        let turns: Vec<_> = timeline
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::UserPrompt { turn_no, .. }
+                | TimelineItem::AgentReply { turn_no, .. } => Some(*turn_no),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(turns, [1, 1, 3, 3]);
     }
 
     #[test]
