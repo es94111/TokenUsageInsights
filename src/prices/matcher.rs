@@ -74,6 +74,19 @@ fn vendor(name: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
+/// 工具本身就有提供這個廠牌的模型，不需要使用者另外接其他平台。
+fn offers(agent: &str, platform: &str) -> bool {
+    match agent {
+        "codex" => platform == "openai",
+        "claude" => platform == "anthropic",
+        "antigravity" => ["google", "anthropic", "openai"].contains(&platform),
+        "grok" => platform == "xai",
+        "muse" => platform == "meta",
+        "mcode" => platform == "minimax",
+        _ => false,
+    }
+}
+
 /// 小寫，並把空格、`.`、`_`、`:` 統一成 `-`。數字不會黏在一起，因此 `gpt-62` 不等於
 /// `gpt-6.2`。其他字元原樣保留，讓不認識的名稱無法比對成功。
 fn canonical(name: &str) -> String {
@@ -301,7 +314,11 @@ impl PriceIndex {
                 candidates.push(("cursor", &name, None));
                 candidates.extend(vendor(plain).map(|v| (v, plain, None)));
             }
-            (None, _) => candidates.extend(vendor(&name).map(|v| (v, &*name, None))),
+            // 用了工具沒有提供的模型，代表接了其他平台，記錄沒有寫明是哪一家。
+            (None, _) => candidates.extend(vendor(&name).map(|platform| {
+                let doubt = (!offers(agent, platform)).then_some(Doubt::Platform);
+                (platform, &*name, doubt)
+            })),
         }
         for (platform, name, doubt) in candidates {
             if let Some(mut found) = self.on_platform(platform, name) {

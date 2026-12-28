@@ -620,14 +620,14 @@ fn increase(previous: &TokenStats, current: &TokenStats) -> Option<TokenStats> {
 /// 有些舊記錄只有累計值。必須先拆成每一列的增量，再用各自的時間計價；直接用最後的
 /// 累計值計算，改價後的價格就會套用到更早的用量。
 fn usage_increments(entries: &[&UsageEntry]) -> Vec<(usize, TokenStats)> {
-    let deltas: Vec<(usize, TokenStats)> = entries
-        .iter()
-        .enumerate()
-        .filter_map(|(index, entry)| Some((index, entry.delta_tokens.clone()?)))
-        .filter(|(_, tokens)| has_usage(tokens))
-        .collect();
-    if !deltas.is_empty() {
-        return deltas;
+    // 新增為 0 是有意義的，例如複製過來的歷史；只有完全沒有增量的記錄才看累計值。
+    if entries.iter().any(|entry| entry.delta_tokens.is_some()) {
+        return entries
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| Some((index, entry.delta_tokens.clone()?)))
+            .filter(|(_, tokens)| has_usage(tokens))
+            .collect();
     }
 
     let mut totals: Vec<(usize, &TokenStats)> = entries

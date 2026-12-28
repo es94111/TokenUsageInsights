@@ -250,14 +250,26 @@ function baseRate(rates) {
   return rates.find((rate) => !rate.mode && !rate.min_prompt_tokens && !rate.weekday_hours_utc);
 }
 
+const FIELDS = ['input', 'output', 'cache_read', 'cache_write.default', 'cache_write.5m', 'cache_write.1h', 'cache_write.30m', 'cache_write.12h'];
+const valueOf = (rate, field) => field.split('.').reduce((value, key) => value?.[key], rate);
+const sameBand = (a, b) => ['mode', 'min_prompt_tokens'].every((key) => a[key] === b[key]) && isDeepStrictEqual(a.weekday_hours_utc, b.weekday_hours_utc);
+
+// 第二個來源只列出基本價格，其他價格要靠彼此的比例與改價前後的差距檢查。
 function suspicious(before, after) {
-  const next = baseRate(after);
-  if (!next.input || !next.output) return '價格為 0';
-  if (next.cache_read > next.input) return '快取讀取比一般輸入貴';
-  const previous = before && baseRate(before);
-  for (const field of ['input', 'output', 'cache_read']) {
-    const [a, b] = [previous?.[field], next[field]];
-    if (a && b !== undefined && (b >= a * 10 || b * 10 <= a)) return `${field} 從 ${a} 變成 ${b}`;
+  const base = baseRate(after);
+  if (!base.input || !base.output) return '價格為 0';
+  for (const rate of after) {
+    const name = [rate.mode, rate.min_prompt_tokens && `${rate.min_prompt_tokens} 以上`].filter(Boolean).join('、') || '基本價格';
+    if (rate.cache_read > rate.input) return `${name}：快取讀取比一般輸入貴`;
+    for (const field of FIELDS) {
+      const value = valueOf(rate, field);
+      if (value === undefined) continue;
+      if (field.startsWith('cache_write') && value > rate.input * 3) return `${name}：${field} 超過輸入的 3 倍`;
+      const usual = valueOf(base, field);
+      if (usual && (value > usual * 10 || value * 10 < usual)) return `${name}：${field} 是 ${value}，基本價格是 ${usual}`;
+      const old = before && valueOf(before.find((other) => sameBand(other, rate)) ?? {}, field);
+      if (old && (value >= old * 10 || value * 10 <= old)) return `${name}：${field} 從 ${old} 變成 ${value}`;
+    }
   }
   return null;
 }
@@ -267,26 +279,41 @@ function suspicious(before, after) {
 export function update(book, feed, confirm, now, acceptAll = false) {
   const next = structuredClone(book);
   const report = { changed: [], added: [], held: [], unconfirmed: [] };
+  const pending = {};
   for (const [key, offer] of Object.entries(feed)) {
     const known = next.models[key];
     const started = known?.periods.filter((period) => !period.from || Date.parse(period.from) <= now) ?? [];
     const current = started.at(-1);
     const sameNow = current && isDeepStrictEqual(current.rates, offer.current);
     if (!sameNow) {
+      // 等待確認的期間，記住新價格是什麼時候出現的。
+      const seen = book.pending?.[key] ?? [book.generated_at, iso(now)];
       const second = confirm(key, offer.current);
       const problem = suspicious(current?.rates, offer.current) ?? (second ? null : '沒有第二個來源確認');
       if (problem && !(acceptAll && known)) {
+        if (known) pending[key] = seen;
         if (known) report.held.push({ key, problem, from: current.rates, to: offer.current });
         else report.unconfirmed.push(key);
         continue;
       }
       const source = second ? `models.dev 與 ${second}` : 'models.dev，經人工確認';
-      // 只知道是在兩次檢查之間改的，這段期間的費用會標示為推估。
+      // 只知道是在兩次檢查之間改的，這段期間的費用會標示為推估。晚幾天才確認時，
+      // 從第一次看到的時間開始生效。新模型不知道更早有沒有改過價，之前的用量也標示為推估。
       started.push(known
-        ? { from: iso(now), uncertain: [book.generated_at, iso(now)], rates: offer.current, source }
-        : { rates: offer.current, source });
+        ? { from: seen[1], uncertain: seen, rates: offer.current, source }
+        : { uncertain: ['2020-01-01T00:00:00Z', iso(now)], rates: offer.current, source });
     }
-    const periods = [...started, ...offer.future];
+    // 還沒生效的價格沒有第二個來源可以核對，差距不合理時先不收錄。
+    const future = [];
+    for (const period of offer.future) {
+      const problem = suspicious((future.at(-1) ?? started.at(-1)).rates, period.rates);
+      if (problem) {
+        report.held.push({ key, problem: `${period.from} 起，${problem}`, from: started.at(-1).rates, to: period.rates });
+        break;
+      }
+      future.push(period);
+    }
+    const periods = [...started, ...future];
     const entry = { periods, ...(offer.notModeled.length && { not_modeled: offer.notModeled }) };
     if (isDeepStrictEqual(known, entry)) continue;
     next.models[key] = entry;
@@ -295,6 +322,8 @@ export function update(book, feed, confirm, now, acceptAll = false) {
   // 來源移除的模型保留原價，過去的用量仍然需要。
   if (report.changed.length || report.added.length) next.revision += 1;
   next.generated_at = iso(now);
+  if (Object.keys(pending).length) next.pending = pending;
+  else delete next.pending;
   next.models = Object.fromEntries(Object.entries(next.models).sort(([a], [b]) => (a < b ? -1 : 1)));
   return { book: next, report };
 }

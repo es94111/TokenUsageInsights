@@ -60,11 +60,47 @@ test('announced future prices may be corrected until they start', () => {
   assert.deepEqual(report.changed, []);
 });
 
+test('a change confirmed days later starts when it was first seen', () => {
+  const start = book([{ rates: flat(1, 10) }]);
+  const feed = { 'openai/gpt-x': offer(flat(1, 5)) };
+  const first = update(start, feed, never, NOW).book;
+  assert.deepEqual(first.pending, { 'openai/gpt-x': [YESTERDAY, '2026-12-20T12:00:00Z'] });
+  const day = 24 * 3_600_000;
+  const second = update(first, feed, never, NOW + day).book;
+  assert.deepEqual(second.pending, first.pending);
+  const { book: next } = update(second, feed, always, NOW + 4 * day);
+  const added = next.models['openai/gpt-x'].periods.at(-1);
+  assert.equal(added.from, '2026-12-20T12:00:00Z');
+  assert.deepEqual(added.uncertain, [YESTERDAY, '2026-12-20T12:00:00Z']);
+  assert.equal(next.pending, undefined);
+});
+
+test('every price in a change is checked, not only the base price', () => {
+  const start = book([{ rates: flat(1, 10, 0.1) }]);
+  const [base] = flat(1, 10, 0.1);
+  for (const rates of [
+    [{ ...base, cache_write: { default: 125 } }],
+    [base, { ...base, min_prompt_tokens: 200_001, input: 200 }],
+    [base, { ...base, min_prompt_tokens: 200_001, cache_read: 5 }],
+  ]) {
+    const { report } = update(start, { 'openai/gpt-x': offer(rates) }, always, NOW);
+    assert.equal(report.held.length, 1, JSON.stringify(rates));
+  }
+  const usual = [{ ...base, cache_write: { '5m': 1.25, '1h': 2 } }, { ...base, min_prompt_tokens: 200_001, input: 2, output: 15 }];
+  assert.deepEqual(update(start, { 'openai/gpt-x': offer(usual) }, always, NOW).report.changed, ['openai/gpt-x']);
+  // 已公告的未來價格也一樣。
+  const later = { from: '2027-01-01T08:00:00Z', rates: flat(100, 1000, 10), source: 'models.dev' };
+  const { book: next, report } = update(start, { 'openai/gpt-x': offer(flat(1, 10, 0.1), [later]) }, always, NOW);
+  assert.equal(report.held.length, 1);
+  assert.equal(next.models['openai/gpt-x'].periods.length, 1);
+});
+
 test('new models need a second source and removed models keep their prices', () => {
   const start = book([{ rates: flat(1, 10) }]);
   assert.deepEqual(update(start, { 'openai/gpt-y': offer(flat(2, 4)) }, never, NOW).report.unconfirmed, ['openai/gpt-y']);
   const { book: next } = update(start, { 'openai/gpt-y': offer(flat(2, 4)) }, always, NOW);
   assert.deepEqual(Object.keys(next.models), ['openai/gpt-x', 'openai/gpt-y']);
+  assert.deepEqual(next.models['openai/gpt-y'].periods[0].uncertain, ['2020-01-01T00:00:00Z', '2026-12-20T12:00:00Z']);
 });
 
 test('conditions expand to modes, prompt sizes, weekday peaks and announced dates', () => {
