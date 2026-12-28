@@ -149,14 +149,14 @@ fn promotions_apply_only_while_they_were_announced() {
             "glm-5.3-flash",
             "2026-09-09T15:59:59Z",
             0.25,
-            vec![],
+            vec![Doubt::Platform],
         ),
         (
             "claude",
             "glm-5.3-flash",
             "2026-09-09T16:00:00Z",
             0.5,
-            vec![],
+            vec![Doubt::Platform],
         ),
     ] {
         let charge = index
@@ -355,6 +355,19 @@ fn guesses_are_marked_as_estimates() {
     };
     assert_eq!(doubts("codex", "gpt-4o-2024-05-13"), [Doubt::DatedVersion]);
     assert_eq!(doubts("copilot", "claude-opus-5.6"), [Doubt::Platform]);
+    // 工具沒有提供的模型，要標示付費平台是推定的。
+    for (agent, model, doubt) in [
+        ("codex", "gpt-6.2-sol", false),
+        ("codex", "claude-opus-5-5", true),
+        ("claude", "claude-opus-5-6", false),
+        ("claude", "glm-5.3-flash", true),
+        ("antigravity", "claude-opus-5-5", false),
+        ("pi", "claude-opus-5-6", true),
+        ("pi", "anthropic/claude-opus-5-6", false),
+    ] {
+        let expected: &[_] = if doubt { &[Doubt::Platform] } else { &[] };
+        assert_eq!(doubts(agent, model), expected, "{agent} {model}");
+    }
 
     let long = Tokens {
         input: 300_000,

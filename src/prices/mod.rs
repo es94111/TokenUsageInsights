@@ -123,6 +123,9 @@ pub struct PriceBook {
     pub models: BTreeMap<String, ModelPrices>,
     /// 完整名稱對應到 `models` 的鍵，不支援萬用字元。
     pub aliases: BTreeMap<String, String>,
+    /// 還沒確認的改價：改價前最後一次檢查，以及第一次看到新價格的時間。只給發布端使用。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending: BTreeMap<String, (DateTime<Utc>, DateTime<Utc>)>,
 }
 
 /// 隨程式發行的價格檔；第一次下載之前與離線時使用。
@@ -149,6 +152,7 @@ impl PriceBook {
             generated_at: DateTime::UNIX_EPOCH,
             models: BTreeMap::new(),
             aliases: BTreeMap::new(),
+            pending: BTreeMap::new(),
         }
     }
 
