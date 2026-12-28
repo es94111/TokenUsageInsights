@@ -598,6 +598,7 @@ impl Panel {
         let (older, tint) = button("older", names[0], window, cx);
         let older = older
             .flex_1()
+            .tooltip(ui::hint(names[0].into()))
             .on_click(cx.listener(|this, _, _, cx| this.step(-1, cx)))
             .child(icon("chevron-left", 16.8, tint));
         let (now, tint) = button("now", names[1], window, cx);
@@ -609,6 +610,7 @@ impl Panel {
         let (newer, tint) = button("newer", names[2], window, cx);
         let newer = newer
             .flex_1()
+            .tooltip(ui::hint(names[2].into()))
             .on_click(cx.listener(|this, _, _, cx| this.step(1, cx)))
             .child(icon("chevron-right", 16.8, tint));
 
@@ -619,6 +621,7 @@ impl Panel {
             .bind(div())
             .role(Role::Button)
             .aria_label(t(k::RELOAD_DATA, cx))
+            .tooltip(ui::hint(t(k::RELOAD_DATA, cx).into()))
             .on_click(cx.listener(|this, _, _, cx| this.reload(cx)))
             .relative()
             .top(px(-hot.lift()))

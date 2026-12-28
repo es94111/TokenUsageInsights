@@ -347,6 +347,15 @@ impl Panel {
             )
             .role(Role::Row)
             .aria_label(format!("{date} · {} · {}", texts[5], cost.spoken()))
+            // 其他欄位放在說明裡，報讀時才不會每一列都很長。
+            .aria_description(
+                heads[1..5]
+                    .iter()
+                    .zip(&texts[1..5])
+                    .map(|((_, name), text)| format!("{} {text}", t(*name, cx)))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            )
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| this.open_part(&date, cx)))
             .children(cells)

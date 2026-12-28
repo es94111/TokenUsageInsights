@@ -16,9 +16,9 @@ use crate::{
     ui::{self, Hot, framed_logo, label, mono, slot},
 };
 use gpui_kit::{
-    AnyElement, App, Context, Div, ElementId, IntoElement, ListAlignment, ListState,
-    ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Task,
-    Window, div, list, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, Div, ElementId, InteractiveElement as _, IntoElement, ListAlignment,
+    ListState, ParentElement as _, Role, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, Window, div, list, prelude::FluentBuilder as _, px,
 };
 use std::{collections::BTreeMap, rc::Rc};
 use token_usage_insights::{handlers::ModelSessionDetail, reporting::MonthlyModelSummary};
@@ -564,7 +564,14 @@ impl Panel {
                             )
                             .children(device.map(|name| badge(name, false, cx))),
                     )
-                    .child(mono(path, 10.72, ui::MEDIUM, colors.muted).cut()),
+                    .child(
+                        div()
+                            .id(("session-path", ix))
+                            .flex()
+                            .min_w_0()
+                            .tooltip(ui::hint(path.clone().into()))
+                            .child(mono(path, 10.72, ui::MEDIUM, colors.muted).cut()),
+                    ),
             )
             .child(end(74.0).child(mono(time, 11.2, ui::MEDIUM, colors.secondary)))
             .child(end(72.0).child(mono(tokens, 11.2, ui::BOLD, colors.gold)))

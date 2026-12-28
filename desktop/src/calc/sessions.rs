@@ -202,8 +202,9 @@ pub fn summary<'a>(sessions: impl Iterator<Item = &'a SessionSummary>) -> DaySum
         sum.total_cache_read_tokens += session.total_cache_read_tokens;
         sum.total_cache_write_tokens += session.total_cache_write_tokens;
         sum.total_reasoning_tokens += session.total_reasoning_tokens;
-        sum.total_duration_ms += session.duration_ms;
-        sum.total_requests += session.total_requests;
+        // 記錄檔的數字可能大得不合理。
+        sum.total_duration_ms = sum.total_duration_ms.saturating_add(session.duration_ms);
+        sum.total_requests = sum.total_requests.saturating_add(session.total_requests);
         sum.total_cost_usd += session.cost_usd;
         sum.estimated_cost_usd += session.estimated_cost_usd;
         sum.unpriced_tokens += session.unpriced_tokens;

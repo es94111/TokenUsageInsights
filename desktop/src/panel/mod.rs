@@ -75,7 +75,6 @@ fn margin(window: &Window) -> f32 {
     if is_narrow(window) { 20.0 } else { 32.0 }
 }
 
-/// 這麼窄時側欄平常收起，打開時蓋在內容上面。
 /// 後端的錯誤是「中文說明: 原因」。畫面已經用目前的語言說明是什麼失敗，其他語言只留原因。
 fn reason(error: &str, language: i18n::Lang) -> &str {
     let chinese = matches!(language, i18n::Lang::ZhTw | i18n::Lang::ZhCn);
@@ -85,6 +84,7 @@ fn reason(error: &str, language: i18n::Lang) -> &str {
     }
 }
 
+/// 這麼窄時側欄平常收起，打開時蓋在內容上面。
 fn is_narrow(window: &Window) -> bool {
     f32::from(window.viewport_size().width) <= 992.0
 }
@@ -329,9 +329,6 @@ impl Panel {
                 if kind.is_some_and(|kind| kind != discriminant(&period)) {
                     // 工作目錄只有日報才有。
                     self.close_choices(popup::Which::Folder);
-                }
-                let before = self.page.as_ref().map(|page| page.query.period.is_year());
-                if before != Some(period.is_year()) {
                     // 月報與年報共用一個表格，換報表時回到預設的排序。
                     self.days = monthly::Sort::default();
                 }
@@ -366,7 +363,8 @@ impl Panel {
                 }
             }
             Err(error) => {
-                let error = reason(&error, i18n::lang(cx)).to_string();
+                // 錯誤可能夾帶好幾行的查詢內容；換行會讓文字排版出錯。
+                let error = ui::one_line(reason(&error, i18n::lang(cx)));
                 self.live.finished(false);
                 self.asked = false;
                 match &self.page {

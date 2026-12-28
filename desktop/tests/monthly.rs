@@ -319,7 +319,7 @@ async fn a_failed_reload_keeps_the_page_that_is_still_shown(cx: &mut TestAppCont
     let database = Database::new("failed");
     let load = Arc::new(|conn: &Connection, query: &Query| {
         if query.period.text().as_deref() == Some("2026-11") {
-            return Err("disk I/O error".to_string());
+            return Err("disk I/O error\n in SELECT *\r\n FROM usage".to_string());
         }
         report::load(conn, query)
     });
@@ -339,7 +339,7 @@ async fn a_failed_reload_keeps_the_page_that_is_still_shown(cx: &mut TestAppCont
                 .to_string()
         })
         .unwrap();
-    assert!(toast.contains("disk I/O error"), "{toast}");
+    assert!(toast.contains("disk I/O error  in SELECT"), "{toast}");
 }
 
 #[gpui_kit::test]
@@ -411,7 +411,7 @@ async fn a_year_adds_up_its_months_and_opens_them(cx: &mut TestAppContext) {
     }
     assert!(row(window, ("day", 0), cx).unwrap().starts_with("2026-11"));
 
-    // 點 11 月開啟月報，表格回到依日期排序；再切回年度仍是同一年。
+    // 點 11 月開啟月報，表格回到依日期排序；再切回年度仍是同一年，也回到預設的排序。
     click_row(window, ("day", 0), cx);
     settle(cx, |cx| is_ready(&view, cx));
     assert_eq!(label(window, "period", cx), "2026-11");
