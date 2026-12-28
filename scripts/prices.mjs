@@ -3,8 +3,10 @@
 //
 // 規則：已經生效的價格不可修改，只能往後新增時段，所以新價格不會改到更早的用量。
 // models.dev 提供完整價格，但必須與官方頁面或 LiteLLM 一致才採用；其餘變更列為待確認。
-// 官方頁面列出的每一個價格都以官方頁面為準，models.dev 還沒更新時也會發現。
-// 兩次核對之間才開始的預告價格，要等核對時確實生效才算歷史；延後或取消時會拿掉。
+// 官方頁面列出的每一個價格都以官方頁面為準，models.dev 還沒更新時也會發現。長提示的門檻、
+// 尖峰時段，以及頁面有列而價格檔沒有的價格也一樣。
+// 兩次核對之間才開始的預告價格，要等核對時確實生效才算歷史。預告消失、改期或改金額時，
+// 官方頁面沒有寫明就保留原本的預告，並列為待確認。
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -31,35 +33,70 @@ const PLATFORMS = {
   'ollama-cloud': (id) => [`ollama/${id}:cloud`, `ollama/${id}`],
 };
 
-// Google 的頁面改用 HTML 表格，第一個 `Standard` 表格的最後一欄是付費價格。
+// 一張 Google 價格表的三種價格，最後一欄是付費價格。
+function googleCells(table) {
+  const row = {};
+  for (const [, cells] of table.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
+    const [label, ...values] = [...cells.matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((cell) => cell[1].replace(/\s+/g, ' ').trim());
+    const field = [['Input price', 'input'], ['Output price', 'output'], ['Context caching price', 'cached']]
+      .find(([title]) => label.startsWith(title))?.[1];
+    if (!field) continue;
+    // 圖片與影片的輸出另外計價，不是每百萬 token 的價格。`(text / image)` 只是說明輸入的種類。
+    const text = values.at(-1).replace(/\((?=[^)]*\btext\b)[^)]*\)/gi, '');
+    row[field] = /per (image|second|minute)|images?\b/i.test(text) ? null : text;
+  }
+  return row;
+}
+
+// 現在的價格，以及頁面上寫著之後要改成的價格。
+function googleRates(cells, mode) {
+  const long = (text) => text?.match(/\$[^$]*prompts > [^$]*/)?.[0];
+  const threshold = long(cells.input)?.match(/prompts > ([\d,]+k?)/i)?.[1];
+  return ['now', 'after'].map((when) => [false, ...(threshold ? [true] : [])].map((isLong) => {
+    const price = (text) => { const found = parsePrice(isLong ? long(text) : text); return found?.[when] ?? found?.now; };
+    return compact({
+      mode, min_prompt_tokens: isLong ? tokens(threshold) + 1 : undefined,
+      input: price(cells.input), output: price(cells.output), cache_read: price(cells.cached),
+    });
+  }));
+}
+
+// Google 的頁面改用 HTML 表格。`Standard` 是基本價，`Priority` 是快速模式。
 export function parseGooglePage(md) {
   const entries = new Map();
   for (const section of md.split(/^## /m).slice(1)) {
     const id = section.split('\n', 1)[0].match(/\{#([^}]+)\}/)?.[1];
     const name = section.split('\n', 1)[0].replace(/\{#.*$/, '').replace(/[^\x20-\x7E]/g, '').trim();
-    const table = section.match(/^Standard\s*<table>([\s\S]*?)<\/table>/m)?.[1] ?? '';
-    const row = {};
-    for (const [, cells] of table.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
-      const [label, ...values] = [...cells.matchAll(/<t[hd][^>]*>([\s\S]*?)<\/t[hd]>/g)].map((cell) => cell[1].replace(/\s+/g, ' ').trim());
-      const field = [['Input price', 'input'], ['Output price', 'output'], ['Context caching price', 'cached']]
-        .find(([title]) => label.startsWith(title))?.[1];
-      // 圖片與影片的輸出另外計價，不是每百萬 token 的價格。
-      if (field) row[field] = /per (image|second|minute)|images?\b/i.test(values.at(-1)) ? null : parsePrice(values.at(-1));
-    }
-    if (row.input && row.output) entries.set(officialKey(name), { name, ...(id && { id }), ...row });
+    const [usual, fast] = ['Standard', 'Priority'].map((tab) => googleCells(section.match(new RegExp(`^${tab}\\s*<table>([\\s\\S]*?)</table>`, 'm'))?.[1] ?? ''));
+    if (!parsePrice(usual.input) || !parsePrice(usual.output)) continue;
+    const [now, after] = [[usual], ...(fast.input && fast.output ? [[fast, 'fast']] : [])]
+      .map((table) => googleRates(...table)).reduce((all, one) => all.map((rates, ix) => [...rates, ...one[ix]]));
+    const [input, output, cached] = [usual.input, usual.output, usual.cached].map(parsePrice);
+    entries.set(officialKey(name), {
+      name, ...(id && { id }), input, output, cached, rates: now,
+      ...(input.until && { next: { from: dayAfter(input.until), rates: after } }),
+    });
   }
   return entries.size ? entries : parseGeminiProvider(md);
 }
 
 // Ollama 的頁面分開列出尖峰與離峰，離峰價才是基本價。
 export function parseOllamaPage(html) {
-  const entries = new Map();
+  const rows = new Map();
   for (const [, cells] of html.matchAll(/<tr>([\s\S]*?)<\/tr>/g)) {
     const [label, ...prices] = [...cells.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((cell) => stripMarkup(cell[1]).trim());
     const [input, cached, output] = prices.map(parsePrice);
     if (!input || !output) continue;
     const name = label.replace(/\s*\(Off-Peak\)$/i, '');
-    if (name !== label || !entries.has(name)) entries.set(name, { name, input, output, cached });
+    rows.set(name, { ...rows.get(name), [name === label ? 'usual' : 'offPeak']: { name, input, output, cached } });
+  }
+  const hours = stripMarkup(html).match(/Off-peak prices apply outside (\d{1,2}):00\s*(?:–|&ndash;|-)\s*(\d{1,2}):00 UTC on weekdays/i);
+  const entries = new Map();
+  for (const [name, { usual, offPeak }] of rows) {
+    if (offPeak && !hours) throw new Error('找不到尖峰時段');
+    const rate = ({ input, output, cached }) => compact({ input: input.now, output: output.now, cache_read: cached?.now });
+    const peak = offPeak && usual && { weekday_hours_utc: [[Number(hours[1]), Number(hours[2])]], ...rate(usual) };
+    entries.set(name, { ...(offPeak ?? usual), rates: [rate(offPeak ?? usual), ...(peak ? [peak] : [])] });
   }
   return entries;
 }
@@ -101,7 +138,7 @@ export function requireColumns(md, heading, names) {
 
 // 頁面在這個時間的內容：拿掉畫了刪除線的原價，並把已經到期的促銷換成之後的價格。
 export function asOf(page, now) {
-  const promotion = /\$[\d.]+\s+through\s+(\w+ \d{1,2}, \d{4})\.\s*(\\?\$[\d.]+)\s+starting[^|<\n]*/gi;
+  const promotion = /\$[\d.]+(?:\s*\([^)]*\))?\s+through\s+(\w+ \d{1,2}, \d{4})\.[\s\\]*(\$[\d.]+)(?:\s*\([^)]*\))?\s+starting[^|<\n]*/gi;
   return page
     .replace(/~~[^~\n]*~~|<(del|s|strike)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
     .replace(promotion, (whole, until, after) => (pacificDate(now) > lastDay(until) ? after : whole));
@@ -110,22 +147,31 @@ export function asOf(page, now) {
 // `December 31, 2026` → `2026-12-31`。
 const lastDay = (text) => new Date(`${text} UTC`).toISOString().slice(0, 10);
 const listedPrice = (text) => parsePrice(text)?.now;
+const dayAfter = (text) => iso(pacificMidnight(new Date(Date.parse(lastDay(text)) + 86_400_000).toISOString().slice(0, 10)));
+// `272K`、`100,000` → 272000、100000。讀不到門檻時必須失敗，不能當成沒有長提示價格。
+function tokens(text) {
+  const [, number, thousands] = text?.match(/([\d,.]+)\s*(k)?/i) ?? [];
+  const count = Number(number?.replaceAll(',', '')) * (thousands ? 1000 : 1);
+  if (!(count > 0)) throw new Error(`讀不到長提示的門檻：${text}`);
+  return count;
+}
 // 去掉沒有列出的欄位。
 const compact = (rate) => Object.fromEntries(Object.entries(rate).filter(([, value]) => value !== undefined
   && (typeof value !== 'object' || Object.keys(value).length)));
 
 function openaiRates(md) {
+  const threshold = tokens(md.match(/requests with up to ([\d,]+) input tokens/i)?.[1]) + 1;
   return [['### Standard pricing data'], ['### Fast pricing data', 'fast']].flatMap(([heading, mode]) =>
     tableRows(md, heading).flatMap((row) => [['Short context'], ['Long context', true]].map(([band, long]) => {
       const price = (name) => listedPrice(row[`${band} ${name}`]);
       const write = compact({ '30m': price('30m write'), '12h': price('12h write') });
-      return [row.Model, compact({ mode, long, input: price('input'), output: price('output'), cache_read: price('cached input'), cache_write: write })];
+      return [row.Model, compact({ mode, min_prompt_tokens: long && threshold, input: price('input'), output: price('output'), cache_read: price('cached input'), cache_write: write })];
     })));
 }
 
 function anthropicRates(md) {
   const usual = tableRows(md, '## Model pricing').map((row) => [row.Model, compact({
-    long: /prompts over/i.test(row.Model) || undefined,
+    min_prompt_tokens: /prompts over/i.test(row.Model) ? tokens(row.Model.match(/prompts over (.*)/i)[1]) + 1 : undefined,
     input: listedPrice(row['Base input tokens']), output: listedPrice(row['Output tokens']),
     cache_read: listedPrice(row['Cache hits and refreshes']),
     cache_write: compact({ '5m': listedPrice(row['5m cache writes']), '1h': listedPrice(row['1h cache writes']) }),
@@ -136,10 +182,41 @@ function anthropicRates(md) {
 }
 
 function copilotRates(md) {
-  return tableRows(md, '## Pricing tables').map((row) => [row.Model, compact({
-    long: row.Tier === 'Long context' || undefined, input: listedPrice(row.Input), output: listedPrice(row.Output),
+  return tableRows(md, '## Pricing tables').map((row) => [row.Model?.replace(/\[\^[^\]]+\]/g, ''), compact({
+    min_prompt_tokens: row.Tier === 'Long context' ? tokens(row['Threshold (input tokens)']) + 1 : undefined, input: listedPrice(row.Input), output: listedPrice(row.Output),
     cache_read: listedPrice(row['Cached input']), cache_write: compact({ default: listedPrice(row['Cache write']) }),
   })]);
+}
+
+// Copilot 把預告寫在註腳。表格可能晚一天才更新，所以到期後直接採用註腳的價格。
+function copilotNotes(entries, md, now) {
+  for (const [, name, id] of md.matchAll(/^\|\s*([^|[]+?)\[\^([^\]]+)\]\s*\|/gm)) {
+    const note = md.split('\n').find((line) => line.startsWith(`[^${id}]:`)) ?? '';
+    const [, date, prices] = note.match(/Starting (\w+ \d{1,2}, \d{4}),? pricing is (.*)$/i) ?? [];
+    const entry = entries.get(officialKey(name));
+    if (!date || !entry) continue;
+    const price = (kind) => Number(prices.match(new RegExp(`\\$([\\d.]+) per 1M ${kind} tokens`, 'i'))?.[1] ?? NaN);
+    const [input, output, cached] = ['input', 'output', 'cached input'].map(price);
+    if (!(input > 0 && output > 0)) throw new Error(`讀不懂 ${name} 的預告`);
+    const rates = [compact({ input, output, cache_read: cached >= 0 ? cached : undefined })];
+    const from = iso(pacificMidnight(lastDay(date)));
+    if (Date.parse(from) > now) entry.next = { from, rates };
+    else Object.assign(entry, { input: { now: input }, output: { now: output }, cached: cached >= 0 ? { now: cached } : null, rates });
+  }
+  return entries;
+}
+
+// Grok Build 的快速模式另外列一張表，長提示的倍率和一般的優先處理不同。
+function xaiRates(md) {
+  const rate = (row, find, mode) => {
+    const long = Object.values(row)[0].match(/≥\s*([\d,]+k?)/i)?.[1];
+    return compact({ mode, min_prompt_tokens: long && tokens(long), input: find('Input'), output: find('Output'), cache_read: find('Cached input') });
+  };
+  const price = (row) => (name) => listedPrice(Object.entries(row).find(([header]) => header.startsWith(name))?.[1]);
+  const usual = tableRows(md, '### Text API Pricing').map((row) => [row.Model, rate(row, price(row))]);
+  const fast = [...md.matchAll(/^## (Grok [\d.]+) Fast pricing.*$/gm)]
+    .flatMap(([heading, name]) => tableRows(md, heading).map((row) => [name, rate(row, price(row), 'fast')]));
+  return [...usual, ...fast];
 }
 
 // 把頁面上所有的價格附到各個模型，基本價以外的也要核對。
@@ -153,9 +230,9 @@ export function attachRates(entries, rates) {
 
 const ANTHROPIC_PAGE = 'https://platform.claude.com/docs/en/about-claude/pricing.md';
 const bands = (...names) => ['Short context', 'Long context'].flatMap((band) => names.map((name) => `${band} ${name}`));
-const checked = (tables, parse) => (md) => {
+const checked = (tables, parse) => (md, now) => {
   for (const [heading, ...names] of tables) requireColumns(md, heading, names);
-  return parse(md);
+  return parse(md, now);
 };
 const labelled = (labels, parse) => (page) => {
   const missing = labels.filter((label) => !page.includes(label));
@@ -176,8 +253,14 @@ export const OFFICIAL = {
   minimax: ['https://platform.minimax.io/docs/guides/pricing-paygo.md', checked([['### Official Models', 'Input', 'Output', 'Prompt caching Read']], parsePlainTable('### Official Models'))],
   'ollama-cloud': ['https://ollama.com/pricing', labelled(['Cached input'], parseOllamaPage)],
   zai: ['https://docs.z.ai/guides/overview/pricing.md', checked([['## Models', 'Input', 'Cached Input', 'Output']], parsePlainTable('## Models'))],
-  xai: ['https://docs.x.ai/developers/models.md', checked([['### Text API Pricing', 'Input', 'Cached input', 'Output']], (md) => parseTableProvider(md, '### Text API Pricing'))],
-  'github-copilot': ['https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.md', checked([['## Pricing tables', 'Tier', 'Input', 'Cached input', 'Cache write', 'Output']], (md) => attachRates(parseCopilotPage(md), copilotRates(md)))],
+  xai: ['https://docs.x.ai/developers/pricing.md', checked(
+    [['### Text API Pricing', 'Input', 'Cached input', 'Output']],
+    (md) => attachRates(parseTableProvider(md, '### Text API Pricing'), xaiRates(md)),
+  )],
+  'github-copilot': ['https://docs.github.com/en/copilot/reference/copilot-billing/models-and-pricing.md', checked(
+    [['## Pricing tables', 'Tier', 'Threshold', 'Input', 'Cached input', 'Cache write', 'Output']],
+    (md, now) => copilotNotes(attachRates(parseCopilotPage(md), copilotRates(md)), md, now),
+  )],
 };
 
 const OPERATORS = {
@@ -348,12 +431,14 @@ function baseRate(rates) {
 }
 
 const FIELDS = ['input', 'output', 'cache_read', 'cache_write.default', 'cache_write.5m', 'cache_write.1h', 'cache_write.30m', 'cache_write.12h'];
+const LABELS = { input: '輸入', output: '輸出', cache_read: '快取讀取', 'cache_write.default': '快取寫入' };
+const labelOf = (field) => LABELS[field] ?? `快取寫入（${field.split('.')[1]}）`;
 const valueOf = (rate, field) => field.split('.').reduce((value, key) => value?.[key], rate);
 const sameBand = (a, b) => ['mode', 'min_prompt_tokens'].every((key) => a[key] === b[key]) && isDeepStrictEqual(a.weekday_hours_utc, b.weekday_hours_utc);
 
 const order = (rate) => (rate.mode ? 1e12 : 0) + (rate.min_prompt_tokens ?? 0) * 2 + (rate.weekday_hours_utc ? 1 : 0);
 const ordered = (rates) => [...rates].sort((a, b) => order(a) - order(b));
-const bandName = (rate) => [rate.mode, (rate.long || rate.min_prompt_tokens) && '長提示', rate.weekday_hours_utc && '尖峰'].filter(Boolean).join('、') || '基本價格';
+const bandName = (rate) => [rate.mode === 'fast' ? '快速模式' : rate.mode, rate.min_prompt_tokens && '長提示', rate.weekday_hours_utc && '尖峰'].filter(Boolean).join('、') || '基本價格';
 
 // 比例、差距與消失的價格。第二個來源沒有列出的部分只能靠這些檢查。
 function suspicious(before, after) {
@@ -361,9 +446,9 @@ function suspicious(before, after) {
   if (!base.input || !base.output) return '價格為 0';
   for (const old of before ?? []) {
     const rate = after.find((other) => sameBand(old, other));
-    if (!rate) return `少了${bandName(old)}`;
+    if (!rate) return after.some((other) => isListed(old, other)) ? `${bandName(old)}的門檻或時段改變` : `少了${bandName(old)}`;
     const gone = FIELDS.find((field) => valueOf(old, field) !== undefined && valueOf(rate, field) === undefined);
-    if (gone) return `${bandName(old)}：少了 ${gone}`;
+    if (gone) return `${bandName(old)}：少了${labelOf(gone)}`;
   }
   for (const rate of after) {
     const name = bandName(rate);
@@ -371,39 +456,59 @@ function suspicious(before, after) {
     for (const field of FIELDS) {
       const value = valueOf(rate, field);
       if (value === undefined) continue;
-      if (field.startsWith('cache_write') && value > rate.input * 3) return `${name}：${field} 超過輸入的 3 倍`;
+      if (field.startsWith('cache_write') && value > rate.input * 3) return `${name}：${labelOf(field)}超過輸入的 3 倍`;
       const usual = valueOf(base, field);
-      if (usual && (value > usual * 10 || value * 10 < usual)) return `${name}：${field} 是 ${value}，基本價格是 ${usual}`;
+      if (usual && (value > usual * 10 || value * 10 < usual)) return `${name}：${labelOf(field)}是 ${value}，基本價格是 ${usual}`;
       const old = before && valueOf(before.find((other) => sameBand(other, rate)) ?? {}, field);
-      if (old && (value >= old * 10 || value * 10 <= old)) return `${name}：${field} 從 ${old} 變成 ${value}`;
+      if (old && (value >= old * 10 || value * 10 <= old)) return `${name}：${labelOf(field)}從 ${old} 變成 ${value}`;
     }
   }
   return null;
 }
 
 const listedRates = (entry) => entry.rates ?? [{ input: entry.input?.now, output: entry.output?.now, cache_read: entry.cached?.now }];
-const isListed = (listed, rate) => !rate.weekday_hours_utc && listed.mode === rate.mode
-  && Boolean(listed.long) === Boolean(rate.min_prompt_tokens);
+// 門檻與尖峰時段不同仍是同一種價格，頁面上改了就要跟著改。
+const isListed = (listed, rate) => listed.mode === rate.mode
+  && ['min_prompt_tokens', 'weekday_hours_utc'].every((key) => Boolean(listed[key]) === Boolean(rate[key]));
+// 頁面上寫的下一次改價。
+const announcement = (entry) => entry?.next ?? (entry?.input?.after ? {
+  from: dayAfter(entry.input.until),
+  rates: [compact(Object.fromEntries([['input', entry.input], ['output', entry.output], ['cache_read', entry.cached]]
+    .map(([field, price]) => [field, price?.after ?? price?.now ?? undefined])))],
+} : undefined);
 
 // 官方有列快速模式與長提示，卻沒有兩者合用的價格時，不收錄用倍率推算的那一列。
 // 已經發布的歷史不可以改寫，舊的由看板略過。
 function announced(rates, entry, current = []) {
-  const lists = (mode, long) => entry?.rates?.some((rate) => rate.mode === mode && Boolean(rate.long) === long);
+  const lists = (mode, long) => entry?.rates?.some((rate) => rate.mode === mode && Boolean(rate.min_prompt_tokens) === long);
   const isFastLong = (rate) => rate.mode === 'fast' && rate.min_prompt_tokens > 0;
   if (!lists('fast', false) || !lists(undefined, true) || lists('fast', true) || current.some(isFastLong)) return rates;
   return rates.filter((rate) => !isFastLong(rate));
 }
 
-// 官方頁面列出的價格優先。models.dev 漏掉整列時，沿用目前的那一列再套上官方價格。
+// 官方頁面列出的價格優先。models.dev 漏掉整列時，沿用目前的那一列再套上官方價格；目前也沒有
+// 時照頁面新增一列。頁面沒有列出快取價格的快速模式，快取依輸入的倍率計算。
 function preferOfficial(rates, entry, current = []) {
   const next = structuredClone(rates);
+  const scale = (price, factor) => Math.round(price * factor * 1e6) / 1e6;
   for (const listed of listedRates(entry)) {
+    const hasCache = listed.cache_read !== undefined || listed.cache_write !== undefined;
     let rate = next.find((other) => isListed(listed, other));
     if (!rate) {
       rate = structuredClone(current.find((other) => isListed(listed, other)));
-      if (!rate) continue;
+      if (!rate) {
+        if (listed.input === undefined || listed.output === undefined) continue;
+        const { input, cache_read, cache_write } = baseRate(next);
+        rate = structuredClone(hasCache || listed.mode !== 'fast' ? listed : compact({ mode: listed.mode, input, cache_read, cache_write }));
+      }
       next.push(rate);
     }
+    if (!hasCache && listed.mode === 'fast' && listed.input !== rate.input) {
+      const factor = listed.input / rate.input;
+      if (rate.cache_read !== undefined) rate.cache_read = scale(rate.cache_read, factor);
+      for (const [kept, price] of Object.entries(rate.cache_write ?? {})) rate.cache_write[kept] = scale(price, factor);
+    }
+    for (const key of ['min_prompt_tokens', 'weekday_hours_utc']) if (listed[key]) rate[key] = structuredClone(listed[key]);
     for (const field of FIELDS) {
       const price = valueOf(listed, field);
       if (price === undefined || price === null) continue;
@@ -413,6 +518,21 @@ function preferOfficial(rates, entry, current = []) {
     }
   }
   return ordered(next);
+}
+
+// 官方頁面的預告優先。models.dev 漏掉，或金額、日期不同時，改用頁面上寫的。
+function officialPlan(future, rates, entry) {
+  const next = announcement(entry);
+  if (!next) return future;
+  const offered = future.find((period) => period.from === next.from);
+  const listed = preferOfficial(offered?.rates ?? rates, next);
+  const isSame = offered && isDeepStrictEqual(ordered(offered.rates), listed);
+  const planned = isSame ? offered : { from: next.from, uncertain: [`${pacificDate(Date.parse(next.from))}T00:00:00Z`, next.from], rates: listed, source: '官方頁面' };
+  // 在那之前就改變頁面上價格的，是 models.dev 還沒更新的舊預告。
+  const agrees = (period) => isDeepStrictEqual(preferOfficial(period.rates, entry), ordered(period.rates));
+  const kept = future.filter((period) => period.from > next.from || (period.from < next.from && agrees(period)));
+  const plan = [...kept, planned].sort((a, b) => (a.from < b.from ? -1 : 1));
+  return plan.filter((period, ix) => !isDeepStrictEqual(ordered(period.rates), ordered((plan[ix - 1] ?? { rates }).rates)));
 }
 
 // 第二個來源沒有列出的價格，改變的比例必須和基本價格相同；多出來的價格也要確認。
@@ -426,21 +546,20 @@ function unverified(before, after, lists) {
       const main = field === 'output' ? 'output' : 'input';
       const usual = base[main] / oldBase[main];
       if (previous && Math.abs(value / previous - usual) <= 1e-6) continue;
-      return `${bandName(rate)}：${field} 從 ${previous ?? '沒有列出'} 變成 ${value}，沒有第二個來源確認`;
+      return `${bandName(rate)}：${labelOf(field)}從 ${previous ?? '沒有'} 變成 ${value}，沒有第二個來源確認`;
     }
   }
   return null;
 }
 
-// 預告價格必須和官方頁面寫的金額與日期都相同，否則要由人確認。
+// 預告價格必須和官方頁面寫的金額與日期都相同，而且兩個來源都有，否則要由人確認。
 function planned(previous, period, entry) {
-  const base = baseRate(period.rates);
-  const listed = { input: entry?.input?.after, output: entry?.output?.after, cache_read: entry?.cached?.after };
-  const until = entry?.input?.until;
-  const starts = until && iso(pacificMidnight(new Date(Date.parse(lastDay(until)) + 86_400_000).toISOString().slice(0, 10)));
-  const same = Object.entries(listed).every(([field, price]) => (price ?? base[field]) === base[field]);
-  if (!listed.input || !listed.output || !same || starts !== period.from) return '官方頁面沒有這個預告';
-  return unverified(previous, period.rates, (rate, field) => rate === base && listed[field] !== undefined);
+  const next = announcement(entry);
+  const isAnnounced = next?.from === period.from && isDeepStrictEqual(preferOfficial(period.rates, next), ordered(period.rates));
+  if (!isAnnounced) return '官方頁面沒有這個預告';
+  if (period.source === '官方頁面') return 'models.dev 沒有相同的預告，以官方頁面為準';
+  return unverified(previous, period.rates, (rate, field) => next.rates
+    .some((listed) => isListed(listed, rate) && valueOf(listed, field) !== undefined));
 }
 
 // `confirm(key, rates)` 回傳第二個來源的名稱，沒有就回傳 null；`confirm.entry(key)` 是官方頁面
@@ -451,11 +570,15 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
   const next = structuredClone(book);
   const report = { changed: [], added: [], held: [], unconfirmed: [] };
   const waiting = {};
+  // `id` 是模型，預告價格再加上生效時間。
+  const hold = (id, problem, from, to, seen = pending[id]?.seen ?? [book.generated_at, iso(now)]) => {
+    waiting[id] = { seen, rates: to };
+    report.held.push({ key: id, problem, from, to });
+  };
   const startsBy = (time) => (period) => !period.from || Date.parse(period.from) <= time;
   // 上次核對時就已經生效的才是歷史。
   const isSettled = startsBy(Date.parse(book.generated_at));
   const isStarted = startsBy(now);
-  // `id` 是模型，預告價格再加上生效時間。
   const isAccepted = (id, rates) => ['all', id, id.split('@')[0]].some((name) => accept.includes(name))
     && isDeepStrictEqual(pending[id]?.rates, rates);
   const offers = { ...feed };
@@ -467,6 +590,7 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
   for (const [key, offer] of Object.entries(offers)) {
     const known = next.models[key];
     let started = known?.periods.filter(isStarted) ?? [];
+    const plans = known?.periods.filter((period) => !isStarted(period)) ?? [];
     const current = started.at(-1);
     const entry = confirm.entry?.(key);
     const lists = (rate, field) => confirm.lists?.(key, rate, field)
@@ -475,20 +599,31 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
     const rates = entry ? preferOfficial(offered, entry, current?.rates) : offered;
     if (!current || !isDeepStrictEqual(ordered(current.rates), rates)) {
       // 上次核對之後才到期的預告沒有成真，改看它之前的價格。
+      const announcedRates = current?.rates;
       started = started.filter(isSettled);
       const settled = started.at(-1);
-      if (!settled || !isDeepStrictEqual(ordered(settled.rates), rates)) {
+      if (settled && isDeepStrictEqual(ordered(settled.rates), rates)) {
+        // 只有官方頁面可以確認沒有改價；其他來源可能只是還沒更新。
+        const doubt = confirm(key, rates) === '官方頁面'
+          ? suspicious(announcedRates, rates) ?? unverified(announcedRates, rates, lists)
+          : 'models.dev 仍是原價';
+        if (doubt && !isAccepted(key, rates)) {
+          hold(key, `預告的價格已經到期，${doubt}`, announcedRates, rates);
+          continue;
+        }
+      } else {
         // 等待確認的期間，記住新價格是什麼時候出現的。途中又改成別的價格就重新計算。
         const before = pending[key];
         const seen = before && isDeepStrictEqual(before.rates, rates) ? before.seen : [book.generated_at, iso(now)];
         const second = confirm(key, rates);
+        // 新模型的基本價格兩邊相同時，其餘的以官方頁面為準。
+        const isAgreed = isDeepStrictEqual(rates, offered) || (!known && confirm(key, offered));
         const problem = suspicious(current?.rates, rates)
-          ?? (isDeepStrictEqual(rates, offered) ? null : 'models.dev 與官方頁面不同，以官方頁面為準')
+          ?? (isAgreed ? null : 'models.dev 與官方頁面不同，以官方頁面為準')
           ?? (second ? null : '沒有第二個來源確認')
           ?? (current ? unverified(current.rates, rates, lists) : null);
         if (problem && !(known && isAccepted(key, rates))) {
-          if (known) waiting[key] = { seen, rates };
-          if (known) report.held.push({ key, problem, from: current.rates, to: rates });
+          if (known) hold(key, problem, current.rates, rates, seen);
           else report.unconfirmed.push(key);
           continue;
         }
@@ -503,10 +638,12 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
           : { uncertain: ['2020-01-01T00:00:00Z', iso(now)], rates, source });
       }
     }
-    const future = [];
-    for (const period of offer.future) {
+    let future = [];
+    let isReplaced = false;
+    let isHeld = false;
+    for (const period of officialPlan(offer.future, rates, entry)) {
       // 已經發布、內容沒有改的預告不用再確認一次。
-      const published = known?.periods.find((old) => old.from === period.from && isDeepStrictEqual(old.rates, period.rates));
+      const published = plans.find((old) => old.from === period.from && isDeepStrictEqual(ordered(old.rates), ordered(period.rates)));
       if (published) {
         future.push(published);
         continue;
@@ -515,12 +652,25 @@ export function update(book, feed, confirm, now, pending = {}, accept = []) {
       const problem = suspicious(previous, period.rates) ?? planned(previous, period, entry);
       const id = `${key}@${period.from}`;
       if (problem && !isAccepted(id, period.rates)) {
-        waiting[id] = { seen: pending[id]?.seen ?? [book.generated_at, iso(now)], rates: period.rates };
-        report.held.push({ key: id, problem: `${period.from} 起，${problem}`, from: started.at(-1).rates, to: period.rates });
+        hold(id, `${period.from} 起，${problem}`, plans.find((old) => old.from === period.from)?.rates ?? previous, period.rates);
+        isHeld = true;
         break;
       }
-      future.push({ ...period, source: problem ? 'models.dev，經人工確認' : 'models.dev 與官方頁面' });
+      isReplaced = true;
+      future.push({ ...period, source: problem ? `${period.source}，經人工確認` : 'models.dev 與官方頁面' });
     }
+    // 已經發布的預告不見了。沒有確認過的新預告取代它時，可能只是 models.dev 暫時漏掉。
+    const lost = isReplaced ? [] : plans.filter((plan) => !future.includes(plan));
+    if (!isHeld) {
+      for (const plan of lost) {
+        const id = `${key}@${plan.from}`;
+        const stays = (future.filter((period) => period.from < plan.from).at(-1) ?? started.at(-1)).rates;
+        if (isAccepted(id, stays)) continue;
+        hold(id, `${plan.from} 起的預告不見了，暫時保留`, plan.rates, stays);
+        isHeld = true;
+      }
+    }
+    if (isHeld && lost.length) future = plans;
     const periods = [...started, ...future];
     const changed = { periods, ...(offer.notModeled.length && { not_modeled: offer.notModeled }) };
     if (isDeepStrictEqual(known, changed)) continue;
@@ -633,7 +783,7 @@ export async function loadSources(now, errors = []) {
   for (const [platform, [url, parse]] of Object.entries(OFFICIAL)) {
     const page = asOf(await download(url), now);
     try {
-      official[platform] = parse(page);
+      official[platform] = parse(page, now);
     } catch (error) {
       throw new Error(`${platform} 的官方頁面改版了，${error.message}: ${url}`);
     }
@@ -650,11 +800,25 @@ export function serialize({ models, aliases, ...head }) {
   return `${JSON.stringify(head).slice(0, -1)},\n"aliases": {\n${lines(aliases)}\n},\n"models": {\n${lines(models)}\n}}\n`;
 }
 
+// 每一個不同的地方，讓人只看通知就能和官方頁面核對。
+export function differences(before, after) {
+  const show = (value) => (value === undefined ? '沒有' : JSON.stringify(value));
+  const lines = [];
+  for (const rate of [...before.filter((old) => !after.some((other) => isListed(old, other))), ...after]) {
+    const [old, now] = [before, after].map((rates) => rates.find((other) => sameBand(other, rate)) ?? rates.find((other) => isListed(other, rate)) ?? {});
+    const parts = [
+      ...[['min_prompt_tokens', '門檻'], ['weekday_hours_utc', '時段']].map(([key, label]) => [label, old[key], now[key]]),
+      ...FIELDS.map((field) => [labelOf(field), valueOf(old, field), valueOf(now, field)]),
+    ].filter(([, a, b]) => !isDeepStrictEqual(a, b)).map(([label, a, b]) => `${label} ${show(a)} → ${show(b)}`);
+    if (parts.length) lines.push(`${bandName(rate)}：${parts.join('、')}`);
+  }
+  return lines;
+}
+
 function describe({ changed, added, held, unconfirmed }, errors) {
   const list = (title, items) => (items.length ? [`### ${title}`, '', ...items.map((item) => `- ${item}`), ''] : []);
-  const price = (rates) => { const rate = baseRate(rates); return `${rate.input} / ${rate.cache_read ?? '—'} / ${rate.output}`; };
   return [
-    ...list('需要確認的改價（輸入 / 快取讀取 / 輸出，美元／百萬 token）', held.map((h) => `\`${h.key}\`：${price(h.from)} → ${price(h.to)}（${h.problem}）`)),
+    ...list('需要確認的改價（美元／百萬 token）', held.map((h) => [`\`${h.key}\`：${h.problem}`, ...differences(h.from, h.to)].join('\n  - '))),
     ...(held.length ? ['確認無誤後重新執行這個流程，在 `accept_held` 填入上面的名稱（多個用逗號分隔，全部填 `all`）。價格和這份通知不同時不會套用。', ''] : []),
     ...list('已更新', changed.map((key) => `\`${key}\``)),
     ...list('新模型', added.map((key) => `\`${key}\``)),

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  OFFICIAL, addFastMode, asOf, confirmer, expand, latest, pacificMidnight, parseCopilotPage, parseGooglePage, parseOllamaPage, readPending,
+  OFFICIAL, addFastMode, asOf, confirmer, differences, expand, latest, pacificMidnight, parseCopilotPage, parseGooglePage, parseOllamaPage, readPending,
   requireColumns, serialize, update, validate,
 } from '../scripts/prices.mjs';
 import { mkdtempSync, writeFileSync } from 'node:fs';
@@ -82,7 +82,20 @@ test('an announced price that never happened is taken back', () => {
   const last = { ...book([{ rates: flat(1, 5) }, later(8)]), generated_at: '2026-12-31T12:00:00Z' };
   const after = Date.parse('2027-01-01T12:00:00Z');
   const february = later(8, '2027-02-01T08:00:00Z');
-  for (const [future, confirm] of [[[], never], [[february], promised(flat(1, 5), flat(1, 8), 'January 31, 2027')]]) {
+  // 只有官方頁面能確認沒有漲價；models.dev 可能只是暫時漏掉。
+  const held = update(last, { 'openai/gpt-x': offer(flat(1, 5)) }, never, after);
+  assert.deepEqual(held.book.models, last.models);
+  assert.match(held.report.held[0].problem, /已經到期/);
+  // 官方頁面沒有列出的部分，只有基本價格相同不算確認。
+  const write = { from: '2027-01-01T08:00:00Z', rates: [{ ...flat(1, 5)[0], cache_write: { default: 1.25 } }], source: 'models.dev' };
+  const charged = { ...book([{ rates: flat(1, 5) }, write]), generated_at: '2026-12-31T12:00:00Z' };
+  const dropped = update(charged, { 'openai/gpt-x': offer(flat(1, 5)) }, always, after);
+  assert.deepEqual([dropped.book.models, dropped.report.held.length], [charged.models, 1]);
+  // 晚幾天才由人確認時，從第一次看到的時間開始更正。
+  const corrected = update(held.book, { 'openai/gpt-x': offer(flat(1, 5)) }, never, after + 3 * DAY, held.pending, ['openai/gpt-x']);
+  assert.equal(corrected.book.models['openai/gpt-x'].periods.at(-1).from, '2027-01-01T12:00:00Z');
+  validate(corrected.book, held.book);
+  for (const [future, confirm] of [[[], always], [[february], promised(flat(1, 5), flat(1, 8), 'January 31, 2027')]]) {
     const { book: next, report } = update(last, { 'openai/gpt-x': offer(flat(1, 5), future) }, confirm, after);
     assert.deepEqual(next.models['openai/gpt-x'].periods.map((period) => period.from), [undefined, ...future.map((period) => period.from)]);
     assert.deepEqual(report.held, []);
@@ -150,7 +163,7 @@ test('every listed price is checked against the official page', () => {
   const usual = { input: 2, output: 10, cache_read: 0.1, cache_write: { '30m': 2.5 } };
   const long = { min_prompt_tokens: 272_001, input: 4, output: 15, cache_read: 0.2, cache_write: { '30m': 5 } };
   const { min_prompt_tokens: _, ...listedLong } = long;
-  const confirm = confirmer(official(2, 10, 0.1, { rates: [usual, { long: true, ...listedLong }] }), {});
+  const confirm = confirmer(official(2, 10, 0.1, { rates: [usual, { min_prompt_tokens: 272_001, ...listedLong }] }), {});
   const start = book([{ rates: [usual, long] }]);
   for (const wrong of [
     [{ ...usual, cache_write: { '30m': 5 } }, long],
@@ -170,7 +183,7 @@ test('a fast price for long prompts is only kept when it is announced', () => {
   const fast = { mode: 'fast', input: 4, output: 20, cache_read: 0.2 };
   const guessed = { mode: 'fast', min_prompt_tokens: 272_001, input: 8, output: 30, cache_read: 0.4 };
   const { min_prompt_tokens: _, ...listedLong } = long;
-  const confirm = confirmer(official(2, 10, 0.1, { rates: [usual, { long: true, ...listedLong }, fast] }), {});
+  const confirm = confirmer(official(2, 10, 0.1, { rates: [usual, { min_prompt_tokens: 272_001, ...listedLong }, fast] }), {});
   const feed = { 'openai/gpt-x': offer([usual, long, fast, guessed]) };
   const start = book([{ rates: [usual] }]);
   const added = update({ ...start, models: {} }, feed, confirm, NOW);
@@ -200,7 +213,7 @@ test('a price the second source does not list waits even when the base price is 
   const perToken = { input_cost_per_token: 1e-6, output_cost_per_token: 10e-6 };
   for (const confirm of [listed(null), confirmer({}, { 'gpt-x': perToken })]) {
     const { report } = update(start, { 'openai/gpt-x': offer(flat(1, 10, 0.2)) }, confirm, NOW);
-    assert.match(report.held[0].problem, /cache_read 從 0.1 變成 0.2/);
+    assert.match(report.held[0].problem, /快取讀取從 0.1 變成 0.2/);
   }
   // 基本價格跟著改變時，相同比例的快取價格可以接受；多出來的價格也要確認。
   const half = confirmer({}, { 'gpt-x': { input_cost_per_token: 0.5e-6, output_cost_per_token: 5e-6 } });
@@ -212,16 +225,111 @@ test('a price the second source does not list waits even when the base price is 
 test('an announced price waits for a person unless the official page says the same', () => {
   const start = book([{ rates: flat(2, 10) }]);
   const feed = { 'openai/gpt-x': offer(flat(2, 10), [{ from: '2027-01-01T08:00:00Z', rates: flat(3.8, 19), source: 'models.dev' }]) };
-  for (const confirm of [never, promised(flat(2, 10), flat(3.5, 19)), promised(flat(2, 10), flat(3.8, 19), 'January 31, 2027')]) {
+  // 官方頁面寫的金額或日期不同時，以官方頁面為準。
+  for (const [confirm, from, rates] of [
+    [never, '2027-01-01T08:00:00Z', flat(3.8, 19)],
+    [promised(flat(2, 10), flat(3.5, 19)), '2027-01-01T08:00:00Z', flat(3.5, 19)],
+    [promised(flat(2, 10), flat(3.8, 19), 'January 31, 2027'), '2027-02-01T08:00:00Z', flat(3.8, 19)],
+  ]) {
     const { report, pending, book: next } = update(start, feed, confirm, NOW);
-    assert.deepEqual(report.held.map((held) => held.key), ['openai/gpt-x@2027-01-01T08:00:00Z']);
+    assert.deepEqual(report.held.map((held) => held.key), [`openai/gpt-x@${from}`]);
     assert.deepEqual(next.models, start.models);
     const accepted = update(next, feed, confirm, NOW + DAY, pending, ['openai/gpt-x']);
-    assert.deepEqual(accepted.book.models['openai/gpt-x'].periods.at(-1).rates, flat(3.8, 19));
+    const added = accepted.book.models['openai/gpt-x'].periods.slice(1);
+    assert.deepEqual(added.map((period) => [period.from, period.rates]), [[from, rates]]);
     // 接受過的預告不會每天再問一次。
     assert.deepEqual(update(accepted.book, feed, confirm, NOW + 2 * DAY).report.held, []);
   }
   assert.deepEqual(update(start, feed, promised(flat(2, 10), flat(3.8, 19)), NOW).report.changed, ['openai/gpt-x']);
+});
+
+test('an announced price that disappears is kept until a person agrees', () => {
+  const start = book([{ rates: flat(2, 10) }, later(20)]);
+  const id = 'openai/gpt-x@2027-01-01T08:00:00Z';
+  const gone = { 'openai/gpt-x': offer(flat(2, 10)) };
+  const first = update(start, gone, always, NOW);
+  assert.deepEqual(first.book.models, start.models);
+  assert.deepEqual(first.report.held.map(({ key, to }) => [key, to]), [[id, flat(2, 10)]]);
+  // 隔天又出現時不用處理；確認取消才拿掉。
+  const back = update(first.book, { 'openai/gpt-x': offer(flat(2, 10), [later(20)]) }, always, NOW + DAY, first.pending);
+  assert.deepEqual([back.book.models, back.report.held, back.pending], [start.models, [], {}]);
+  const cancelled = update(first.book, gone, always, NOW + DAY, first.pending, [id]);
+  assert.deepEqual(cancelled.book.models['openai/gpt-x'].periods, [{ rates: flat(2, 10) }]);
+  // 官方頁面仍寫著預告時，models.dev 漏掉也不受影響。
+  const kept = update(start, gone, promised(flat(2, 10), flat(1, 20)), NOW);
+  assert.deepEqual([kept.report.held, kept.book.models], [[], start.models]);
+});
+
+test('prices, thresholds and peak hours that only the official page has are reported', () => {
+  const usual = { input: 2, output: 10, cache_read: 0.1 };
+  const long = { min_prompt_tokens: 272_001, input: 4, output: 15, cache_read: 0.2 };
+  const peak = { weekday_hours_utc: [[12, 18]], input: 4, output: 20, cache_read: 0.2 };
+  const held = (rates, listed) => {
+    const start = book([{ rates }]);
+    const { book: next, report } = update(start, { 'openai/gpt-x': offer(rates) }, confirmer(official(2, 10, 0.1, { rates: listed }), {}), NOW);
+    assert.deepEqual(next.models, start.models);
+    return report.held.map(({ from, to }) => differences(from, to));
+  };
+  assert.deepEqual(held([usual, long], [usual, long]), []);
+  assert.deepEqual(held([usual], [usual, long]), [['長提示：門檻 沒有 → 272001、輸入 沒有 → 4、輸出 沒有 → 15、快取讀取 沒有 → 0.2']]);
+  assert.deepEqual(held([usual, long], [usual, { ...long, min_prompt_tokens: 200_001 }]), [['長提示：門檻 272001 → 200001']]);
+  assert.deepEqual(held([usual, peak], [usual, { ...peak, weekday_hours_utc: [[10, 20]] }]), [['尖峰：時段 [[12,18]] → [[10,20]]']]);
+});
+
+test('a new fast price also changes its cache prices', () => {
+  const usual = { input: 8, output: 40, cache_read: 0.2, cache_write: { '5m': 10, '1h': 16 } };
+  const fast = { mode: 'fast', input: 16, output: 80, cache_read: 0.4, cache_write: { '5m': 20, '1h': 32 } };
+  const confirm = confirmer(official(8, 40, 0.2, { rates: [usual, { mode: 'fast', input: 12, output: 60 }] }), {});
+  for (const rates of [[usual, fast], [usual]]) {
+    const { report } = update(book([{ rates }]), { 'openai/gpt-x': offer(rates) }, confirm, NOW);
+    assert.deepEqual(report.held[0].to, [usual, { mode: 'fast', input: 12, output: 60, cache_read: 0.3, cache_write: { '5m': 15, '1h': 24 } }]);
+  }
+});
+
+test('the Copilot notes announce prices and take over when the table is late', () => {
+  const md = `## Pricing tables
+
+| Model | Tier | Threshold (input tokens) | Input | Cached input | Cache write | Output |
+| --- | --- | --- | --: | --: | --: | --: |
+| GPT-X | Default | ≤ 272K | $2.00 | $0.10 | $2.50 | $10.00 |
+| GPT-X | Long context | > 272K | $4.00 | $0.20 | $5.00 | $15.00 |
+
+| Model | Input | Cached input | Output |
+| --- | --: | --: | --: |
+| MAI Code 2[^promo] | $0.50 | $0.025 | $2.50 |
+| Other | $1.00 | $0.10 | $5.00 |
+
+[^promo]: MAI Code 2 is available at $0.50 per 1M input tokens until May 17, 2027. Starting May 17, 2027, pricing is $1.00 per 1M input tokens, $0.05 per 1M cached input tokens, and $5.00 per 1M output tokens.
+`;
+  const [, parse] = OFFICIAL['github-copilot'];
+  const entry = (now) => [...parse(md, Date.parse(now)).values()].find(({ name }) => name.startsWith('MAI'));
+  const start = [{ input: 0.5, output: 2.5, cache_read: 0.025 }];
+  const after = [{ input: 1, output: 5, cache_read: 0.05 }];
+  assert.deepEqual([entry('2027-05-17T06:59:00Z').rates, entry('2027-05-17T06:59:00Z').next], [start, { from: '2027-05-17T07:00:00Z', rates: after }]);
+  assert.deepEqual([entry('2027-05-17T07:00:00Z').rates, entry('2027-05-17T07:00:00Z').next], [after, undefined]);
+  assert.deepEqual([...parse(md, NOW).values()][0].rates.map((rate) => rate.min_prompt_tokens), [undefined, 272_001]);
+  assert.throws(() => parse(md.replace('> 272K', 'larger'), NOW), /門檻/);
+});
+
+test('the xAI page lists its own long prompt price for fast mode', () => {
+  const md = `### Text API Pricing
+
+| Model | Context | Input / 1M tokens | Cached input / 1M tokens | Output / 1M tokens |
+| --- | --- | --- | --- | --- |
+| grok-4.7 (< 200k prompt tokens) | 500k | $2.00 | $0.50 | $6.00 |
+| grok-4.7 (≥ 200k prompt tokens) | 500k | $4.00 | $1.00 | $12.00 |
+
+## Grok 4.7 Fast pricing (Grok Build only)
+
+| Prompt tokens | Input | Cached input | Output |
+|---|---|---|---|
+| \\< 200k | $4.00 / 1M | $1.00 / 1M | $12.00 / 1M |
+| ≥ 200k | $6.00 / 1M | $1.50 / 1M | $18.00 / 1M |
+`;
+  assert.deepEqual([...OFFICIAL.xai[1](md).values()][0].rates, [
+    { input: 2, output: 6, cache_read: 0.5 }, { min_prompt_tokens: 200_000, input: 4, output: 12, cache_read: 1 },
+    { mode: 'fast', input: 4, output: 12, cache_read: 1 }, { mode: 'fast', min_prompt_tokens: 200_000, input: 6, output: 18, cache_read: 1.5 },
+  ]);
 });
 
 test('old prices and finished promotions on a page are not read as the price', () => {
@@ -288,11 +396,13 @@ test('a second row for long prompts is not mistaken for the base price', () => {
 ## Next
 `;
   const [{ rates }] = [...OFFICIAL.anthropic[1](md).values()];
-  assert.deepEqual(rates.map(({ long, input, cache_write: write }) => [long, input, write['1h']]), [[undefined, 0.1, 0.2], [true, 0.5, 1]]);
+  assert.deepEqual(rates.map(({ min_prompt_tokens: from, input, cache_write: write }) => [from, input, write['1h']]), [[undefined, 0.1, 0.2], [100_001, 0.5, 1]]);
 });
 
 test('the official pages list long prompts, fast mode and cache writes', () => {
-  const md = `### Standard pricing data
+  const md = `Use **Short** for requests with up to 272,000 input tokens, including cached input.
+
+### Standard pricing data
 
 | Model | Short context input | Short context output | Short context cached input | Short context 30m write | Short context 12h write | Long context input | Long context output | Long context cached input | Long context 30m write | Long context 12h write |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -309,7 +419,7 @@ test('the official pages list long prompts, fast mode and cache writes', () => {
 `;
   const { rates } = OFFICIAL.openai[1](md).get('gpt x') ?? [...OFFICIAL.openai[1](md).values()][0];
   assert.deepEqual(rates, [
-    { input: 2, output: 10, cache_read: 0.1, cache_write: { '30m': 2.5 } }, { long: true, input: 4, output: 15 },
+    { input: 2, output: 10, cache_read: 0.1, cache_write: { '30m': 2.5 } }, { min_prompt_tokens: 272_001, input: 4, output: 15 },
     { mode: 'fast', input: 4, output: 20 },
   ]);
 });
@@ -470,17 +580,36 @@ test('the Google page is read from its HTML tables', () => {
   assert.deepEqual([...prices.values()].map(({ name, input, output, cached }) => [name, input.now, output.now, cached.now]), [
     ['Gemini 3.8 Flash', 0.75, 3.75, 0.075],
   ]);
+  const [{ rates, next }] = prices.values();
+  assert.deepEqual([rates, next], [
+    [{ input: 0.75, output: 3.75, cache_read: 0.075 }], { from: '2027-01-01T08:00:00Z', rates: [{ input: 1.5, output: 7.5, cache_read: 0.15 }] },
+  ]);
+  const long = (short, longer) => `$${short}, prompts <= 200k tokens    \n$${longer}, prompts > 200k tokens`;
+  const tiered = parseGooglePage([
+    '## Gemini 3.1 Pro {#gemini-3.1-pro}', '', 'Standard', '',
+    table([row('Input price', long(2, 4)), row('Output price', long(12, 18)), row('Context caching price', `${long('0.20', '0.40')}    \n$4.50 / 1,000,000 tokens per hour (storage price)`)]),
+    '', 'Priority', '', table([row('Input price', long(3.6, 7.2)), row('Output price', long(21.6, 32.4))]),
+  ].join('\n'));
+  assert.deepEqual([...tiered.values()][0].rates, [
+    { input: 2, output: 12, cache_read: 0.2 }, { min_prompt_tokens: 200_001, input: 4, output: 18, cache_read: 0.4 },
+    { mode: 'fast', input: 3.6, output: 21.6 }, { mode: 'fast', min_prompt_tokens: 200_001, input: 7.2, output: 32.4 },
+  ]);
 });
 
 test('the Ollama page uses the off-peak row as the base price', () => {
   const row = (name, ...prices) => `<tr>\n<td class="a"><a href="/library/x">${name}</a></td>${prices.map((p) => `<td class="b">${p}</td>`).join('')}</tr>`;
   const html = [
+    '<p>Off-peak prices apply outside 12:00&ndash;18:00 UTC on weekdays and all day on weekends.</p>',
     row('clef', '$0.24', '–', '–'),
     row('deepseek-v4.1-flash', '$0.30', '$0.006', '$1.20'),
     row('deepseek-v4.1-flash (Off-Peak)', '$0.15', '$0.003', '$0.60'),
   ].join('');
   const prices = [...parseOllamaPage(html).values()].map(({ name, input, output, cached }) => [name, input.now, output.now, cached.now]);
   assert.deepEqual(prices, [['deepseek-v4.1-flash', 0.15, 0.6, 0.003]]);
+  assert.deepEqual([...parseOllamaPage(html).values()][0].rates, [
+    { input: 0.15, output: 0.6, cache_read: 0.003 }, { weekday_hours_utc: [[12, 18]], input: 0.3, output: 1.2, cache_read: 0.006 },
+  ]);
+  assert.throws(() => parseOllamaPage(html.replace('Off-peak prices apply', 'Prices vary')), /尖峰時段/);
 });
 
 test('the published file keeps one model per line and round-trips', () => {
