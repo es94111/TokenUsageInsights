@@ -3,17 +3,23 @@
 //! 送出的欄位以 [`COLUMNS`] 為準。對話內容不在資料庫裡，只有 `session_name` 會帶到
 //! 第一句提示詞的前 100 字。`transcript_path` 與 `cwd` 刻意不列入；藏在識別欄位裡的路徑則由 [`scrub_paths`] 換成雜湊。
 
+use super::store::ReplaceError;
 use super::MAX_COUNT;
+use flate2::read::GzDecoder;
 use rusqlite::types::{Value, ValueRef};
 use serde_json::{Map, Number};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::io::{BufRead, Read};
+use std::io::{BufRead, BufReader, Read};
 
 /// 日期無法辨識的列（例如 `unknown`）集中在這一份。
 pub(crate) const OTHER_MONTH: &str = "other";
+/// 對話標題，多半是第一句提示詞的前 100 字。
+const TITLE: &str = "session_name";
 /// 真實資料的一行不到 2 KB。
 const MAX_LINE_BYTES: u64 = 64 * 1024;
+/// 很小的壓縮檔也能解開成很大的內容。
+const MAX_CONTENT_BYTES: u64 = 512 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Kind {
@@ -108,6 +114,28 @@ pub(crate) fn is_valid_month(month: &str) -> bool {
             }))
 }
 
+/// S3 的一份資料：一天、一個月或 [`OTHER_MONTH`]。
+pub(crate) fn is_valid_part(part: &str) -> bool {
+    is_valid_month(part) || is_day(part)
+}
+
+fn is_day(text: &str) -> bool {
+    text.len() == 10
+        && text.bytes().enumerate().all(|(index, byte)| match index {
+            4 | 7 => byte == b'-',
+            _ => byte.is_ascii_digit(),
+        })
+}
+
+/// `date` 的列放在這一份是否正確。
+fn belongs(date: &str, part: &str) -> bool {
+    if is_day(part) {
+        date == part
+    } else {
+        month_of(date) == part
+    }
+}
+
 fn month_of(date: &str) -> &str {
     date.get(..7)
         .filter(|month| is_valid_month(month))
@@ -139,22 +167,84 @@ pub(crate) fn build_month(
     device_id: &str,
     month: &str,
 ) -> Result<MonthSnapshot, String> {
+    let (operator, pattern) = match month {
+        OTHER_MONTH => ("NOT GLOB", DATED.to_string()),
+        month => ("GLOB", format!("{month}*")),
+    };
+    build(
+        conn,
+        device_id,
+        &format!("date {operator} ?1"),
+        &pattern,
+        true,
+    )
+}
+
+/// 完整的日期。
+const DAY: &str = "[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]";
+
+/// S3 每一份的本機筆數。`recent` 起的月份每天一份，更早的每月一份：每小時都會重傳今天的
+/// 資料，整個月放在一起的話，月底會越傳越多。
+pub(crate) fn part_counts(
+    conn: &rusqlite::Connection,
+    recent: &str,
+) -> Result<BTreeMap<String, usize>, String> {
+    conn.prepare(&format!(
+        "SELECT CASE WHEN date GLOB '{DAY}' AND substr(date, 1, 7) >= ?1 THEN date
+                     WHEN date GLOB '{DATED}' THEN substr(date, 1, 7)
+                     ELSE '{OTHER_MONTH}' END,
+                COUNT(*)
+         FROM {LOCAL_ROWS} GROUP BY 1"
+    ))
+    .and_then(|mut stmt| {
+        stmt.query_map([recent], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    })
+    .map_err(|error| format!("讀取本機使用量失敗: {error}"))
+}
+
+/// 產生 S3 的一份資料。`titles` 是要不要包含對話標題。
+pub(crate) fn build_part(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    part: &str,
+    recent: &str,
+    titles: bool,
+) -> Result<MonthSnapshot, String> {
+    let (filter, value) = if is_day(part) {
+        ("date = ?1".to_string(), part.to_string())
+    } else if part == OTHER_MONTH {
+        ("date NOT GLOB ?1".to_string(), DATED.to_string())
+    } else if part >= recent {
+        // 最近的月份裡，寫法不完整的日期仍然放在整個月的那一份。
+        (
+            format!("date GLOB ?1 AND date NOT GLOB '{DAY}'"),
+            format!("{part}*"),
+        )
+    } else {
+        ("date GLOB ?1".to_string(), format!("{part}*"))
+    };
+    build(conn, device_id, &filter, &value, titles)
+}
+
+/// 讀取符合 `filter` 的列。`filter` 只有一個參數 `value`。
+fn build(
+    conn: &rusqlite::Connection,
+    device_id: &str,
+    filter: &str,
+    value: &str,
+    titles: bool,
+) -> Result<MonthSnapshot, String> {
     let select = COLUMNS
         .iter()
         .map(|column| column.local)
         .collect::<Vec<_>>()
         .join(", ");
-    let (operator, pattern) = match month {
-        OTHER_MONTH => ("NOT GLOB", DATED.to_string()),
-        month => ("GLOB", format!("{month}*")),
-    };
     let mut stmt = conn
-        .prepare(&format!(
-            "SELECT {select} FROM {LOCAL_ROWS} AND date {operator} ?"
-        ))
+        .prepare(&format!("SELECT {select} FROM {LOCAL_ROWS} AND {filter}"))
         .map_err(|error| format!("準備讀取本機使用量失敗: {error}"))?;
     let mut rows = stmt
-        .query([pattern])
+        .query([value])
         .map_err(|error| format!("讀取本機使用量失敗: {error}"))?;
 
     let mut lines = Vec::new();
@@ -164,6 +254,9 @@ pub(crate) fn build_month(
     {
         let mut record = Map::new();
         for (index, column) in COLUMNS.iter().enumerate() {
+            if column.name == TITLE && !titles {
+                continue;
+            }
             let value = row
                 .get_ref(index)
                 .map_err(|error| format!("讀取欄位 {} 失敗: {error}", column.name))?;
@@ -290,7 +383,7 @@ impl<'a, R: BufRead> Rows<'a, R> {
             .get("date")
             .and_then(serde_json::Value::as_str)
             .unwrap_or_default();
-        if month_of(date) != self.month {
+        if !belongs(date, self.month) {
             return Err(format!("第 {number} 行不屬於 {}", self.month));
         }
         COLUMNS
@@ -301,6 +394,47 @@ impl<'a, R: BufRead> Rows<'a, R> {
             })
             .collect::<Result<_, _>>()
             .map(Some)
+    }
+}
+
+/// 解壓縮一份資料並逐列交給 `row`。大小、筆數與雜湊全部相符才算成功；`row` 可能已經收到
+/// 一部分的列，所以失敗時呼叫端必須全部放棄。
+pub(crate) fn read_rows(
+    zipped: impl Read,
+    part: &str,
+    sha256: &str,
+    count: usize,
+    row: &mut dyn FnMut(Vec<Value>) -> rusqlite::Result<()>,
+) -> Result<(), ReplaceError> {
+    let unreadable = |reason: String| ReplaceError::Unreadable(format!("{part}：{reason}"));
+    let content = HashingReader {
+        inner: GzDecoder::new(zipped).take(MAX_CONTENT_BYTES),
+        hasher: Sha256::new(),
+    };
+    let mut rows = Rows::new(part, BufReader::new(content));
+    while let Some(values) = rows.next_row().map_err(unreadable)? {
+        row(values)?;
+    }
+    let found = rows.count;
+    if hex::encode(rows.into_inner().into_inner().hasher.finalize()) != sha256 {
+        return Err(unreadable("檔案內容與目錄不符".to_string()));
+    }
+    if found != count {
+        return Err(unreadable("筆數與目錄不符".to_string()));
+    }
+    Ok(())
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buffer)?;
+        self.hasher.update(&buffer[..read]);
+        Ok(read)
     }
 }
 
@@ -353,6 +487,54 @@ mod tests {
         ] {
             assert_eq!(scrub_paths(text, "d"), text);
         }
+    }
+
+    #[test]
+    fn recent_days_are_separate_and_every_row_has_one_part() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_db(&conn).unwrap();
+        let dates = [
+            "2026-10-31",
+            "2026-11-01",
+            "2026-11-01",
+            "2026-12-29",
+            "2026-12",
+            "2026-10",
+            "unknown",
+        ];
+        for (ix, date) in dates.iter().enumerate() {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id,
+                    session_name, turn_no, source_kind, delta_total)
+                 VALUES ('codex', ?1, ?1, ?2, '標題', 1, 'legacy', 5)",
+                rusqlite::params![date, format!("s{ix}")],
+            )
+            .unwrap();
+        }
+        let parts = part_counts(&conn, "2026-11").unwrap();
+        let expected = [
+            ("2026-10", 2),
+            ("2026-11-01", 2),
+            ("2026-12", 1),
+            ("2026-12-29", 1),
+            (OTHER_MONTH, 1),
+        ];
+        assert_eq!(
+            parts,
+            expected
+                .map(|(name, count)| (name.to_string(), count))
+                .into()
+        );
+        for (part, count) in &parts {
+            let with = build_part(&conn, "d", part, "2026-11", true).unwrap();
+            let without = build_part(&conn, "d", part, "2026-11", false).unwrap();
+            assert_eq!(read(part, &with.content), Ok(*count), "{part}");
+            assert_eq!(read(part, &without.content), Ok(*count), "{part}");
+            let has_title = |content: &[u8]| String::from_utf8_lossy(content).contains("標題");
+            assert!(has_title(&with.content) && !has_title(&without.content));
+        }
+        assert!(is_valid_part("2026-12-29") && !is_valid_part("2026-12-2x"));
+        assert!(!is_valid_part("../../../x"));
     }
 
     #[test]

@@ -3,13 +3,20 @@
 //! 使用獨立執行緒，而不是 tokio 的 blocking 執行緒：雲端硬碟沒有回應時，讀寫可能卡住
 //! 很久，而 tokio 會等所有 blocking 工作結束才讓程序離開，看板就無法關閉或更新。
 
+use super::cloud::{
+    config::{self, Config},
+    engine::Status,
+    s3::Stop,
+    secrets,
+    session::{describe, with_turn, Session},
+};
 use super::device::{self, LocalDevice};
 use super::folder::{self, PullStatus};
 use crate::db;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -17,6 +24,8 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_secs(5);
 /// 每次送出都會重寫當月的整份檔案，太頻繁會讓雲端硬碟累積大量舊版本。
 pub(crate) const PUBLISH_EVERY: Duration = Duration::from_secs(30 * 60);
+/// S3 的下載量通常有限額，其他電腦每次都要下載今天的資料。
+pub(crate) const CLOUD_PUBLISH_EVERY: Duration = Duration::from_secs(60 * 60);
 /// 沒有新資料時只讀取各台的目錄，成本很低。
 pub(crate) const PULL_EVERY: Duration = Duration::from_secs(5 * 60);
 /// 例如登入後雲端硬碟還沒啟動，不必等到下一次送出才重試。
@@ -56,14 +65,48 @@ fn save_status(conn: &Connection, status: &AutoSyncStatus) {
     }
 }
 
+/// 目前設定成怎麼同步。S3 與資料夾只會用其中一種，否則兩邊會輪流覆蓋同一台電腦的資料。
+enum Target {
+    Folder(LocalDevice, PathBuf),
+    Cloud(PathBuf, Config),
+}
+
+/// 沒有開啟，或 S3 同步已暫停時回傳 `None`。
+fn target(folder: &Path) -> Result<Option<Target>, String> {
+    if let Some(config) = config::load(folder)? {
+        return Ok((!config.paused).then(|| Target::Cloud(folder.into(), config)));
+    }
+    let device = device::load_in(folder)?;
+    Ok(device.and_then(|device| {
+        let shared = device.auto_sync_folder.clone()?;
+        Some(Target::Folder(device, shared))
+    }))
+}
+
 /// 沒有開啟自動同步時回傳 `None`；開啟了但還沒有結果時，兩個欄位都是空的。
 pub fn saved_status(conn: &Connection) -> Option<AutoSyncStatus> {
-    match device::load() {
-        Ok(device) => device?.auto_sync_folder.map(|_| {
-            let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
-            let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
-            saved.unwrap_or_default()
-        }),
+    let folder = match conn.path().filter(|path| !path.is_empty()) {
+        Some(path) => Path::new(path).parent().map(Path::to_path_buf),
+        None => None,
+    };
+    status_of(&folder.unwrap_or_else(db::get_insights_dir), || {
+        let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
+        let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
+        saved.unwrap_or_default()
+    })
+}
+
+/// 沒有開啟自動同步時回傳 `None`。
+pub fn status() -> Option<AutoSyncStatus> {
+    status_of(&db::get_insights_dir(), || {
+        let status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+        status.clone()
+    })
+}
+
+fn status_of(folder: &Path, read: impl FnOnce() -> AutoSyncStatus) -> Option<AutoSyncStatus> {
+    match target(folder) {
+        Ok(target) => target.map(|_| read()),
         Err(error) => Some(AutoSyncStatus {
             last_success: None,
             error: Some(error),
@@ -71,92 +114,103 @@ pub fn saved_status(conn: &Connection) -> Option<AutoSyncStatus> {
     }
 }
 
-/// 沒有開啟自動同步時回傳 `None`。
-pub fn status() -> Option<AutoSyncStatus> {
-    match device::load() {
-        Ok(device) => device?.auto_sync_folder.map(|_| {
-            STATUS
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .clone()
-        }),
-        Err(error) => Some(AutoSyncStatus {
-            last_success: None,
-            error: Some(error),
-        }),
+/// 面板同步完也記下結果。
+pub(crate) fn record(conn: &Connection, error: Option<String>) {
+    let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
+    let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
+    let mut status: AutoSyncStatus = saved.unwrap_or_default();
+    status.finish(error);
+    save_status(conn, &status);
+}
+
+impl AutoSyncStatus {
+    fn finish(&mut self, error: Option<String>) {
+        if error.is_none() {
+            let now = chrono::Utc::now();
+            self.last_success = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        }
+        self.error = error;
     }
 }
 
 pub struct AutoSync {
     stop: mpsc::Sender<()>,
+    /// 正在等 S3 回應時，要另外通知它停下來。
+    quit: Stop,
     finished: tokio::sync::oneshot::Receiver<()>,
 }
 
 pub fn start() -> AutoSync {
     let (stop, stopped) = mpsc::channel();
     let (done, finished) = tokio::sync::oneshot::channel();
+    let quit = Stop::default();
+    let seen = quit.clone();
     std::thread::spawn(move || {
-        run(&stopped);
+        run(&stopped, &seen);
         let _ = done.send(());
     });
-    AutoSync { stop, finished }
+    AutoSync {
+        stop,
+        quit,
+        finished,
+    }
 }
 
 impl AutoSync {
     pub async fn shutdown(self) {
+        self.quit.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(self.stop);
         if tokio::time::timeout(SHUTDOWN_GRACE, self.finished)
             .await
             .is_err()
         {
-            eprintln!("⚠️ 共用資料夾沒有回應，不再等待自動同步結束。");
+            eprintln!("⚠️ 同步的位置沒有回應，不再等待自動同步結束。");
         }
     }
 }
 
-fn run(stopped: &mpsc::Receiver<()>) {
+fn run(stopped: &mpsc::Receiver<()>, quit: &Stop) {
+    secrets::never_ask();
     let mut worker: Option<Worker> = None;
     while stopped.recv_timeout(TICK) == Err(mpsc::RecvTimeoutError::Timeout) {
         // 第一次收集完成之前資料還不齊，不可以先送出去。
         if !db::get_sync_runtime_status().initial_sync_completed {
             continue;
         }
-        let Ok(device) = device::load() else {
+        let Ok(target) = target(&db::get_insights_dir()) else {
             continue; // 錯誤由 `status` 回報。
         };
-        let Some((device, folder)) = device.and_then(|device| {
-            let folder = device.auto_sync_folder.clone()?;
-            Some((device, folder))
-        }) else {
+        let Some(target) = target else {
             worker = None;
             continue;
         };
         let now = Instant::now();
-        if worker.as_ref().is_none_or(|worker| worker.folder != folder) {
+        let id = target.id();
+        if worker.as_ref().is_none_or(|worker| worker.id != id) {
             update_status(|status| *status = AutoSyncStatus::default());
-            worker = Some(Worker::new(folder, now));
+            worker = Some(Worker::new(id, now, quit.clone()));
         }
         let Some(worker) = worker.as_mut().filter(|worker| worker.is_due(now)) else {
             continue;
         };
         let conn = db::get_db_conn();
         let (conn, error) = match conn {
-            Ok(mut conn) => {
-                let error = worker.run(&mut conn, &device, now);
-                (Some(conn), error)
-            }
+            Ok(mut conn) => match worker.run(&mut conn, &target, now) {
+                Round::Busy => continue,
+                // 因為關閉而中斷的，不算失敗。
+                Round::Done(_) if quit.load(std::sync::atomic::Ordering::Relaxed) => return,
+                Round::Done(error) => (Some(conn), error),
+            },
             Err(error) => (None, Some(error)),
         };
         let status = update_status(|status| {
-            if let Some(error) = &error {
-                if status.error.as_ref() != Some(error) {
-                    eprintln!("⚠️ 自動同步失敗: {error}");
-                }
-            } else {
-                let now = chrono::Utc::now();
-                status.last_success = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+            if let Some(error) = error
+                .as_ref()
+                .filter(|error| status.error.as_ref() != Some(*error))
+            {
+                eprintln!("⚠️ 自動同步失敗: {error}");
             }
-            status.error = error;
+            status.finish(error);
         });
         if let Some(conn) = &conn {
             save_status(conn, &status);
@@ -164,26 +218,54 @@ fn run(stopped: &mpsc::Receiver<()>) {
     }
 }
 
-/// 對某一個共用資料夾的排程與最近一次的結果。
+impl Target {
+    fn id(&self) -> String {
+        match self {
+            Self::Folder(_, folder) => folder.display().to_string(),
+            // 選項改變時也重新開始，馬上就會送出一次。
+            Self::Cloud(_, config) => format!("{config:?}"),
+        }
+    }
+
+    fn publish_every(&self) -> Duration {
+        match self {
+            Self::Folder(..) => PUBLISH_EVERY,
+            Self::Cloud(..) => CLOUD_PUBLISH_EVERY,
+        }
+    }
+}
+
+/// 一輪的結果。
+#[derive(Debug, PartialEq)]
+enum Round {
+    /// 目前仍未解決的問題。
+    Done(Option<String>),
+    /// 面板正在同步，下次再試。
+    Busy,
+}
+
+/// 對某一個同步位置的排程與最近一次的結果。
 struct Worker {
-    folder: PathBuf,
+    id: String,
     next_publish: Instant,
     next_pull: Instant,
     publish_error: Option<String>,
     pull_error: Option<String>,
     /// 各台電腦連續幾次還沒到齊。
     waiting: BTreeMap<String, u32>,
+    quit: Stop,
 }
 
 impl Worker {
-    fn new(folder: PathBuf, now: Instant) -> Self {
+    fn new(id: String, now: Instant, quit: Stop) -> Self {
         Self {
-            folder,
+            id,
             next_publish: now,
             next_pull: now,
             publish_error: None,
             pull_error: None,
             waiting: BTreeMap::new(),
+            quit,
         }
     }
 
@@ -191,19 +273,33 @@ impl Worker {
         now >= self.next_publish || now >= self.next_pull
     }
 
-    /// 執行到期的工作，回傳目前仍未解決的問題。送出失敗時仍然讀取其他電腦，反之亦然。
-    fn run(&mut self, conn: &mut Connection, device: &LocalDevice, now: Instant) -> Option<String> {
-        if now >= self.next_publish {
-            self.publish_error = folder::publish(conn, &self.folder, device, false).err();
-            self.next_publish = now
-                + match self.publish_error {
-                    None => PUBLISH_EVERY,
-                    Some(_) => RETRY_PUBLISH_AFTER,
-                };
-        }
-        if now >= self.next_pull {
-            self.pull_error = self.pull(conn, &device.id).err();
-            self.next_pull = now + PULL_EVERY;
+    /// 執行到期的工作。送出失敗時仍然讀取其他電腦，反之亦然。
+    fn run(&mut self, conn: &mut Connection, target: &Target, now: Instant) -> Round {
+        match target {
+            Target::Folder(device, folder) => {
+                self.work(now, PUBLISH_EVERY, |worker, job| match job {
+                    Job::Publish => folder::publish(conn, folder, device, false).map(|_| ()),
+                    Job::Pull => worker.pull_folder(conn, folder, &device.id),
+                });
+            }
+            Target::Cloud(folder, config) => {
+                let every = target.publish_every();
+                let done = with_turn(folder, || {
+                    match Session::open(folder, config.clone(), &self.quit) {
+                        Ok(session) => self.work(now, every, |worker, job| match job {
+                            Job::Publish => (session.publish(conn, false).map(|_| ()))
+                                .map_err(|failure| failure.reason),
+                            Job::Pull => worker.pull_cloud(conn, &session),
+                        }),
+                        Err(error) => self.work(now, every, |_, _| Err(error.clone())),
+                    }
+                });
+                match done {
+                    Ok(Some(())) => {}
+                    Ok(None) => return Round::Busy,
+                    Err(error) => return Round::Done(Some(error)),
+                }
+            }
         }
         let mut problems: Vec<&str> = [&self.publish_error, &self.pull_error]
             .into_iter()
@@ -211,13 +307,74 @@ impl Worker {
             .map(String::as_str)
             .collect();
         problems.dedup();
-        (!problems.is_empty()).then(|| problems.join("；"))
+        Round::Done((!problems.is_empty()).then(|| problems.join("；")))
     }
 
-    fn pull(&mut self, conn: &mut Connection, local_id: &str) -> Result<(), String> {
-        let mut waiting = BTreeMap::new();
-        let mut problems = Vec::new();
-        for report in folder::pull(conn, &self.folder, local_id)? {
+    fn work(
+        &mut self,
+        now: Instant,
+        every: Duration,
+        mut work: impl FnMut(&mut Self, Job) -> Result<(), String>,
+    ) {
+        if now >= self.next_publish {
+            self.publish_error = work(self, Job::Publish).err();
+            self.next_publish = now
+                + match self.publish_error {
+                    None => every,
+                    Some(_) => RETRY_PUBLISH_AFTER,
+                };
+        }
+        if now >= self.next_pull {
+            self.pull_error = work(self, Job::Pull).err();
+            self.next_pull = now + PULL_EVERY;
+        }
+    }
+
+    /// 還沒到齊的電腦連續幾次之後才算問題。
+    fn count_waiting(
+        &mut self,
+        waiting: Vec<(String, String)>,
+        mut problems: Vec<String>,
+    ) -> Result<(), String> {
+        let mut counts = BTreeMap::new();
+        for (id, problem) in waiting {
+            let rounds = self.waiting.get(&id).unwrap_or(&0) + 1;
+            if rounds >= WAITING_ROUNDS_BEFORE_NOTICE {
+                problems.push(problem);
+            }
+            counts.insert(id, rounds);
+        }
+        self.waiting = counts;
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("；"))
+        }
+    }
+
+    fn pull_cloud(&mut self, conn: &mut Connection, session: &Session) -> Result<(), String> {
+        let (mut waiting, mut problems) = (Vec::new(), Vec::new());
+        for report in session.pull(conn)? {
+            if report.status == Status::Updated {
+                db::bump_sync_data_revision();
+            }
+            match (describe(&report), &report.status) {
+                (Some(problem), Status::Waiting(_)) => waiting.push((report.tag, problem)),
+                (Some(problem), _) => problems.push(problem),
+                (None, _) => {}
+            }
+        }
+        self.count_waiting(waiting, problems)
+    }
+
+    fn pull_folder(
+        &mut self,
+        conn: &mut Connection,
+        folder: &Path,
+        local_id: &str,
+    ) -> Result<(), String> {
+        let (mut waiting, mut problems) = (Vec::new(), Vec::new());
+        for report in folder::pull(conn, folder, local_id)? {
             let name = match report.name.as_str() {
                 "?" => &report.device_id,
                 name => name,
@@ -229,21 +386,18 @@ impl Worker {
                     problems.push(format!("「{name}」使用較新的格式，請先更新這台電腦的程式"));
                 }
                 PullStatus::Waiting(reason) => {
-                    let rounds = self.waiting.get(&report.device_id).unwrap_or(&0) + 1;
-                    if rounds >= WAITING_ROUNDS_BEFORE_NOTICE {
-                        problems.push(format!("「{name}」的資料一直沒有到齊（{reason}）"));
-                    }
-                    waiting.insert(report.device_id, rounds);
+                    let problem = format!("「{name}」的資料一直沒有到齊（{reason}）");
+                    waiting.push((report.device_id, problem));
                 }
             }
         }
-        self.waiting = waiting;
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("；"))
-        }
+        self.count_waiting(waiting, problems)
     }
+}
+
+enum Job {
+    Publish,
+    Pull,
 }
 
 #[cfg(test)]
@@ -283,7 +437,11 @@ mod tests {
         }
 
         fn run(&mut self, worker: &mut Worker, after: Duration) -> Option<String> {
-            worker.run(&mut self.conn, &self.device, self.start + after)
+            let target = Target::Folder(self.device.clone(), self.root.clone());
+            match worker.run(&mut self.conn, &target, self.start + after) {
+                Round::Done(error) => error,
+                Round::Busy => panic!("沒有其他程式在同步"),
+            }
         }
     }
 
@@ -297,7 +455,7 @@ mod tests {
     fn publishing_and_reading_follow_their_own_schedule() {
         let mut setup = Setup::new();
         fs::create_dir_all(&setup.root).unwrap();
-        let mut worker = Worker::new(setup.root.clone(), setup.start);
+        let mut worker = Worker::new("test".into(), setup.start, Stop::default());
         let manifest = setup.device_dir(LOCAL).join("manifest.json");
 
         assert!(worker.is_due(setup.start));
@@ -317,7 +475,7 @@ mod tests {
     #[test]
     fn a_missing_folder_is_reported_once_and_recovers_by_itself() {
         let mut setup = Setup::new();
-        let mut worker = Worker::new(setup.root.clone(), setup.start);
+        let mut worker = Worker::new("test".into(), setup.start, Stop::default());
         let error = setup.run(&mut worker, Duration::ZERO).unwrap();
         assert_eq!(error.matches("找不到共用資料夾").count(), 1, "{error}");
 
@@ -330,7 +488,7 @@ mod tests {
     fn a_slow_download_is_only_reported_when_it_never_arrives() {
         let mut setup = Setup::new();
         fs::create_dir_all(setup.device_dir(OTHER)).unwrap();
-        let mut worker = Worker::new(setup.root.clone(), setup.start);
+        let mut worker = Worker::new("test".into(), setup.start, Stop::default());
         for round in 0..WAITING_ROUNDS_BEFORE_NOTICE - 1 {
             assert_eq!(setup.run(&mut worker, PULL_EVERY * round), None, "{round}");
         }

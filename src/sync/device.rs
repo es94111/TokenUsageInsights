@@ -17,13 +17,13 @@ pub struct LocalDevice {
     pub auto_sync_folder: Option<PathBuf>,
 }
 
-fn device_file() -> PathBuf {
-    crate::db::get_insights_dir().join(DEVICE_FILE)
-}
-
 /// 讀取既有身分；從未啟用同步時回傳 `None`，不會順手建立檔案。
 pub fn load() -> Result<Option<LocalDevice>, String> {
-    load_from(&device_file())
+    load_in(&crate::db::get_insights_dir())
+}
+
+pub(crate) fn load_in(folder: &Path) -> Result<Option<LocalDevice>, String> {
+    load_from(&folder.join(DEVICE_FILE))
 }
 
 fn load_from(path: &Path) -> Result<Option<LocalDevice>, String> {
@@ -43,7 +43,11 @@ fn load_from(path: &Path) -> Result<Option<LocalDevice>, String> {
 
 /// 讀取身分，第一次使用時建立。ID 存在資料庫之外，重建資料庫不會變成新電腦。
 pub(crate) fn load_or_create() -> Result<LocalDevice, String> {
-    if let Some(device) = load()? {
+    load_or_create_in(&crate::db::get_insights_dir())
+}
+
+pub(crate) fn load_or_create_in(folder: &Path) -> Result<LocalDevice, String> {
+    if let Some(device) = load_in(folder)? {
         return Ok(device);
     }
     let device = LocalDevice {
@@ -51,30 +55,32 @@ pub(crate) fn load_or_create() -> Result<LocalDevice, String> {
         name: crate::blob_export::computer_name(),
         auto_sync_folder: None,
     };
-    save(&device)?;
+    save(folder, &device)?;
     Ok(device)
 }
 
 pub(crate) fn rename(name: &str) -> Result<LocalDevice, String> {
+    rename_in(&crate::db::get_insights_dir(), name)
+}
+
+pub(crate) fn rename_in(folder: &Path, name: &str) -> Result<LocalDevice, String> {
     let name = clean_name(name).ok_or("電腦名稱不可空白")?;
-    let mut device = load_or_create()?;
+    let mut device = load_or_create_in(folder)?;
     device.name = name;
-    save(&device)?;
+    save(folder, &device)?;
     Ok(device)
 }
 
 pub(crate) fn set_auto_sync_folder(folder: Option<PathBuf>) -> Result<(), String> {
     let mut device = load_or_create()?;
     device.auto_sync_folder = folder;
-    save(&device)
+    save(&crate::db::get_insights_dir(), &device)
 }
 
-fn save(device: &LocalDevice) -> Result<(), String> {
-    let path = device_file();
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("無法建立 {}: {error}", parent.display()))?;
-    }
+fn save(folder: &Path, device: &LocalDevice) -> Result<(), String> {
+    fs::create_dir_all(folder)
+        .map_err(|error| format!("無法建立 {}: {error}", folder.display()))?;
+    let path = folder.join(DEVICE_FILE);
     let content = serde_json::to_vec_pretty(device).map_err(|error| error.to_string())?;
     super::folder::write_atomically(&path, &content)
 }

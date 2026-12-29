@@ -10,6 +10,7 @@
 
 pub mod auto;
 pub(crate) mod cli;
+pub mod cloud;
 pub mod device;
 pub(crate) mod folder;
 pub(crate) mod merge;
