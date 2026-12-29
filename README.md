@@ -124,6 +124,13 @@ Windows 預設使用下列原生路徑：
 - 正體中文、簡體中文、英文、日文與韓文介面切換
 - 模型費用表檢視
 
+### 原生桌面面板（macOS）
+
+- 不開瀏覽器也不開連接埠的桌面程式，報表、對話、搜尋與匯入匯出和網頁看板相同，可以同時使用
+- 從 [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest) 下載 `Token-Panel-<tag>-macos-arm64.zip`，解壓縮後移到「應用程式」再開啟
+- 需要 Apple 晶片與 macOS 15 以上；Windows 與 Linux 尚未提供
+- 背景收集與自動更新仍由看板負責；面板有新版本時要重新下載
+
 * * *
 
 ## 網址參數（深層連結）
@@ -1069,6 +1076,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1 -Service
 1. 更新 `Cargo.toml`、`Cargo.lock`、`package.json` 與 `package-lock.json` 的版本號。
 2. 在 `CHANGELOG.md` 加入 `## [X.Y.Z] - YYYY-MM-DD` 段落與文末的比較連結。用 `bash scripts/release-notes.sh X.Y.Z` 可以預覽 Release 說明。
 3. 開 PR，檢查通過後合併。
+4. Release 建立後，在 Mac 上用自己的 Developer ID 憑證打包面板，再把 zip 加進同一個 Release。做法寫在 `scripts/package-macos.sh` 開頭；GitHub 不保管憑證。
 
 `main` 的檢查全部通過後，workflow 會用同一次執行測過的檔案建立標籤與 Release。版本已經發行過時只做檢查。開啟自動更新的電腦會自行安裝新版本。
 

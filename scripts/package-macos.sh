@@ -14,6 +14,9 @@ app="$out/Token 戰情室.app"
 
 # 和 GPUI Kit 支援的最舊系統相同。
 export MACOSX_DEPLOYMENT_TARGET=15.0
+# 執行檔裡不留下建置這台電腦的路徑。
+crates="${CARGO_HOME:-$HOME/.cargo}/registry/src"
+export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=."$'\x1f'"--remap-path-prefix=$crates=crates"
 (cd "$root/desktop" && cargo build --release --locked)
 
 work="$(mktemp -d)"
@@ -24,6 +27,8 @@ cp "$root/desktop/target/release/token-panel" "$new/Contents/MacOS/token-panel"
 # 設定教學的指令要用到收集腳本。
 cp -R "$root/shell" "$new/Contents/Resources/shell"
 cp -R "$root/desktop/assets/licenses" "$new/Contents/Resources/licenses"
+host="$(rustc -vV | sed -n 's/^host: //p')"
+(cd "$root" && node scripts/licenses.mjs "$host") > "$new/Contents/Resources/licenses/THIRD-PARTY.txt"
 
 icons="$work/icon.iconset"
 mkdir "$icons"
@@ -84,3 +89,11 @@ if [[ -e "$app" ]]; then
 fi
 mv "$new" "$app"
 echo "已建立 ${app}，版本 ${version}"
+
+# 公證過的才能給別台電腦，另外做成可以放進 GitHub Release 的 zip 與校驗碼。
+if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+  zip="Token-Panel-v${version}-macos-$(uname -m).zip"
+  ditto -c -k --keepParent "$app" "$out/$zip"
+  (cd "$out" && shasum -a 256 "$zip" > "$zip.sha256")
+  echo "已建立 ${out}/${zip}"
+fi

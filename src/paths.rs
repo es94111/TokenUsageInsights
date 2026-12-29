@@ -91,6 +91,8 @@ pub fn find_resource(relative: impl AsRef<Path>) -> Option<PathBuf> {
     if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
         roots.push(PathBuf::from(manifest_dir));
     }
+    // 正式版不記住建置時的專案資料夾，那是別人電腦裡的路徑。
+    #[cfg(debug_assertions)]
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         roots.push(PathBuf::from(manifest_dir));
     }

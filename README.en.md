@@ -123,6 +123,13 @@ Drive letters, paths containing spaces or non-ASCII characters, and UNC paths ar
 - Traditional Chinese, Simplified Chinese, English, Japanese, and Korean interface
 - Model pricing table viewer
 
+### Native desktop panel (macOS)
+
+- A desktop app that needs no browser and opens no port. Reports, conversations, search, import and export match the web dashboard, and both can run at the same time
+- Download `Token-Panel-<tag>-macos-arm64.zip` from [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest), unzip it, move it to Applications and open it
+- Requires Apple silicon and macOS 15 or later; Windows and Linux are not available yet
+- The dashboard still handles background collection and automatic updates; download the panel again when a new version is out
+
 * * *
 
 ## URL parameters (deep links)

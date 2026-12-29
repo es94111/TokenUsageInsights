@@ -123,6 +123,13 @@ Windows 默认使用以下原生路径：
 - 繁体中文、简体中文、英文、日文与韩文界面切换
 - 模型费用表查看
 
+### 原生桌面面板（macOS）
+
+- 不打开浏览器也不开放端口的桌面程序，报表、对话、搜索与导入导出和网页看板相同，可以同时使用
+- 从 [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest) 下载 `Token-Panel-<tag>-macos-arm64.zip`，解压后移到“应用程序”再打开
+- 需要 Apple 芯片与 macOS 15 以上；Windows 与 Linux 尚未提供
+- 后台收集与自动更新仍由看板负责；面板有新版本时需要重新下载
+
 * * *
 
 ## 网址参数（深层链接）
