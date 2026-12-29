@@ -93,7 +93,8 @@ echo "已建立 ${app}，版本 ${version}"
 # 公證過的才能給別台電腦，另外做成可以放進 GitHub Release 的 zip 與校驗碼。
 if [[ -n "${NOTARY_PROFILE:-}" ]]; then
   zip="Token-Panel-v${version}-macos-$(uname -m).zip"
-  ditto -c -k --keepParent "$app" "$out/$zip"
+  # 不帶 macOS 的附屬資訊，否則用 unzip 解開會多出 `._` 檔案，簽章就會失效。
+  ditto -c -k --norsrc --noextattr --noacl --keepParent "$app" "$out/$zip"
   (cd "$out" && shasum -a 256 "$zip" > "$zip.sha256")
   echo "已建立 ${out}/${zip}"
 fi
