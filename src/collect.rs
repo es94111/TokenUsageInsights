@@ -215,6 +215,7 @@ mod tests {
         (address, asked)
     }
 
+    #[cfg(unix)]
     fn version(folder: Option<&Path>) -> String {
         let body = serde_json::json!({"version": "1.0.0", "data_dir": folder});
         format!("HTTP/1.1 200 OK\r\n\r\n{body}")
