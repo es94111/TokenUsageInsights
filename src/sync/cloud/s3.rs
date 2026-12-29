@@ -6,6 +6,7 @@ use reqwest::header::{HeaderMap, DATE, ETAG, IF_MATCH, IF_NONE_MATCH, RETRY_AFTE
 use reqwest::{Response, StatusCode};
 use rusty_s3::actions::ListObjectsV2;
 use rusty_s3::{Bucket, Credentials, S3Action, UrlStyle};
+use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,9 +14,16 @@ use url::Url;
 
 /// 也等於能容忍的時鐘誤差，因為過了這段時間伺服器就會拒絕。
 const SIGNATURE_LIFETIME: Duration = Duration::from_secs(15 * 60);
+/// 這麼久沒有任何進展，就當作斷線。
+const STALL: Duration = Duration::from_secs(30);
+/// 上傳至少要有這個速度（每秒位元組）。
+const SLOWEST: u64 = 20_000;
+/// 一個請求最多做這麼久。
+const LONGEST: Duration = Duration::from_secs(60 * 60);
 const MAX_LIST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ERROR_BYTES: u64 = 64 * 1024;
-const MAX_LIST_PAGES: usize = 50;
+/// 每頁 1,000 個。正常只有幾十個檔案，這裡只防止永遠讀不完。
+const MAX_LIST_PAGES: usize = 500;
 
 pub(crate) struct S3Store {
     bucket: Bucket,
@@ -45,7 +53,6 @@ impl S3Store {
             // 轉址代表區域或端點填錯；跟著走會把簽名網址交給別人。
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
-            .read_timeout(Duration::from_secs(30))
             .pool_idle_timeout(Duration::from_secs(60));
         if is_loopback(&place.endpoint) {
             builder = builder.no_proxy();
@@ -84,12 +91,12 @@ impl S3Store {
                 .client
                 .request(method.clone(), sign())
                 .headers(headers.clone())
-                .timeout(Duration::from_secs(
-                    60 + (body.len() as u64 + max.min(64 << 20)) / 100_000,
-                ))
+                .timeout(LONGEST)
                 .body(body.to_vec());
+            // 上傳完才會有回應，所以依大小多等一些。
+            let patience = STALL + Duration::from_secs(body.len() as u64 / SLOWEST);
             let work = async {
-                let response = request.send().await.map_err(network)?;
+                let response = in_time(patience, request.send()).await?;
                 read(response, max).await
             };
             let result = self.runtime.block_on(async {
@@ -138,15 +145,28 @@ type Failure = (Error, Option<Duration>);
 /// `reqwest::Error` 會印出含簽章的網址，所以只看它的種類。
 fn network(error: reqwest::Error) -> Failure {
     let mut source: Option<&dyn std::error::Error> = std::error::Error::source(&error);
-    let mut tls = false;
+    let mut untrusted = false;
     while let Some(inner) = source {
-        let text = inner.to_string();
-        tls |=
-            text.contains("certificate") || text.contains("UnknownIssuer") || text.contains("TLS");
+        untrusted |= is_untrusted(&inner.to_string());
         source = inner.source();
     }
-    let kind = if tls { Kind::Tls } else { Kind::Offline };
+    let kind = if untrusted { Kind::Tls } else { Kind::Offline };
     (Error::new(kind), None)
+}
+
+/// 只有憑證的問題才算。連線中途斷掉時，訊息裡也會有「TLS」，那種重試就好。
+fn is_untrusted(text: &str) -> bool {
+    text.contains("certificate") || text.contains("UnknownIssuer")
+}
+
+async fn in_time<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, reqwest::Error>>,
+) -> Result<T, Failure> {
+    match tokio::time::timeout(limit, work).await {
+        Ok(done) => done.map_err(network),
+        Err(_) => Err((Error::new(Kind::Offline), None)),
+    }
 }
 
 impl From<Failure> for Error {
@@ -193,7 +213,7 @@ async fn capped(mut response: Response, max: u64) -> Result<Vec<u8>, Failure> {
         return Err(too_large());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(network)? {
+    while let Some(chunk) = in_time(STALL, response.chunk()).await? {
         if (body.len() + chunk.len()) as u64 > max {
             return Err(too_large());
         }
@@ -235,7 +255,9 @@ fn classify(status: StatusCode, code: Option<&str>, clock_error: Option<i64>) ->
             | "AuthorizationQueryParametersError"
             | "PermanentRedirect",
         ) => Kind::WrongRegion,
-        (409 | 412, _) => Kind::Conflict,
+        (412, _) => Kind::Conflict,
+        // 剛好有另一個寫入正在進行，這次沒有寫進去。再試一次就會知道結果。
+        (409, _) => Kind::Server,
         (429, _) | (_, "SlowDown") => Kind::Throttled,
         (401 | 403, _) => Kind::Denied,
         (501, _) => Kind::Other,
@@ -288,8 +310,9 @@ impl Store for S3Store {
                 &[],
                 MAX_LIST_BYTES,
             )?;
+            // 真的沒有 bucket 時會有代碼；只有 404 的多半是一般網站。
             if status == StatusCode::NOT_FOUND {
-                return Err(Error::new(Kind::NoBucket));
+                return Err(Error::new(Kind::NotS3));
             }
             let unreadable = || Error::new(Kind::NotS3);
             let text = std::str::from_utf8(&body).map_err(|_| unreadable())?;
@@ -377,5 +400,27 @@ impl Store for S3Store {
             MAX_ERROR_BYTES,
         )
         .map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_connection_is_not_a_bad_certificate() {
+        assert!(!is_untrusted(
+            "peer closed connection without sending TLS close_notify"
+        ));
+        assert!(is_untrusted("invalid peer certificate: UnknownIssuer"));
+        assert!(is_untrusted("invalid peer certificate: Expired"));
+    }
+
+    #[test]
+    fn a_write_in_progress_is_tried_again() {
+        let kind = |status: u16, code| classify(StatusCode::from_u16(status).unwrap(), code, None);
+        let busy = kind(409, Some("ConditionalRequestConflict"));
+        assert!(Error::new(busy).is_temporary());
+        assert_eq!(kind(412, Some("PreconditionFailed")), Kind::Conflict);
     }
 }

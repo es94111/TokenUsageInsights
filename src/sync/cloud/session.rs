@@ -2,31 +2,38 @@
 
 use super::check::{check, Report};
 use super::config::{self, Config};
-use super::engine::{Options, Published, PullReport, SeenMap, Space, Status};
+use super::engine::{
+    Force, Options, PublishError, Published, PullError, PullReport, SeenMap, Space, Status,
+};
 use super::place::Place;
 use super::s3::{S3Store, Stop};
 use super::seal::{Keys, SyncKey};
 use super::secrets::{self, Problem, Secrets};
+use super::Error;
 use crate::db;
 use crate::sync::device;
 use crate::sync::folder::write_atomically;
 use chrono::{Datelike, NaiveDate, Utc};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
-/// 上次送出的紀錄。
+/// 每個位置上次送出的紀錄。中斷連線後仍然保留，再接回來才認得自己的目錄。
 const STATE_FILE: &str = "sync-state.json";
 const LOCK_FILE: &str = "sync.lock";
 const SEEN_KEY: &str = "cloud_sync_seen";
 
-/// 紀錄屬於哪一個位置；換了 bucket 或金鑰就重新開始。
+/// 對其他電腦的紀錄屬於哪一個位置；換了 bucket 或金鑰就重新開始。
 #[derive(Default, Deserialize, Serialize)]
 struct Saved<T> {
     place: String,
     state: T,
 }
+
+type States = BTreeMap<String, Published>;
 
 /// 面板開啟設定時需要的內容。
 pub struct Current {
@@ -42,6 +49,8 @@ pub struct Current {
 pub fn current(folder: &Path) -> Result<Current, String> {
     let device = device::load_in(folder)?;
     let config = config::load(folder)?;
+    let shared_folder = device.as_ref().filter(|_| config.is_none());
+    let shared_folder = shared_folder.and_then(|device| device.auto_sync_folder.clone());
     let secrets = match &config {
         Some(_) => secrets::load(folder),
         None => Ok(None),
@@ -52,7 +61,7 @@ pub fn current(folder: &Path) -> Result<Current, String> {
         name: (device.as_ref()).map_or_else(crate::blob_export::computer_name, |device| {
             device.name.clone()
         }),
-        shared_folder: device.and_then(|device| device.auto_sync_folder),
+        shared_folder,
     })
 }
 
@@ -93,41 +102,114 @@ impl Draft {
     pub fn save(self, folder: &Path, report: &Report) -> Result<(), String> {
         let key =
             SyncKey::from_code(&self.secrets.sync_key).map_err(|_| "同步金鑰不正確".to_string())?;
+        // 只改名稱或選項時，不可以順便恢復已經暫停的背景同步。
+        let paused = config::load(folder).is_ok_and(|old| old.is_some_and(|old| old.paused));
+        let region = match self.place.has_default_region() {
+            true => String::new(),
+            false => self.place.region.clone(),
+        };
         let config = Config {
             endpoint: self.place.endpoint.as_str().trim_end_matches('/').into(),
-            region: self.place.region.clone(),
+            region,
             bucket: self.place.bucket.clone(),
             prefix: self.place.prefix.trim_end_matches('/').into(),
             key_id: Keys::new(&key).id(),
             titles: self.titles,
             conditional_writes: report.conditional_writes,
-            paused: false,
+            paused,
         };
         device::rename_in(folder, &self.name)?;
         secrets::save(folder, &self.secrets).map_err(|problem| problem.to_string())?;
-        config::save(folder, &config)
+        config::save(folder, &config)?;
+        device::leave_shared_folder(folder)
     }
 }
 
 /// 關閉同步並刪除這台電腦上的金鑰。S3 上的檔案與已經讀到的用量都保留。
-pub fn disconnect(folder: &Path) -> Result<(), String> {
-    config::remove(folder)?;
-    let _ = fs::remove_file(folder.join(STATE_FILE));
-    secrets::delete(folder).map_err(|problem| problem.to_string())
+///
+/// 金鑰刪掉了才移除設定。鑰匙圈鎖住時兩邊都留著，解鎖後可以再按一次。
+pub fn disconnect(folder: &Path) -> Result<(), Cause> {
+    device::leave_shared_folder(folder)?;
+    match secrets::delete(folder) {
+        // 沒有鑰匙圈的系統，本來就沒有存過金鑰。
+        Ok(()) | Err(Problem::Unsupported) => {}
+        Err(problem) => return Err(Cause::Keychain(problem)),
+    }
+    Ok(config::remove(folder)?)
 }
 
-/// 送出失敗的原因，以及使用者能不能選擇直接覆蓋。
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 同步失敗的原因。背景同步用 `Display` 的說明，面板依種類選擇使用者的語言。
+#[derive(Clone, Debug)]
+pub enum Cause {
+    NotSetUp,
+    /// 看板或另一個面板正在同步。
+    Busy,
+    Keychain(Problem),
+    /// 鑰匙圈裡沒有金鑰、已經損壞，或和設定不同。
+    WrongKey,
+    Store(Error),
+    /// 送出被擋下，不是連線的問題。
+    Refused(PublishError),
+    /// 其他電腦的資料有問題。
+    Peers(Vec<PullReport>),
+    Other(String),
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotSetUp => f.write_str("還沒有設定 S3 同步"),
+            Self::Busy => f.write_str("看板正在同步，請稍後再試"),
+            Self::Keychain(problem) => problem.fmt(f),
+            Self::WrongKey => f.write_str("鑰匙圈裡的 S3 金鑰和設定不同，請在面板重新輸入"),
+            Self::Store(error) => error.fmt(f),
+            Self::Refused(error) => error.fmt(f),
+            Self::Peers(reports) => {
+                let problems: Vec<_> = reports.iter().filter_map(describe).collect();
+                f.write_str(&problems.join("；"))
+            }
+            Self::Other(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<String> for Cause {
+    fn from(error: String) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<PublishError> for Cause {
+    fn from(error: PublishError) -> Self {
+        match error {
+            PublishError::Store(error) => Self::Store(error),
+            PublishError::Local(error) => Self::Other(error),
+            error => Self::Refused(error),
+        }
+    }
+}
+
+impl From<PullError> for Cause {
+    fn from(error: PullError) -> Self {
+        match error {
+            PullError::Store(error) => Self::Store(error),
+            PullError::Local(error) => Self::Other(error),
+        }
+    }
+}
+
+/// 失敗的原因，以及使用者確認後可以用哪個選項再試一次。
+#[derive(Clone, Debug)]
 pub struct Failure {
-    pub reason: String,
-    pub can_force: bool,
+    pub cause: Cause,
+    pub force: Option<Force>,
 }
 
-impl From<String> for Failure {
-    fn from(reason: String) -> Self {
+impl<T: Into<Cause>> From<T> for Failure {
+    fn from(cause: T) -> Self {
         Self {
-            reason,
-            can_force: false,
+            cause: cause.into(),
+            force: None,
         }
     }
 }
@@ -161,19 +243,18 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn open(folder: &Path, config: Config, stop: &Stop) -> Result<Self, String> {
+    pub fn open(folder: &Path, config: Config, stop: &Stop) -> Result<Self, Cause> {
         let secrets = secrets::load(folder)
-            .map_err(|problem| problem.to_string())?
-            .ok_or("鑰匙圈裡沒有 S3 的金鑰，請在面板重新設定")?;
-        let key = SyncKey::from_code(&secrets.sync_key)
-            .map_err(|_| "鑰匙圈裡的同步金鑰已經損壞，請在面板重新輸入".to_string())?;
+            .map_err(Cause::Keychain)?
+            .ok_or(Cause::WrongKey)?;
+        let key = SyncKey::from_code(&secrets.sync_key).map_err(|_| Cause::WrongKey)?;
         let keys = Keys::new(&key);
         if keys.id() != config.key_id {
-            return Err("鑰匙圈裡的同步金鑰和設定不同，請在面板重新設定".to_string());
+            return Err(Cause::WrongKey);
         }
         let place = config.place()?;
         let mut store = S3Store::new(&place, &secrets.access_key_id, &secrets.secret_access_key)
-            .map_err(|error| error.to_string())?;
+            .map_err(Cause::Store)?;
         store.stop = stop.clone();
         Ok(Self {
             folder: folder.into(),
@@ -200,17 +281,18 @@ impl Session {
         Ok(saved.map(|saved| saved.state).unwrap_or_default())
     }
 
-    fn published(&self) -> Published {
+    fn states(&self) -> States {
         let saved = fs::read(self.folder.join(STATE_FILE)).ok();
-        let saved = saved.and_then(|text| serde_json::from_slice::<Saved<Published>>(&text).ok());
-        let saved = saved.filter(|saved| saved.place == self.config.id());
-        saved.map(|saved| saved.state).unwrap_or_default()
+        let saved = saved.and_then(|text| serde_json::from_slice(&text).ok());
+        saved.unwrap_or_default()
     }
 
     /// 送出這台電腦的用量，回傳筆數。
-    pub fn publish(&self, conn: &Connection, force: bool) -> Result<usize, Failure> {
+    pub fn publish(&self, conn: &Connection, force: Force) -> Result<usize, Failure> {
         let device = device::load_or_create_in(&self.folder)?;
-        let mut state = self.published();
+        let place = self.config.id();
+        let mut states = self.states();
+        let mut state = states.remove(&place).unwrap_or_default();
         let options = Options {
             recent: &recent(Utc::now().date_naive()),
             titles: self.config.titles,
@@ -218,24 +300,21 @@ impl Session {
             now: Utc::now().timestamp().max(0) as u64,
         };
         let mut save = |state: &Published| {
-            let saved = Saved {
-                place: self.config.id(),
-                state: state.clone(),
-            };
-            let content = serde_json::to_vec(&saved).map_err(|error| error.to_string())?;
+            states.insert(place.clone(), state.clone());
+            let content = serde_json::to_vec(&states).map_err(|error| error.to_string())?;
             write_atomically(&self.folder.join(STATE_FILE), &content)
         };
         let peers = self.seen(conn)?;
         (self.space())
             .publish(conn, &device, &peers, &mut state, &options, &mut save)
             .map_err(|error| Failure {
-                can_force: error.can_force(),
-                reason: error.to_string(),
+                force: error.force(force),
+                cause: error.into(),
             })
     }
 
     /// 讀取其他電腦的用量。
-    pub fn pull(&self, conn: &mut Connection) -> Result<Vec<PullReport>, String> {
+    pub fn pull(&self, conn: &mut Connection) -> Result<Vec<PullReport>, Cause> {
         let device = device::load_or_create_in(&self.folder)?;
         let mut seen = self.seen(conn)?;
         let mut save = |conn: &Connection, seen: &SeenMap| {
@@ -248,7 +327,7 @@ impl Session {
         };
         (self.space())
             .pull(conn, &device.id, &mut seen, &mut save)
-            .map_err(|error| error.to_string())
+            .map_err(Cause::from)
     }
 }
 
@@ -278,10 +357,10 @@ pub(crate) fn describe(report: &PullReport) -> Option<String> {
     })
 }
 
-/// 面板的「立即同步」：送出並讀取一次。
-pub fn sync_now(database: &Path, force: bool) -> Result<(), Failure> {
+/// 面板的「立即同步」：送出並讀取一次。回傳讀到幾台其他電腦。
+pub fn sync_now(database: &Path, force: Force) -> Result<usize, Failure> {
     let folder = database.parent().unwrap_or(Path::new("."));
-    let config = config::load(folder)?.ok_or_else(|| "還沒有設定 S3 同步".to_string())?;
+    let config = config::load(folder)?.ok_or(Cause::NotSetUp)?;
     let mut turn = None;
     // 看板正在同步時等它做完；一輪通常只要幾秒。
     for _ in 0..600 {
@@ -292,7 +371,7 @@ pub fn sync_now(database: &Path, force: bool) -> Result<(), Failure> {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     let Some(_turn) = turn else {
-        return Err("看板正在同步，請稍後再試".to_string().into());
+        return Err(Cause::Busy.into());
     };
     let session = Session::open(folder, config, &Stop::default())?;
     let mut conn = db::open_existing(database)?;
@@ -303,16 +382,23 @@ pub fn sync_now(database: &Path, force: bool) -> Result<(), Failure> {
         (Err(failure), _) => Err(failure),
         (_, Err(error)) => Err(error.into()),
         (Ok(_), Ok(reports)) => {
-            let waits = |report: &&PullReport| !matches!(report.status, Status::Waiting(_));
-            let problems = reports.iter().filter(waits).filter_map(describe);
-            let problems: Vec<_> = problems.collect();
+            let is_here =
+                |report: &&PullReport| report.name.is_some() && report.status != Status::Vanished;
+            let others = reports.iter().filter(is_here);
+            let others = others.count();
+            // 還沒到齊的，看板下次會再讀。
+            let is_problem = |report: &PullReport| {
+                !matches!(report.status, Status::Waiting(_)) && describe(report).is_some()
+            };
+            let problems: Vec<_> = reports.into_iter().filter(is_problem).collect();
             match problems.is_empty() {
-                true => Ok(()),
-                false => Err(problems.join("；").into()),
+                true => Ok(others),
+                false => Err(Cause::Peers(problems).into()),
             }
         }
     };
-    let error = result.as_ref().err().map(|failure| failure.reason.clone());
+    let error = result.as_ref().err();
+    let error = error.map(|failure: &Failure| failure.cause.to_string());
     crate::sync::auto::record(&conn, error);
     result
 }

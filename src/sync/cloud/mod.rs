@@ -19,6 +19,7 @@ pub mod session;
 mod tests;
 
 pub use check::{Report, Step};
+pub use engine::{Force, Lost, PublishError, PullReport, Status};
 pub use seal::{KeyProblem, SyncKey};
 
 use std::fmt;

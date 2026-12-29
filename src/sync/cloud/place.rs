@@ -21,6 +21,7 @@ pub enum Invalid {
     BucketInEndpoint,
     BucketName,
     Prefix,
+    PrefixTooLong,
 }
 
 pub fn is_loopback(endpoint: &Url) -> bool {
@@ -33,6 +34,12 @@ pub fn is_loopback(endpoint: &Url) -> bool {
 }
 
 impl Place {
+    /// 區域和留空時推算的相同。這時不必存下來，換了端點才會重新推算。
+    pub fn has_default_region(&self) -> bool {
+        let host = self.endpoint.host_str().unwrap_or_default();
+        self.region == default_region(host)
+    }
+
     pub fn parse(
         endpoint: &str,
         region: &str,
@@ -60,7 +67,7 @@ impl Place {
         if !valid_bucket(bucket) {
             return Err(Invalid::BucketName);
         }
-        if url.path().trim_matches('/') == bucket || host.starts_with(&format!("{bucket}.")) {
+        if url.path().trim_matches('/') == bucket || has_bucket(&host, bucket) {
             return Err(Invalid::BucketInEndpoint);
         }
         if url.path() != "/" {
@@ -68,17 +75,19 @@ impl Place {
         }
         let prefix = prefix.trim().trim_matches('/');
         let valid_prefix = prefix.is_empty()
-            || (prefix.len() <= 200
-                && prefix.split('/').all(|part| {
-                    !part.is_empty()
-                        && part != "."
-                        && part != ".."
-                        && part
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-                }));
+            || prefix.split('/').all(|part| {
+                !part.is_empty()
+                    && part != "."
+                    && part != ".."
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            });
         if !valid_prefix {
             return Err(Invalid::Prefix);
+        }
+        if prefix.len() > MAX_PREFIX {
+            return Err(Invalid::PrefixTooLong);
         }
         let region = match region.trim() {
             "" => default_region(&host),
@@ -95,6 +104,22 @@ impl Place {
             },
         })
     }
+}
+
+/// 物件名稱最多 1,024 個位元組，後面還要接自己的路徑。
+const MAX_PREFIX: usize = 200;
+
+/// 端點是不是 `<bucket>.s3.example.com` 這種寫法。自架的服務可能剛好同名，例如
+/// `minio.example.com` 與 bucket `minio`，那不算。
+fn has_bucket(host: &str, bucket: &str) -> bool {
+    let rest = host
+        .strip_prefix(bucket)
+        .and_then(|rest| rest.strip_prefix('.'));
+    rest.is_some_and(|rest| {
+        rest.starts_with("s3.")
+            || rest.starts_with("s3-")
+            || rest.ends_with(".r2.cloudflarestorage.com")
+    })
 }
 
 /// AWS、MEGA S4 與 Backblaze B2 的端點都是 `s3.<區域>.<服務>`。

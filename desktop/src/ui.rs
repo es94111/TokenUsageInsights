@@ -753,7 +753,7 @@ pub fn is_at_end(list: &ListState) -> bool {
 }
 
 /// 焦點移到這個元件時，把它捲進畫面。用滑鼠點的本來就看得到。
-fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
+pub fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
     let focus = focus.clone();
     canvas(
         move |bounds, window, cx| {

@@ -2,12 +2,12 @@
 
 use super::check::{check, Step};
 use super::config::{self, Config};
-use super::engine::{Options, PublishError, Published, PullReport, SeenMap, Space, Status};
+use super::engine::{Force, Options, PublishError, Published, PullReport, SeenMap, Space, Status};
 use super::place::{Invalid, Place};
 use super::s3::S3Store;
 use super::seal::{KeyProblem, Keys, OpenError, SyncKey, Type};
 use super::secrets::{self, Secrets};
-use super::session::{self, Draft};
+use super::session::{self, Cause, Draft};
 use super::{Got, Kind, Store, When};
 use crate::sync::device::LocalDevice;
 use crate::sync::store::applied_months;
@@ -24,6 +24,14 @@ use std::time::Duration;
 const MAC: &str = "019b5a00-0000-7000-8000-00000000000a";
 const PC: &str = "019b5a00-0000-7000-8000-00000000000b";
 const NOW: u64 = 1_800_000_000;
+const REPLACE: Force = Force {
+    replace: true,
+    shrink: false,
+};
+const SHRINK: Force = Force {
+    replace: false,
+    shrink: true,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Fault {
@@ -38,6 +46,10 @@ enum Fault {
     NoBucket,
     /// 回應網頁而不是 S3 的格式。
     WebPage,
+    /// 一般網站沒有這個網頁。
+    NotFound,
+    /// 另一個寫入正在進行。
+    InProgress,
 }
 
 struct Request {
@@ -114,6 +126,8 @@ async fn answer(
         Some(Fault::Denied) => return refusal(403, "AccessDenied"),
         Some(Fault::NoBucket) => return refusal(404, "NoSuchBucket"),
         Some(Fault::WebPage) => return "<html>welcome</html>".into_response(),
+        Some(Fault::NotFound) => return StatusCode::NOT_FOUND.into_response(),
+        Some(Fault::InProgress) => return refusal(409, "ConditionalRequestConflict"),
         Some(Fault::LoseAnswer) | None => {}
     }
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
@@ -224,6 +238,7 @@ struct Computer {
     conn: Connection,
     device: LocalDevice,
     keys: Keys,
+    code: String,
     store: S3Store,
     state: Published,
     /// 磁碟上的紀錄；程式當掉後只剩這個。
@@ -247,6 +262,7 @@ impl Computer {
                 auto_sync_folder: None,
             },
             keys: Keys::new(&SyncKey::from_code(code).unwrap()),
+            code: code.into(),
             store: server.store(),
             state: Published::default(),
             saved: Published::default(),
@@ -281,7 +297,7 @@ impl Computer {
         }
     }
 
-    fn publish_with(&mut self, force: bool) -> Result<usize, PublishError> {
+    fn publish_with(&mut self, force: Force) -> Result<usize, PublishError> {
         let mut state = self.state.clone();
         let mut saved = self.saved.clone();
         let options = Options {
@@ -306,7 +322,7 @@ impl Computer {
     }
 
     fn publish(&mut self) -> Result<usize, PublishError> {
-        self.publish_with(false)
+        self.publish_with(Force::default())
     }
 
     fn pull(&mut self) -> Vec<PullReport> {
@@ -506,7 +522,10 @@ fn changed_swapped_and_older_files_are_refused() {
         pc.conn = Connection::open_in_memory().unwrap();
         crate::db::init_db(&pc.conn).unwrap();
         assert_eq!(pc.only(), Status::Tampered, "{damage}");
-        assert_eq!(pc.remote(), []);
+        // 沒有被改過的那一份可以留下，被改過的不行。
+        let kept = pc.remote();
+        assert!(kept.iter().all(|row| before.contains(row)), "{kept:?}");
+        assert!(kept.len() <= usize::from(damage == 0), "{damage}");
     }
 }
 
@@ -546,8 +565,11 @@ fn a_copied_identity_stops_until_a_person_decides() {
     let (state, saved) = (mac.state.clone(), mac.saved.clone());
     (mac.state, mac.saved) = Default::default();
     let error = mac.publish().unwrap_err();
-    assert!(matches!(error, PublishError::DuplicateDevice) && error.can_force());
-    mac.publish_with(true).unwrap();
+    assert!(
+        matches!(error, PublishError::DuplicateDevice)
+            && error.force(Force::default()) == Some(REPLACE)
+    );
+    mac.publish_with(REPLACE).unwrap();
     // 原本的那一個接著會發現。
     (mac.state, mac.saved) = (state, saved);
     assert!(matches!(mac.publish(), Err(PublishError::DuplicateDevice)));
@@ -600,6 +622,131 @@ fn an_interrupted_upload_changes_nothing_for_readers() {
     assert_eq!(pc.remote(), rows(&[("2026-12-23", 2)]));
 }
 
+/// 連線一直斷時，每次都要往前進，不可以每次從頭傳並留下用不到的檔案。
+#[test]
+fn a_broken_first_round_continues_where_it_stopped() {
+    let server = Server::start();
+    let (mut mac, mut pc) = pair(&server);
+    for day in 1..=6 {
+        mac.add(&format!("2026-12-0{day}"), &format!("s{day}"), 1);
+    }
+    let count = |server: &Server, method: &str| {
+        let log = server.take_log();
+        let data = |request: &&Request| request.method == method && request.key.contains("/o/");
+        log.iter().filter(data).count()
+    };
+    (mac.store.attempts, pc.store.attempts) = (1, 1);
+    // 目錄寫不進去：資料已經傳好了。
+    server.fault("PUT", "/m/", Fault::Busy);
+    assert!(mac.publish().is_err());
+    assert_eq!(count(&server, "PUT"), 6);
+    mac.state = mac.saved.clone();
+    mac.publish().unwrap();
+    assert_eq!(count(&server, "PUT"), 0, "已經傳好的不必再傳");
+    assert_eq!(server.objects().len(), 7);
+    assert!(mac.state.uploaded.is_empty());
+
+    // 讀到一半斷線。
+    let last = {
+        let folder = mac.space().part_key(&mac.tag(), "");
+        let all = server.objects();
+        server.change(|objects| {
+            let first = objects
+                .keys()
+                .find(|name| name.starts_with(&folder))
+                .cloned();
+            objects.remove(&first.unwrap());
+        });
+        all
+    };
+    assert_eq!(pc.only(), Status::Waiting("檔案還沒到"));
+    let before = pc.remote().len();
+    server.change(|objects| *objects = last);
+    server.take_log();
+    assert_eq!(pc.only(), Status::Updated);
+    assert_eq!(count(&server, "GET"), 6 - before);
+    assert_eq!(pc.remote().len(), 6);
+}
+
+#[test]
+fn a_write_in_progress_is_not_taken_as_done() {
+    let server = Server::start();
+    let (mut mac, mut pc) = pair(&server);
+    mac.add("2026-12-23", "a", 1);
+    server.fault("PUT", "/o/", Fault::InProgress);
+    server.fault("PUT", "/m/", Fault::InProgress);
+    mac.publish().unwrap();
+    assert_eq!(pc.only(), Status::Updated);
+}
+
+/// 一台的檔案一直讀不到時，其他台照常更新；全部讀不到才算連線失敗。
+#[test]
+fn one_unreachable_computer_does_not_stop_the_others() {
+    let server = Server::start();
+    let (mut mac, mut pc) = pair(&server);
+    let mut third = Computer::new(&server, MAC, &SyncKey::generate().to_code());
+    third.device.id = "019b5a00-0000-7000-8000-00000000000c".into();
+    third.keys = Keys::new(&SyncKey::from_code(&mac.code).unwrap());
+    mac.add("2026-12-22", "a", 1);
+    third.add("2026-12-23", "b", 1);
+    mac.publish().unwrap();
+    third.publish().unwrap();
+    pc.store.attempts = 1;
+    server.fault("GET", "/m/", Fault::Busy);
+    let reports = pc.pull();
+    let updated = |report: &&PullReport| report.status == Status::Updated;
+    assert_eq!(reports.iter().filter(updated).count(), 1, "{reports:?}");
+    assert_eq!(pc.remote().len(), 1);
+    assert!(pc
+        .pull()
+        .iter()
+        .any(|report| report.status == Status::Updated));
+    assert_eq!(pc.remote().len(), 2);
+}
+
+/// 同意換掉別人寫的目錄，不代表同意資料變少。
+#[test]
+fn each_warning_is_confirmed_separately() {
+    let server = Server::start();
+    let (mut mac, _) = pair(&server);
+    mac.add("2026-12-22", "a", 40);
+    mac.publish().unwrap();
+    (mac.state, mac.saved) = Default::default();
+    mac.conn.execute("DELETE FROM usage_entries", []).unwrap();
+    mac.add("2026-12-22", "b", 1);
+    let first = mac.publish().unwrap_err().force(Force::default());
+    assert_eq!(first, Some(REPLACE));
+    let second = mac.publish_with(REPLACE).unwrap_err();
+    assert!(matches!(second, PublishError::Shrunk(_)));
+    let both = second.force(REPLACE).unwrap();
+    assert!(both.replace && both.shrink);
+    mac.publish_with(both).unwrap();
+}
+
+/// 目錄不見、損壞或被換成很大的檔案時，都能恢復，也仍然會檢查資料有沒有變少。
+#[test]
+fn a_lost_manifest_still_guards_against_losing_rows() {
+    let server = Server::start();
+    let (mut mac, _) = pair(&server);
+    mac.add("2026-12-22", "a", 35);
+    mac.publish().unwrap();
+    let manifest = mac.space().manifest_key(&mac.tag());
+    server.change(|objects| {
+        objects.insert(manifest.clone(), vec![0; 5 << 20]);
+    });
+    let error = mac.publish().unwrap_err();
+    assert!(matches!(error, PublishError::Unreadable));
+    mac.conn.execute("DELETE FROM usage_entries", []).unwrap();
+    mac.add("2026-12-22", "b", 5);
+    let error = mac.publish_with(REPLACE).unwrap_err();
+    assert!(matches!(error, PublishError::Shrunk(_)));
+    server.change(|objects| {
+        objects.remove(&manifest);
+    });
+    assert!(matches!(mac.publish(), Err(PublishError::Shrunk(_))));
+    mac.publish_with(SHRINK).unwrap();
+}
+
 #[test]
 fn days_join_into_a_month_without_a_gap() {
     let server = Server::start();
@@ -632,9 +779,10 @@ fn losing_most_rows_needs_a_person() {
         .execute("DELETE FROM usage_entries WHERE date = '2026-12-22'", [])
         .unwrap();
     let error = mac.publish().unwrap_err();
-    assert!(error.can_force() && error.to_string().contains("2026-12 從 35 筆變成 5 筆"));
+    assert_eq!(error.force(Force::default()), Some(SHRINK));
+    assert!(error.to_string().contains("2026-12 從 35 筆變成 5 筆"));
     assert_eq!(pc.only(), Status::Unchanged);
-    mac.publish_with(true).unwrap();
+    mac.publish_with(SHRINK).unwrap();
     pc.pull();
     assert_eq!(pc.remote(), rows(&[("2026-12-23", 5)]));
 }
@@ -709,6 +857,7 @@ fn a_failed_test_names_the_step_and_leaves_nothing_behind() {
         ("LIST", Fault::Redirect, Step::List, Kind::WrongRegion),
         ("LIST", Fault::Skewed, Step::List, Kind::Clock),
         ("LIST", Fault::WebPage, Step::List, Kind::NotS3),
+        ("LIST", Fault::NotFound, Step::List, Kind::NotS3),
         ("PUT", Fault::Denied, Step::Write, Kind::Denied),
         ("GET", Fault::Denied, Step::Read, Kind::Denied),
         ("DELETE", Fault::Denied, Step::Delete, Kind::Denied),
@@ -746,6 +895,13 @@ fn settings_are_checked_before_anything_is_sent() {
         parse("https://s3.eu-west-1.amazonaws.com/", "usage", ""),
         ok("eu-west-1", "")
     );
+    // 自架的主機剛好和 bucket 同名。
+    let own = "https://minio.example.com";
+    assert_eq!(parse(own, "minio", ""), ok("us-east-1", ""));
+    const LONG: &str = match std::str::from_utf8(&[b'a'; 201]) {
+        Ok(text) => text,
+        Err(_) => unreachable!(),
+    };
     let r2 = "https://abc.r2.cloudflarestorage.com";
     assert_eq!(parse(r2, "usage", ""), ok("auto", ""));
     for (endpoint, bucket, prefix, problem) in [
@@ -787,6 +943,7 @@ fn settings_are_checked_before_anything_is_sent() {
         (mega, "a.b.c", "", Invalid::BucketName),
         (mega, "usage", "a/../b", Invalid::Prefix),
         (mega, "usage", "中文", Invalid::Prefix),
+        (mega, "usage", LONG, Invalid::PrefixTooLong),
     ] {
         assert_eq!(
             parse(endpoint, bucket, prefix),
@@ -909,13 +1066,14 @@ fn the_panel_saves_tests_and_syncs() {
         report.key_ids.len()
     };
     let (one, two) = (make("one", "2026-12-01"), make("two", "2026-12-02"));
-    let error = session::sync_now(&one, false).unwrap_err();
-    assert!(!error.can_force && error.reason.contains("還沒有設定"));
+    let sync = |database: &std::path::Path| session::sync_now(database, Force::default());
+    let error = sync(&one).unwrap_err();
+    assert!(error.force.is_none() && matches!(error.cause, Cause::NotSetUp));
     assert_eq!(setup(&one, &code), 0);
-    session::sync_now(&one, false).unwrap();
+    assert_eq!(sync(&one).unwrap(), 0);
     assert_eq!(setup(&two, &code), 1, "看得到這裡已經有一把金鑰");
-    session::sync_now(&two, false).unwrap();
-    session::sync_now(&one, false).unwrap();
+    assert_eq!(sync(&two).unwrap(), 1, "讀到一台其他電腦");
+    assert_eq!(sync(&one).unwrap(), 1);
     let dates = |database: &std::path::Path| {
         let conn = Connection::open(database).unwrap();
         let sql = "SELECT group_concat(date) FROM remote_usage_entries";
@@ -950,18 +1108,26 @@ fn the_panel_saves_tests_and_syncs() {
     .unwrap();
     assert_eq!(crate::sync::auto::saved_status(&conn), None);
 
+    // 暫停中再儲存一次，仍然是暫停；推算出來的區域不存下來，換端點才會重新推算。
+    setup(&one, &code);
+    let again = config::load(folder).unwrap().unwrap();
+    assert!(again.paused && again.region.is_empty());
+
     // 金鑰被換掉時要說明，不可以默默建立第二份。
     config::save(folder, &saved).unwrap();
     let other = SyncKey::generate().to_code().to_string();
     let mut stored = secrets::load(folder).unwrap().unwrap();
     stored.sync_key = other;
     secrets::save(folder, &stored).unwrap();
-    let error = session::sync_now(&one, false).unwrap_err();
-    assert!(error.reason.contains("和設定不同"), "{}", error.reason);
+    let error = sync(&one).unwrap_err();
+    assert!(matches!(error.cause, Cause::WrongKey), "{error:?}");
 
     session::disconnect(folder).unwrap();
     assert!(config::load(folder).unwrap().is_none());
     assert!(secrets::load(folder).unwrap().is_none());
+    // 用同一組設定接回來，要認得自己的目錄。
+    assert_eq!(setup(&one, &code), 1);
+    assert_eq!(sync(&one).unwrap(), 1);
     assert_eq!(
         dates(&one).as_deref(),
         Some("2026-12-02"),

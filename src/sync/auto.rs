@@ -5,7 +5,7 @@
 
 use super::cloud::{
     config::{self, Config},
-    engine::Status,
+    engine::{Force, Status},
     s3::Stop,
     secrets,
     session::{describe, with_turn, Session},
@@ -83,13 +83,24 @@ fn target(folder: &Path) -> Result<Option<Target>, String> {
     }))
 }
 
+/// 設定檔放在資料庫旁邊。資料庫本身是捷徑時，SQLite 給的是解開後的路徑，設定不在那裡。
+fn settings_folder(conn: &Connection) -> PathBuf {
+    let own = db::get_insights_dir();
+    let Some(path) = conn.path().filter(|path| !path.is_empty()).map(Path::new) else {
+        return own;
+    };
+    let linked = path
+        .file_name()
+        .is_some_and(|name| (own.join(name).canonicalize()).is_ok_and(|real| real == path));
+    match path.parent() {
+        Some(folder) if !linked => folder.into(),
+        _ => own,
+    }
+}
+
 /// 沒有開啟自動同步時回傳 `None`；開啟了但還沒有結果時，兩個欄位都是空的。
 pub fn saved_status(conn: &Connection) -> Option<AutoSyncStatus> {
-    let folder = match conn.path().filter(|path| !path.is_empty()) {
-        Some(path) => Path::new(path).parent().map(Path::to_path_buf),
-        None => None,
-    };
-    status_of(&folder.unwrap_or_else(db::get_insights_dir), || {
+    status_of(&settings_folder(conn), || {
         let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
         let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
         saved.unwrap_or_default()
@@ -287,11 +298,11 @@ impl Worker {
                 let done = with_turn(folder, || {
                     match Session::open(folder, config.clone(), &self.quit) {
                         Ok(session) => self.work(now, every, |worker, job| match job {
-                            Job::Publish => (session.publish(conn, false).map(|_| ()))
-                                .map_err(|failure| failure.reason),
+                            Job::Publish => (session.publish(conn, Force::default()).map(|_| ()))
+                                .map_err(|failure| failure.cause.to_string()),
                             Job::Pull => worker.pull_cloud(conn, &session),
                         }),
-                        Err(error) => self.work(now, every, |_, _| Err(error.clone())),
+                        Err(error) => self.work(now, every, |_, _| Err(error.to_string())),
                     }
                 });
                 match done {
@@ -354,7 +365,7 @@ impl Worker {
 
     fn pull_cloud(&mut self, conn: &mut Connection, session: &Session) -> Result<(), String> {
         let (mut waiting, mut problems) = (Vec::new(), Vec::new());
-        for report in session.pull(conn)? {
+        for report in session.pull(conn).map_err(|error| error.to_string())? {
             if report.status == Status::Updated {
                 db::bump_sync_data_revision();
             }

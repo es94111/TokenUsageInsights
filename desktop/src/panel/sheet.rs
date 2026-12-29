@@ -50,7 +50,7 @@ pub(super) enum Kind {
     Import(import::Import),
     History(import::History),
     Guide(guide::Guide),
-    Cloud(cloud::Cloud),
+    Cloud(Box<cloud::Cloud>),
 }
 
 pub(super) struct Sheet {

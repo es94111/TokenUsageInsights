@@ -1,7 +1,7 @@
 //! 「測試連線」：用一個小檔案做一遍同步會用到的每個動作。
 
 use super::seal::random_name;
-use super::{Error, Got, Kind, Store, When};
+use super::{Error, Got, Kind, Store, Tag, When};
 use std::collections::BTreeSet;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -93,11 +93,20 @@ fn run(
         // 不支援時只是每次多下載一點，仍然可以同步。
         _ => report.done.push(Step::ReadUnchanged),
     }
-    match store.put(key, content, &When::Absent) {
-        Err(error) if error.kind == Kind::Conflict => report.conditional_writes = true,
-        Err(error) if error.is_temporary() => return Err((Step::ConditionalWrite, error)),
-        _ => {}
+    // 同步用到的兩種條件都要有效：該擋的會擋，符合的能寫。
+    let mut works = true;
+    for (when, expected) in [
+        (When::Absent, false),
+        (When::Matches(Tag("\"0\"".into())), false),
+        (When::Matches(tag), true),
+    ] {
+        works &= match store.put(key, content, &when) {
+            Ok(_) => expected,
+            Err(error) if error.is_temporary() => return Err((Step::ConditionalWrite, error)),
+            Err(error) => error.kind == Kind::Conflict && !expected,
+        };
     }
+    report.conditional_writes = works;
     report.done.push(Step::ConditionalWrite);
     store.delete(key).map_err(at(Step::Delete))?;
     report.done.push(Step::Delete);

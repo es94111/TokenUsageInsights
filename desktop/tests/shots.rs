@@ -281,6 +281,8 @@ fn custom(text: &str) -> Scene {
 }
 
 fn main() {
+    // 拍圖時不可以跳出系統的密碼視窗。
+    token_usage_insights::sync::cloud::secrets::never_ask();
     let variable = |name: &str| PathBuf::from(std::env::var(name).expect(name));
     let (database, out) = (variable("DB"), variable("SHOTS"));
     let only = std::env::var("ONLY").unwrap_or_default();

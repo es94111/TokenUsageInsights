@@ -28,10 +28,10 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 use token_usage_insights::sync::cloud::{
-    self, KeyProblem, Report, Step, SyncKey,
+    self, Force, KeyProblem, Lost, PublishError, PullReport, Report, Status, Step, SyncKey,
     place::{Invalid, Place},
     secrets::{Problem, Secrets},
-    session::{self, Current, Draft},
+    session::{self, Cause, Current, Draft},
 };
 
 const WIDTH: f32 = 720.0;
@@ -119,7 +119,7 @@ impl Field {
 
 /// 正在做的事。
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Doing {
+pub(super) enum Doing {
     Testing,
     Saving,
     Syncing,
@@ -132,35 +132,43 @@ enum Message {
     Busy(Doing),
     /// 填寫的內容不正確，以及是哪一格。
     Wrong(Field, Key),
-    Failed(Option<Step>, cloud::Error),
-    /// 其他失敗，內容由後端說明。
-    Broken(String),
-    /// 測試通過；`bool` 是這個 bucket 已經有同一把金鑰的資料。
+    /// 測試連線在哪一步失敗。
+    Failed(Step, cloud::Error),
+    /// 其他失敗。
+    Broken(Cause),
+    /// 測試通過；`bool` 是這個位置已經有同一把金鑰的資料。
     Passed(bool),
-    /// 這個 bucket 的資料用的是另一把同步金鑰。
+    /// 這個位置的資料用的是另一把同步金鑰。
     OtherKey,
-    Saved,
+    /// 同步完成。
+    Synced { others: usize, paused: bool },
+    /// 剛按下暫停或繼續。
+    Paused(bool),
 }
 
 pub(super) struct Cloud {
+    /// 每次開啟都不同，較早的結果才不會套到新開的這一份。
+    id: usize,
     fields: Vec<Entity<InputState>>,
     titles: bool,
     /// 已經儲存的設定；沒有設定過時是 `None`。
     saved: Option<cloud::config::Config>,
+    /// 讀進來時各欄的內容，用來判斷有沒有還沒儲存的修改。
+    before: Vec<String>,
     /// 已經存在鑰匙圈的金鑰，輸入框留空代表沿用。
     kept: Option<Secrets>,
-    keychain: Option<Problem>,
+    /// 已經設定過，卻讀不到金鑰的原因。
+    locked: Option<Cause>,
     shared_folder: Option<PathBuf>,
-    doing: Option<Doing>,
     message: Option<Message>,
     /// 剛產生的同步金鑰，儲存前提醒先收好。
     fresh: bool,
     /// 顯示同步金鑰的內容。
     shown: bool,
-    /// 按過一次「中斷連線」或「仍要送出」。
-    asked: Option<Doing>,
+    /// 按過一次「中斷連線」，正在等確認。
+    leaving: bool,
     /// 送出被擋下，使用者可以選擇覆蓋。
-    can_force: bool,
+    force: Option<Force>,
     loaded: bool,
     _reading: Option<Task<()>>,
     _typed: Vec<Subscription>,
@@ -228,6 +236,7 @@ impl Cloud {
             Invalid::BucketInEndpoint => (Field::Endpoint, k::CLOUD_BUCKET_IN_ENDPOINT),
             Invalid::BucketName => (Field::Bucket, k::CLOUD_BAD_BUCKET),
             Invalid::Prefix => (Field::Prefix, k::CLOUD_BAD_PREFIX),
+            Invalid::PrefixTooLong => (Field::Prefix, k::CLOUD_LONG_PREFIX),
         })?;
         // 換了位置還沿用舊的秘密金鑰，等於把它送到另一個伺服器。
         let moved = self.saved.as_ref().is_some_and(|saved| {
@@ -244,8 +253,23 @@ impl Cloud {
         })
     }
 
-    fn is_busy(&self) -> bool {
-        self.doing.is_some()
+    /// 有還沒儲存的修改。
+    fn is_changed(&self, cx: &App) -> bool {
+        let Some(saved) = &self.saved else {
+            return true;
+        };
+        let kept = self.kept.as_ref().map(|kept| &kept.sync_key);
+        self.titles != saved.titles
+            || (Field::ALL.iter().zip(&self.before)).any(|(field, before)| {
+                let now = self.text(*field, cx);
+                // 按過「顯示」的同步金鑰不是修改。
+                now != *before && !(*field == Field::SyncKey && Some(&now) == kept)
+            })
+    }
+
+    /// 內容改變後，舊的結果就不算數了。
+    fn forget_result(&mut self) {
+        (self.leaving, self.force, self.message) = (false, None, None);
     }
 }
 
@@ -262,35 +286,33 @@ impl Panel {
                 if matches!(event, InputEvent::Change)
                     && let Some(cloud) = this.cloud_mut()
                 {
-                    // 內容改變後，舊的結果就不算數了。
-                    (cloud.asked, cloud.can_force) = (None, false);
-                    if !cloud.is_busy() {
-                        cloud.message = None;
-                    }
+                    cloud.forget_result();
                     this.relabel_sheet();
                     cx.notify();
                 }
             }));
             input
         });
+        self.toast_count += 1;
         let cloud = Cloud {
+            id: self.toast_count,
             fields: fields.into(),
             titles: true,
             saved: None,
+            before: Vec::new(),
             kept: None,
-            keychain: None,
+            locked: None,
             shared_folder: None,
-            doing: None,
             message: None,
             fresh: false,
             shown: false,
-            asked: None,
-            can_force: false,
+            leaving: false,
+            force: None,
             loaded: false,
             _reading: None,
             _typed: typed,
         };
-        self.open_sheet(Open::Cloud(cloud), window, cx);
+        self.open_sheet(Open::Cloud(Box::new(cloud)), window, cx);
         self.read_cloud(window, cx);
     }
 
@@ -306,6 +328,11 @@ impl Panel {
             Open::Cloud(cloud) => Some(cloud),
             _ => None,
         }
+    }
+
+    /// 現在可以按按鈕：設定讀完了，也沒有在做別的事。
+    fn is_free(&self, cloud: &Cloud) -> bool {
+        cloud.loaded && !self.is_writing()
     }
 
     fn relabel_sheet(&self) {
@@ -345,34 +372,38 @@ impl Panel {
         cloud.loaded = true;
         match current {
             Ok(current) => {
-                let mut texts = vec![(Field::Name, current.name)];
+                let mut texts = Field::ALL.map(|_| String::new());
+                texts[Field::Name as usize] = current.name;
                 if let Some(config) = &current.config {
-                    texts.extend([
-                        (Field::Endpoint, config.endpoint.clone()),
-                        (Field::Bucket, config.bucket.clone()),
-                        (Field::Region, config.region.clone()),
-                        (Field::Prefix, config.prefix.clone()),
-                    ]);
+                    texts[Field::Endpoint as usize] = config.endpoint.clone();
+                    texts[Field::Bucket as usize] = config.bucket.clone();
+                    texts[Field::Region as usize] = config.region.clone();
+                    texts[Field::Prefix as usize] = config.prefix.clone();
                     cloud.titles = config.titles;
                 }
-                (cloud.kept, cloud.keychain) = match current.secrets {
+                (cloud.kept, cloud.locked) = match current.secrets {
+                    Ok(None) if current.config.is_some() => (None, Some(Cause::WrongKey)),
                     Ok(kept) => (kept, None),
-                    Err(problem) => (None, Some(problem)),
+                    Err(problem) => (None, Some(Cause::Keychain(problem))),
                 };
                 if let Some(kept) = &cloud.kept {
                     // 存取金鑰代號不是祕密，顯示出來才知道用的是哪一把。
-                    texts.push((Field::Access, kept.access_key_id.clone()));
+                    texts[Field::Access as usize] = kept.access_key_id.clone();
                 }
                 cloud.saved = current.config;
                 cloud.shared_folder = current.shared_folder;
-                let inputs: Vec<_> = (texts.into_iter())
-                    .map(|(field, text)| (cloud.field(field).clone(), text))
-                    .collect();
-                for (input, text) in inputs {
-                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                cloud.before = texts.to_vec();
+                // 祕密不帶回畫面；剛輸入的也在這裡清掉。
+                (cloud.fresh, cloud.shown) = (false, false);
+                for (field, input) in Field::ALL.into_iter().zip(cloud.fields.clone()) {
+                    let text = std::mem::take(&mut texts[field as usize]);
+                    input.update(cx, |input, cx| {
+                        input.set_value(text, window, cx);
+                        input.set_masked(field.is_secret(), window, cx);
+                    });
                 }
             }
-            Err(error) => cloud.message = Some(Message::Broken(error)),
+            Err(error) => cloud.message = Some(Message::Broken(error.into())),
         }
         self.relabel_sheet();
         cx.notify();
@@ -380,9 +411,13 @@ impl Panel {
 
     /// 產生新的同步金鑰。只放進輸入框並顯示出來，由使用者自己收好。
     fn make_sync_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cloud) = self.cloud_mut().filter(|cloud| !cloud.is_busy()) else {
+        if self.cloud_doing.is_some() {
+            return;
+        }
+        let Some(cloud) = self.cloud_mut().filter(|cloud| cloud.loaded) else {
             return;
         };
+        cloud.forget_result();
         (cloud.fresh, cloud.shown) = (true, true);
         let input = cloud.field(Field::SyncKey).clone();
         let code = SyncKey::generate().to_code();
@@ -417,47 +452,56 @@ impl Panel {
 
     /// 開始做一件事；已經在做別的時回傳 `false`。
     fn begin_cloud(&mut self, doing: Doing, cx: &mut Context<Self>) -> bool {
-        if self.is_writing() {
+        if !self.begin_writing() {
             return false;
         }
-        let Some(cloud) = self.cloud_mut().filter(|cloud| cloud.loaded) else {
-            return false;
-        };
-        cloud.doing = Some(doing);
-        cloud.message = Some(Message::Busy(doing));
-        cloud.asked = None;
-        self.begin_writing();
+        self.cloud_doing = Some(doing);
+        if let Some(cloud) = self.cloud_mut() {
+            cloud.forget_result();
+        }
         self.relabel_sheet();
         cx.notify();
         true
     }
 
-    /// 做完了。視窗可能已經關掉，這時只結束工作。
-    fn end_cloud(&mut self, message: Option<Message>, cx: &mut Context<Self>) {
+    fn end_cloud(&mut self, cx: &mut Context<Self>) {
         self.end_writing();
-        if let Some(cloud) = self.cloud_mut() {
-            cloud.doing = None;
-            cloud.message = message;
-        }
+        self.cloud_doing = None;
         self.relabel_sheet();
         cx.notify();
     }
 
+    /// 顯示結果。設定已經關掉時改用通知，才不會以為做好了。
+    fn tell_cloud(&mut self, message: Message, cx: &mut Context<Self>) {
+        if let Some(cloud) = self.cloud_mut() {
+            cloud.message = Some(message);
+            self.relabel_sheet();
+            cx.notify();
+            return;
+        }
+        let (text, good) = describe(&message, cx);
+        let kind = match good {
+            Some(false) => Note::Error,
+            _ => Note::Done,
+        };
+        self.notify(kind, text, cx);
+    }
+
     /// 測試連線；`save` 時通過後儲存並馬上同步一次。
     fn check_cloud(&mut self, save: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cloud) = self.cloud().filter(|cloud| !cloud.is_busy()) else {
+        let Some(cloud) = self.cloud().filter(|cloud| cloud.loaded) else {
             return;
         };
+        if self.is_writing() {
+            return;
+        }
+        let id = cloud.id;
         let draft = match cloud.draft(cx) {
             Ok(draft) => draft,
             Err((field, reason)) => {
                 let input = cloud.field(field).clone();
                 input.update(cx, |input, cx| input.focus(window, cx));
-                if let Some(cloud) = self.cloud_mut() {
-                    cloud.message = Some(Message::Wrong(field, reason));
-                }
-                self.relabel_sheet();
-                cx.notify();
+                self.tell_cloud(Message::Wrong(field, reason), cx);
                 return;
             }
         };
@@ -482,69 +526,66 @@ impl Panel {
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update_in(cx, |this, window, cx| {
+                this.end_cloud(cx);
                 let message = match result {
-                    Err(error) => Message::Broken(error),
+                    Err(error) => Message::Broken(error.into()),
                     Ok((
                         Report {
                             failed: Some((step, error)),
                             ..
                         },
                         ..,
-                    )) => Message::Failed(Some(step), error),
+                    )) => Message::Failed(step, error),
                     Ok((_, _, true)) => Message::OtherKey,
                     Ok((_, same, _)) if !save => Message::Passed(same),
                     Ok(_) => {
-                        this.end_cloud(None, cx);
-                        this.saved_cloud(window, cx);
+                        // 設定已經儲存；不管畫面還在不在，都要同步一次。
+                        this.read_cloud(window, cx);
+                        this.sync_cloud(Force::default(), window, cx);
                         return;
                     }
                 };
-                this.end_cloud(Some(message), cx);
+                // 測試的是另一份內容時，結果不算數。
+                if save || this.cloud().is_some_and(|cloud| cloud.id == id) {
+                    this.tell_cloud(message, cx);
+                }
             })
             .ok();
         })
         .detach();
     }
 
-    /// 設定已經儲存：清掉輸入框裡的祕密，馬上同步一次。
-    fn saved_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cloud) = self.cloud_mut() {
-            (cloud.fresh, cloud.shown) = (false, false);
-            let secrets = [Field::Secret, Field::SyncKey].map(|field| cloud.field(field).clone());
-            for input in secrets {
-                input.update(cx, |input, cx| {
-                    input.set_value("", window, cx);
-                    input.set_masked(true, window, cx);
-                });
-            }
+    /// 畫面上的「立即同步」。有還沒儲存的修改時先儲存，送出的才會和畫面相同。
+    fn sync_or_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.cloud().is_some_and(|cloud| cloud.is_changed(cx)) {
+            true => self.check_cloud(true, window, cx),
+            false => self.sync_cloud(Force::default(), window, cx),
         }
-        self.read_cloud(window, cx);
-        self.sync_cloud(false, window, cx);
     }
 
-    fn sync_cloud(&mut self, force: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn sync_cloud(&mut self, force: Force, window: &mut Window, cx: &mut Context<Self>) {
         if !self.begin_cloud(Doing::Syncing, cx) {
             return;
         }
         let database = self.lane.database().to_path_buf();
-        let job = work(move || Ok(session::sync_now(&database, force)));
+        let folder = self.sync_folder();
+        let job = work(move || {
+            let result = session::sync_now(&database, force);
+            let config = cloud::config::load(&folder).ok().flatten();
+            Ok((result, config.is_some_and(|config| config.paused)))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update_in(cx, |this, _, cx| {
-                let result = match result {
-                    Ok(result) => result,
-                    Err(error) => Err(error.into()),
+                this.end_cloud(cx);
+                let (message, force) = match result {
+                    Ok((Ok(others), paused)) => (Message::Synced { others, paused }, None),
+                    Ok((Err(failure), _)) => (Message::Broken(failure.cause), failure.force),
+                    Err(error) => (Message::Broken(error.into()), None),
                 };
-                let done = result.is_ok();
-                let (message, can_force) = match result {
-                    Ok(()) => (Message::Saved, false),
-                    Err(failure) => (Message::Broken(failure.reason), failure.can_force),
-                };
-                this.end_cloud(Some(message), cx);
+                this.tell_cloud(message, cx);
                 if let Some(cloud) = this.cloud_mut() {
-                    cloud.can_force = can_force;
-                } else if done {
-                    this.notify(Note::Done, t(k::CLOUD_SYNCED, cx), cx);
+                    cloud.force = force;
                 }
                 // 失敗時也可能已經讀到一部分電腦。
                 this.fetch(cx);
@@ -554,47 +595,59 @@ impl Panel {
         .detach();
     }
 
-    fn pause_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(paused) = self
-            .cloud()
-            .filter(|cloud| !cloud.is_busy())
-            .and_then(|cloud| Some(!cloud.saved.as_ref()?.paused))
-        else {
+    /// 只改背景同步，還沒儲存的修改都留著。
+    fn pause_cloud(&mut self, cx: &mut Context<Self>) {
+        if self.is_writing() {
+            return;
+        }
+        let folder = self.sync_folder();
+        let saved = self.cloud_mut().and_then(|cloud| cloud.saved.as_mut());
+        let Some(saved) = saved else {
             return;
         };
-        if let Err(error) = session::set_paused(&self.sync_folder(), paused) {
-            if let Some(cloud) = self.cloud_mut() {
-                cloud.message = Some(Message::Broken(error));
+        let paused = !saved.paused;
+        let message = match session::set_paused(&folder, paused) {
+            Ok(()) => {
+                saved.paused = paused;
+                Message::Paused(paused)
             }
-            self.relabel_sheet();
-        }
-        self.read_cloud(window, cx);
+            Err(error) => Message::Broken(error.into()),
+        };
+        self.tell_cloud(message, cx);
         self.fetch(cx);
     }
 
     /// 第一次按下只會要求確認。
     fn leave_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(cloud) = self.cloud_mut().filter(|cloud| !cloud.is_busy()) else {
+        if self.is_writing() {
+            return;
+        }
+        let Some(cloud) = self.cloud_mut() else {
             return;
         };
         cx.notify();
-        if cloud.asked != Some(Doing::Leaving) {
-            cloud.asked = Some(Doing::Leaving);
+        if !cloud.leaving {
+            cloud.leaving = true;
             return;
         }
         if !self.begin_cloud(Doing::Leaving, cx) {
             return;
         }
         let folder = self.sync_folder();
-        let job = work(move || session::disconnect(&folder));
+        let job = work(move || Ok(session::disconnect(&folder)));
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update_in(cx, |this, window, cx| {
-                this.end_cloud(result.as_ref().err().cloned().map(Message::Broken), cx);
-                if result.is_ok() {
-                    this.close_sheet(window, cx);
-                    this.notify(Note::Done, t(k::CLOUD_LEFT, cx), cx);
-                    this.fetch(cx);
+                this.end_cloud(cx);
+                match result.unwrap_or_else(|error| Err(error.into())) {
+                    Ok(()) => {
+                        if this.cloud().is_some() {
+                            this.close_sheet(window, cx);
+                        }
+                        this.notify(Note::Done, t(k::CLOUD_LEFT, cx), cx);
+                        this.fetch(cx);
+                    }
+                    Err(cause) => this.tell_cloud(Message::Broken(cause), cx),
                 }
             })
             .ok();
@@ -661,14 +714,27 @@ impl Panel {
             .child(self.cloud_field(cloud, Field::SyncKey, room, window, cx))
             .child(self.key_buttons(cloud, window, cx))
             .child(key_note);
-        let message = cloud.message.as_ref();
-        let message = message.map(|message| cloud_message(sheet, message, room, window, cx));
+        let busy = self.cloud_doing.map(Message::Busy);
+        let message = busy.as_ref().or(cloud.message.as_ref());
+        let message = message.map(|message| cloud_message(sheet, 4, message, room, window, cx));
+        let locked = cloud.locked.clone().map(|cause| {
+            let again = t(k::CLOUD_AGAIN, cx);
+            let again = small_button("cloud-again", again, self.is_free(cloud), window, cx)
+                .on_click(cx.listener(|this, _, window, cx| this.read_cloud(window, cx)));
+            let cause = Message::Broken(cause);
+            ui::column()
+                .items_start()
+                .gap(px(8.0))
+                .child(cloud_message(sheet, 5, &cause, room, window, cx))
+                .child(again)
+        });
         let title = t(k::CLOUD_TITLE, cx).into();
         let body = ui::column()
             .p(px(SIDE))
             .gap(px(20.0))
             .child(ui::column().gap(px(8.0)).child(intro).child(private))
             .children(folder)
+            .children(locked)
             .child(place)
             .child(key)
             .child(self.titles_choice(cloud, window, cx))
@@ -687,7 +753,8 @@ impl Panel {
     ) -> Div {
         let colors = palette(cx);
         let state = cloud.field(field);
-        let focused = (state.read(cx).presentation().focus_handle()).is_focused(window);
+        let focus = state.read(cx).presentation().focus_handle().clone();
+        let focused = focus.is_focused(window);
         let wrong = matches!(&cloud.message, Some(Message::Wrong(wrong, _)) if *wrong == field);
         let edge = if wrong {
             colors.red
@@ -707,6 +774,8 @@ impl Panel {
         let input = Input::new(state)
             .id(field.id())
             .aria_label(name)
+            // 做到一半不能改，結果才會和畫面上的內容相同。
+            .readonly(!cloud.loaded || self.cloud_doing.is_some())
             .appearance(false)
             .focus_bordered(false)
             .px(px(0.0))
@@ -738,6 +807,8 @@ impl Panel {
                     .border_1()
                     .border_color(edge)
                     .bg(colors.surface_2)
+                    .relative()
+                    .children(focused.then(|| ui::reveal(&focus)))
                     .child(div().flex_1().min_w_0().child(input)),
             )
     }
@@ -749,14 +820,15 @@ impl Panel {
         } else {
             k::CLOUD_KEY_SHOW
         };
-        let make = small_button("cloud-key-new", t(k::CLOUD_KEY_NEW, cx), window, cx)
+        let free = self.is_free(cloud);
+        let make = small_button("cloud-key-new", t(k::CLOUD_KEY_NEW, cx), free, window, cx)
             .on_click(cx.listener(|this, _, window, cx| this.make_sync_key(window, cx)));
-        let show = small_button("cloud-key-show", t(show, cx), window, cx)
+        let show = small_button("cloud-key-show", t(show, cx), true, window, cx)
             .on_click(cx.listener(|this, _, window, cx| this.toggle_sync_key(window, cx)));
         ui::row()
             .gap(px(8.0))
             // 已經設定好的電腦不需要新的金鑰，換掉它會看不到其他電腦。
-            .children((cloud.kept.is_none()).then_some(make))
+            .children((cloud.saved.is_none()).then_some(make))
             .children(has_key.then_some(show))
     }
 
@@ -774,8 +846,13 @@ impl Panel {
             .aria_label(name)
             .aria_toggled(cloud.titles.into())
             .on_click(cx.listener(|this, _, _, cx| {
-                if let Some(cloud) = this.cloud_mut().filter(|cloud| !cloud.is_busy()) {
+                if this.cloud_doing.is_some() {
+                    return;
+                }
+                if let Some(cloud) = this.cloud_mut().filter(|cloud| cloud.loaded) {
                     cloud.titles = !cloud.titles;
+                    cloud.forget_result();
+                    this.relabel_sheet();
                     cx.notify();
                 }
             }))
@@ -795,7 +872,7 @@ impl Panel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let ready = cloud.loaded && !cloud.is_busy() && !self.is_writing();
+        let ready = self.is_free(cloud);
         let test = t(k::CLOUD_TEST, cx);
         let test = big_button("cloud-test", test, false, ready, window, cx)
             .on_click(cx.listener(|this, _, window, cx| this.check_cloud(false, window, cx)));
@@ -809,23 +886,24 @@ impl Panel {
             } else {
                 k::CLOUD_PAUSE
             };
-            let sync = small_button("cloud-sync", t(k::CLOUD_SYNC_NOW, cx), window, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.sync_cloud(false, window, cx)));
-            let pause = small_button("cloud-pause", t(name, cx), window, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.pause_cloud(window, cx)));
-            let name = if cloud.asked == Some(Doing::Leaving) {
+            let sync = small_button("cloud-sync", t(k::CLOUD_SYNC_NOW, cx), ready, window, cx)
+                .on_click(cx.listener(|this, _, window, cx| this.sync_or_save(window, cx)));
+            let pause = small_button("cloud-pause", t(name, cx), ready, window, cx)
+                .on_click(cx.listener(|this, _, _, cx| this.pause_cloud(cx)));
+            let name = if cloud.leaving {
                 k::CLOUD_LEAVE_SURE
             } else {
                 k::CLOUD_LEAVE
             };
-            let leave = small_button("cloud-leave", t(name, cx), window, cx)
+            let leave = small_button("cloud-leave", t(name, cx), ready, window, cx)
                 .on_click(cx.listener(|this, _, window, cx| this.leave_cloud(window, cx)));
             left.extend([sync, pause, leave]);
         }
-        if cloud.can_force {
-            let force = small_button("cloud-force", t(k::CLOUD_FORCE, cx), window, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.sync_cloud(true, window, cx)));
-            left.push(force);
+        if let Some(force) = cloud.force {
+            let again = small_button("cloud-force", t(k::CLOUD_FORCE, cx), ready, window, cx);
+            left.push(again.on_click(
+                cx.listener(move |this, _, window, cx| this.sync_cloud(force, window, cx)),
+            ));
         }
         ui::row()
             .w_full()
@@ -841,6 +919,7 @@ impl Panel {
 fn small_button(
     id: &'static str,
     name: &'static str,
+    enabled: bool,
     window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<Div>> {
@@ -857,6 +936,7 @@ fn small_button(
         .border_1()
         .border_color(mix(colors.border, colors.accent, hot.t))
         .bg(mix(colors.surface_1, colors.surface_hover, hot.t))
+        .when(!enabled, |button| button.cursor_not_allowed().opacity(0.5))
         .child(label(name, 12.5, ui::SEMIBOLD, tint))
         .children(hot.outer_ring(8.0, cx))
 }
@@ -879,22 +959,101 @@ fn describe(message: &Message, cx: &App) -> (String, Option<bool>) {
             (m::cloud_wrong(language, field, reason), Some(false))
         }
         Message::Failed(step, error) => {
-            let mut reason = text(explain(*step, error));
-            if let Some(codes) = error.codes() {
-                reason = format!("{reason} ({codes})");
-            }
-            let step = step.map(|step| text(step_name(step))).unwrap_or_default();
-            (m::cloud_failed(language, reason, step), Some(false))
+            let reason = with_codes(text(explain(Some(*step), error)), error);
+            (
+                m::cloud_failed(language, reason, text(step_name(*step))),
+                Some(false),
+            )
         }
-        Message::Broken(error) => {
-            let error = super::reason(error, language);
-            (visible(&ui::one_line(error)), Some(false))
-        }
+        Message::Broken(cause) => (why(cause, cx), Some(false)),
         Message::Passed(true) => (text(k::CLOUD_PASSED_JOIN), Some(true)),
         Message::Passed(false) => (text(k::CLOUD_PASSED), Some(true)),
         Message::OtherKey => (text(k::CLOUD_OTHER_KEY), Some(false)),
-        Message::Saved => (text(k::CLOUD_SYNCED), Some(true)),
+        Message::Synced { others, paused } => {
+            let done = match others {
+                0 => text(k::CLOUD_SYNCED_ALONE),
+                _ => m::cloud_synced(language, others),
+            };
+            let next = match paused {
+                true => k::CLOUD_STILL_PAUSED,
+                false => k::CLOUD_GOES_ON,
+            };
+            let next = text(next);
+            (format!("{done}{}{next}", space(language)), Some(true))
+        }
+        Message::Paused(true) => (text(k::CLOUD_PAUSED), Some(true)),
+        Message::Paused(false) => (text(k::CLOUD_GOES_ON), Some(true)),
     }
+}
+
+fn with_codes(reason: String, error: &cloud::Error) -> String {
+    match error.codes() {
+        Some(codes) => format!("{reason} ({codes})"),
+        None => reason,
+    }
+}
+
+/// 兩句話之間要不要空一格。
+fn space(language: i18n::Lang) -> &'static str {
+    match language {
+        i18n::Lang::En | i18n::Lang::Ko => " ",
+        i18n::Lang::ZhTw | i18n::Lang::ZhCn | i18n::Lang::Ja => "",
+    }
+}
+
+/// 只列出前幾個月，後面的提醒才不會被擠掉。
+fn few_months(months: &[Lost]) -> String {
+    const SHOWN: usize = 3;
+    let mut text: Vec<_> = (months.iter().take(SHOWN))
+        .map(|lost| format!("{} {} → {}", lost.month, lost.before, lost.after))
+        .collect();
+    if months.len() > SHOWN {
+        text.push(format!("+{}", months.len() - SHOWN));
+    }
+    text.join(", ")
+}
+
+/// 同步失敗的原因，用使用者的語言說明。
+fn why(cause: &Cause, cx: &App) -> String {
+    let language = i18n::lang(cx);
+    let key = match cause {
+        Cause::NotSetUp => k::CLOUD_NOT_SET_UP,
+        Cause::Busy => k::CLOUD_BUSY,
+        Cause::Keychain(Problem::NeedsPerson) => k::CLOUD_KEYCHAIN_LOCKED,
+        Cause::Keychain(Problem::Unsupported) => k::CLOUD_KEYCHAIN_UNSUPPORTED,
+        Cause::Keychain(Problem::Damaged) | Cause::WrongKey => k::CLOUD_WRONG_KEY,
+        Cause::Store(error) | Cause::Refused(PublishError::Store(error)) => {
+            return with_codes(t(explain(None, error), cx).into(), error);
+        }
+        Cause::Refused(PublishError::DuplicateDevice) => k::CLOUD_DUPLICATE,
+        Cause::Refused(PublishError::Stale) => k::CLOUD_STALE,
+        Cause::Refused(PublishError::Unreadable) => k::CLOUD_UNREADABLE,
+        Cause::Refused(PublishError::NewerFormat) => k::CLOUD_NEWER,
+        Cause::Refused(PublishError::Shrunk(months)) => {
+            return m::cloud_shrunk(language, few_months(months));
+        }
+        Cause::Peers(reports) => {
+            let problems: Vec<_> = reports.iter().filter_map(|peer| about(peer, cx)).collect();
+            return problems.join(space(language));
+        }
+        Cause::Other(error) | Cause::Refused(PublishError::Local(error)) => {
+            return visible(&ui::one_line(super::reason(error, language)));
+        }
+    };
+    t(key, cx).to_string()
+}
+
+/// 另一台電腦的資料有什麼問題。
+fn about(peer: &PullReport, cx: &App) -> Option<String> {
+    let language = i18n::lang(cx);
+    let name = &visible(&ui::one_line(peer.name.as_deref().unwrap_or("?")));
+    Some(match peer.status {
+        Status::NeedsUpdate => m::cloud_peer_newer(language, name),
+        Status::Tampered => m::cloud_peer_changed(language, name),
+        Status::RolledBack => m::cloud_peer_older(language, name),
+        Status::Forked => m::cloud_peer_twice(language, name),
+        Status::Updated | Status::Unchanged | Status::Waiting(_) | Status::Vanished => return None,
+    })
 }
 
 fn step_name(step: Step) -> Key {
@@ -914,7 +1073,7 @@ fn explain(step: Option<Step>, error: &cloud::Error) -> Key {
         (Kind::Denied, Some(Step::Write | Step::ConditionalWrite)) => k::CLOUD_DENIED_WRITE,
         (Kind::Denied, Some(Step::Read | Step::ReadUnchanged)) => k::CLOUD_DENIED_READ,
         (Kind::Denied, Some(Step::Delete | Step::ConfirmDeleted)) => k::CLOUD_DENIED_DELETE,
-        (Kind::Denied, None) => k::CLOUD_DENIED_LIST,
+        (Kind::Denied, None) => k::CLOUD_DENIED,
         (Kind::Offline, _) => k::CLOUD_OFFLINE,
         (Kind::Tls, _) => k::CLOUD_TLS,
         (Kind::BadCredentials, _) => k::CLOUD_BAD_CREDENTIALS,
@@ -923,12 +1082,14 @@ fn explain(step: Option<Step>, error: &cloud::Error) -> Key {
         (Kind::Clock, _) => k::CLOUD_CLOCK,
         (Kind::NotS3, _) => k::CLOUD_NOT_S3,
         (Kind::Throttled | Kind::Server, _) => k::CLOUD_SERVER,
-        (Kind::Conflict | Kind::TooLarge | Kind::Inconsistent | Kind::Other, _) => k::CLOUD_REFUSED,
+        (Kind::Inconsistent, _) => k::CLOUD_INCONSISTENT,
+        (Kind::Conflict | Kind::TooLarge | Kind::Other, _) => k::CLOUD_REFUSED,
     }
 }
 
 fn cloud_message(
     sheet: &Sheet,
+    ix: usize,
     message: &Message,
     room: f32,
     window: &Window,
@@ -950,9 +1111,12 @@ fn cloud_message(
     let busy = matches!(message, Message::Busy(_));
     let line = Inline::plain(text.clone(), Default::default());
     let inner = room - 28.0 - if busy { 26.0 } else { 0.0 };
-    let line = sheet.text(4, &line, RESULT, inner, tint, window, cx);
+    let line = sheet.text(ix, &line, RESULT, inner, tint, window, cx);
     ui::row()
-        .id("cloud-message")
+        .id(match ix {
+            4 => "cloud-message",
+            _ => "cloud-locked",
+        })
         .test_support()
         .role(Role::Status)
         .aria_label(SharedString::from(text))
@@ -967,4 +1131,22 @@ fn cloud_message(
             row.child(super::spin(icon("refresh", 16.0, colors.accent), 900))
         })
         .child(line)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_list_of_months_is_cut_short() {
+        let lost = |month: u32| Lost {
+            month: format!("2026-{month:02}"),
+            before: 40,
+            after: 0,
+        };
+        let months: Vec<_> = (1..=12).map(lost).collect();
+        assert_eq!(few_months(&months[..1]), "2026-01 40 → 0");
+        let text = few_months(&months);
+        assert!(text.ends_with("2026-03 40 → 0, +9"), "{text}");
+    }
 }

@@ -2,7 +2,8 @@
 
 use gpui_kit::{
     AnyWindowHandle, App, AppContext as _, Bounds, Entity, TestAppContext, Window, WindowBounds,
-    WindowOptions, px, size, test::TestWindowExt as _,
+    WindowOptions, px, size,
+    test::{TestQueryExt as _, TestWindowExt as _},
 };
 use std::{
     path::PathBuf,
@@ -45,6 +46,13 @@ struct Test<'a> {
 
 impl<'a> Test<'a> {
     async fn new(folder: &Folder, cx: &'a mut TestAppContext) -> Self {
+        // 測試不可以碰登入鑰匙圈。
+        static KEYCHAIN: std::sync::Once = std::sync::Once::new();
+        KEYCHAIN.call_once(|| {
+            let none = std::env::temp_dir().join("token-panel-no-such.keychain-db");
+            // SAFETY: 在任何測試開啟畫面、建立其他執行緒之前設定一次。
+            unsafe { std::env::set_var("TOKEN_USAGE_INSIGHTS_KEYCHAIN", none) };
+        });
         cx.executor().allow_parking();
         let settings = Settings {
             language: Some("en".into()),
@@ -68,17 +76,31 @@ impl<'a> Test<'a> {
         let (window, view) = opened.await.unwrap();
         let mut test = Self { window, view, cx };
         test.until(|test| !(test.view).read_with(test.cx, |view, _| view.is_loading()));
-        test.click("more");
-        for key in ["down", "down", "enter"] {
-            test.press(key);
-        }
-        // 電腦名稱帶進來就代表設定讀完了。
-        test.until(|test| test.label("cloud-save").is_some());
-        for _ in 0..50 {
-            test.cx.run_until_parked();
-            std::thread::sleep(Duration::from_millis(2));
-        }
+        test.open();
         test
+    }
+
+    fn open(&mut self) {
+        self.click("more");
+        for key in ["down", "down", "enter"] {
+            self.press(key);
+        }
+        self.until(|test| test.label("cloud-save").is_some());
+        // 電腦名稱帶進來就代表設定讀完了。
+        self.until(|test| !test.value("cloud-name").is_empty());
+    }
+
+    fn value(&mut self, id: &'static str) -> String {
+        self.update(|window, cx| {
+            window.render_frame(cx);
+            let field = window.try_find(id);
+            let field = field.and_then(|field| field.value().map(str::to_string));
+            field.unwrap_or_default()
+        })
+    }
+
+    fn is_writing(&mut self) -> bool {
+        self.view.read_with(self.cx, |view, _| view.is_writing())
     }
 
     fn until(&mut self, mut done: impl FnMut(&mut Self) -> bool) {
@@ -226,7 +248,7 @@ async fn a_failed_connection_saves_nothing(cx: &mut TestAppContext) {
     }
     test.click("cloud-key-new");
     test.click("cloud-save");
-    test.until(|test| !test.view.read_with(test.cx, |view, _| view.is_writing()));
+    test.until(|test| !test.is_writing());
     let text = test.message();
     assert!(
         text.starts_with("Listing files failed: cannot reach the server"),
@@ -235,4 +257,70 @@ async fn a_failed_connection_saves_nothing(cx: &mut TestAppContext) {
     assert!(config::load(&folder.0).unwrap().is_none());
     // 失敗之後，填過的內容還在。
     assert_eq!(test.copied("cloud-bucket"), "token-usage");
+}
+
+/// 做到一半關掉設定，失敗時仍然要說。
+#[gpui_kit::test]
+async fn a_failure_after_closing_is_still_told(cx: &mut TestAppContext) {
+    let folder = Folder::new("closed");
+    let mut test = Test::new(&folder, cx).await;
+    for (id, text) in [
+        ("cloud-endpoint", "http://127.0.0.1:9"),
+        ("cloud-bucket", "token-usage"),
+        ("cloud-access", "AKEXAMPLE"),
+        ("cloud-secret", "not-a-real-secret"),
+    ] {
+        test.fill(id, text);
+    }
+    test.click("cloud-save");
+    assert_eq!(test.message(), "Sync key: Please fill this in");
+    test.click("cloud-key-new");
+    assert_eq!(test.message(), "", "填好了就收起舊的說明");
+    test.click("cloud-save");
+    test.press("escape");
+    test.until(|test| !test.is_writing());
+    let told = test.update(|window, cx| {
+        window.render_frame(cx);
+        let elements = window.elements();
+        let mut labels = elements.iter().filter_map(|element| element.label());
+        labels.any(|label| label.contains("cannot reach the server"))
+    });
+    assert!(told);
+}
+
+/// 已經設定過，但鑰匙圈讀不到金鑰。
+#[gpui_kit::test]
+async fn unsaved_changes_are_neither_lost_nor_skipped(cx: &mut TestAppContext) {
+    let folder = Folder::new("unsaved");
+    let saved = config::Config {
+        endpoint: "http://127.0.0.1:9".into(),
+        region: String::new(),
+        bucket: "token-usage".into(),
+        prefix: String::new(),
+        key_id: "0123456789abcdef".into(),
+        titles: true,
+        conditional_writes: true,
+        paused: false,
+    };
+    config::save(&folder.0, &saved).unwrap();
+    let mut test = Test::new(&folder, cx).await;
+    assert!(test.label("cloud-locked").is_some(), "說明為什麼沒有金鑰");
+    assert_eq!(
+        test.label("cloud-key-new"),
+        None,
+        "新的金鑰會看不到其他電腦"
+    );
+    // 暫停只改背景同步。
+    test.fill("cloud-bucket", "other-bucket");
+    test.click("cloud-pause");
+    assert_eq!(test.value("cloud-bucket"), "other-bucket");
+    assert_eq!(test.label("cloud-pause").unwrap(), "Resume");
+    let now = config::load(&folder.0).unwrap().unwrap();
+    assert!(now.paused && now.bucket == "token-usage");
+    // 取消勾選標題後按「立即同步」，要走儲存，不可以照舊的設定送出標題。
+    test.fill("cloud-bucket", "token-usage");
+    test.click("cloud-titles");
+    test.click("cloud-sync");
+    assert!(!test.is_writing());
+    assert_eq!(test.message(), "Access key ID: Please fill this in");
 }

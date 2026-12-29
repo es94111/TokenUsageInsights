@@ -77,6 +77,23 @@ pub(crate) fn set_auto_sync_folder(folder: Option<PathBuf>) -> Result<(), String
     save(&crate::db::get_insights_dir(), &device)
 }
 
+/// 改用 S3 之後不再使用共用資料夾。留著的話，中斷 S3 時會默默恢復，而那邊沒有加密。
+pub(crate) fn leave_shared_folder(folder: &Path) -> Result<(), String> {
+    match load_in(folder)? {
+        Some(device) if device.auto_sync_folder.is_some() => {
+            let auto_sync_folder = None;
+            save(
+                folder,
+                &LocalDevice {
+                    auto_sync_folder,
+                    ..device
+                },
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 fn save(folder: &Path, device: &LocalDevice) -> Result<(), String> {
     fs::create_dir_all(folder)
         .map_err(|error| format!("無法建立 {}: {error}", folder.display()))?;

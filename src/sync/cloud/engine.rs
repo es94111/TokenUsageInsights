@@ -66,6 +66,12 @@ pub(crate) struct Published {
     pub pending: Option<String>,
     /// 目錄不再使用的檔案，以及何時發現的（Unix 秒）。
     pub retired: BTreeMap<String, u64>,
+    /// 已經上傳、目錄還沒提到的資料。中途斷線時，下一次從這裡接著傳。
+    #[serde(default)]
+    pub uploaded: BTreeMap<String, PartEntry>,
+    /// 上次送出時每一份的筆數。S3 上的目錄不見或損壞時，仍然能發現資料變少。
+    #[serde(default)]
+    pub rows: BTreeMap<String, usize>,
 }
 
 /// 對另一台電腦的紀錄，和它的資料一起存在資料庫。
@@ -82,8 +88,25 @@ pub(crate) struct Seen {
 
 pub(crate) type SeenMap = BTreeMap<String, Seen>;
 
-#[derive(Debug)]
-pub(crate) enum PublishError {
+/// 使用者看過說明後，同意跳過的檢查。兩種分開問：同意換掉別人寫的目錄，不代表同意資料變少。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Force {
+    /// 儲存空間裡的目錄不是從這裡送出的、比較舊或已經損壞。
+    pub replace: bool,
+    /// 這台電腦的資料明顯變少。
+    pub shrink: bool,
+}
+
+/// 筆數明顯變少的月份。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lost {
+    pub month: String,
+    pub before: usize,
+    pub after: usize,
+}
+
+#[derive(Clone, Debug)]
+pub enum PublishError {
     Store(Error),
     Local(String),
     /// 儲存空間裡的目錄不是這個安裝寫的。
@@ -94,16 +117,23 @@ pub(crate) enum PublishError {
     Unreadable,
     /// 目錄是較新的程式寫的。
     NewerFormat,
-    Shrunk(String),
+    Shrunk(Vec<Lost>),
 }
 
 impl PublishError {
-    /// 使用者確認後，可以直接以這台電腦的資料覆蓋。
-    pub fn can_force(&self) -> bool {
-        matches!(
-            self,
-            Self::DuplicateDevice | Self::Stale | Self::Unreadable | Self::Shrunk(_)
-        )
+    /// 使用者確認後要用的選項，包含之前已經同意的 `given`；不能跳過時是 `None`。
+    pub(crate) fn force(&self, given: Force) -> Option<Force> {
+        match self {
+            Self::DuplicateDevice | Self::Stale | Self::Unreadable => Some(Force {
+                replace: true,
+                ..given
+            }),
+            Self::Shrunk(_) => Some(Force {
+                shrink: true,
+                ..given
+            }),
+            Self::Store(_) | Self::Local(_) | Self::NewerFormat => None,
+        }
     }
 }
 
@@ -113,13 +143,20 @@ impl std::fmt::Display for PublishError {
             Self::Store(error) => error.fmt(f),
             Self::Local(error) => f.write_str(error),
             Self::DuplicateDevice => f.write_str(
-                "S3 上有另一個程式用同一個身分送出資料，可能是整個資料夾被複製到另一台電腦",
+                "S3 上有這台電腦的資料，但不是從這裡送出的。可能是還原過備份，或整個資料夾被\
+                 複製到另一台電腦",
             ),
             Self::Stale => f.write_str("S3 上這台電腦的資料比上次送出的舊"),
             Self::Unreadable => f.write_str("S3 上這台電腦的資料已經損壞"),
             Self::NewerFormat => f.write_str("這台電腦上次是用較新的版本送出，請先更新程式"),
-            Self::Shrunk(details) => {
-                write!(f, "這台電腦的資料明顯變少（{details}），已停止送出")
+            Self::Shrunk(months) => {
+                let months: Vec<_> = (months.iter())
+                    .map(|lost| {
+                        format!("{} 從 {} 筆變成 {} 筆", lost.month, lost.before, lost.after)
+                    })
+                    .collect();
+                let months = months.join("、");
+                write!(f, "這台電腦的資料明顯變少（{months}），已停止送出")
             }
         }
     }
@@ -131,8 +168,8 @@ impl From<Error> for PublishError {
     }
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) enum Status {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Status {
     Updated,
     Unchanged,
     /// 還沒到齊，保留上次的資料。
@@ -148,8 +185,8 @@ pub(crate) enum Status {
     Vanished,
 }
 
-#[derive(Debug, Eq, PartialEq)]
-pub(crate) struct PullReport {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PullReport {
     /// 裝置標籤。
     pub tag: String,
     /// 對方的名稱；從來沒有讀到過就是 `None`。
@@ -183,8 +220,7 @@ pub(crate) struct Options<'a> {
     /// 這個月份（含）之後每天一份。
     pub recent: &'a str,
     pub titles: bool,
-    /// 使用者確認過，以這台電腦的資料為準。
-    pub force: bool,
+    pub force: Force,
     /// 現在的 Unix 秒。
     pub now: u64,
 }
@@ -258,24 +294,30 @@ impl<S: Store + ?Sized> Space<'_, S> {
         let tag = self.keys.device_tag(&device.id);
         let key = self.manifest_key(&tag);
         // 用清單判斷存不存在：權限不足時，S3 對不存在的物件會回 403 而不是 404。
-        let exists = self.store.list(&key)?.iter().any(|meta| meta.key == key);
-        let current = if exists {
-            self.store.get(&key, MAX_MANIFEST, None)?
-        } else {
-            Got::Missing
+        let listed = self.store.list(&key)?;
+        let listed = listed.into_iter().find(|meta| meta.key == key);
+        let current = match &listed {
+            None => Got::Missing,
+            Some(listed) => match self.store.get(&key, MAX_MANIFEST, None) {
+                // 自己寫的不會這麼大，當作損壞的內容處理。
+                Err(error) if error.kind == Kind::TooLarge => {
+                    Got::Body(Vec::new(), listed.tag.clone())
+                }
+                current => current?,
+            },
         };
         let (previous, when) = match current {
             Got::Body(body, etag) => {
                 let previous = match self.open_manifest(&key, &body) {
                     Ok(manifest) => Some(manifest),
                     Err(ManifestError::NewerFormat) => return Err(PublishError::NewerFormat),
-                    Err(ManifestError::Invalid) if options.force => None,
+                    Err(ManifestError::Invalid) if options.force.replace => None,
                     Err(ManifestError::Invalid) => return Err(PublishError::Unreadable),
                 };
                 if let Some(manifest) = &previous {
                     let ours = manifest.nonce == state.nonce
                         || Some(&manifest.nonce) == state.pending.as_ref();
-                    if !ours && !options.force {
+                    if !ours && !options.force.replace {
                         return Err(if manifest.seq < state.seq {
                             PublishError::Stale
                         } else {
@@ -302,8 +344,24 @@ impl<S: Store + ?Sized> Space<'_, S> {
             .filter_map(|meta| Some((meta.key.strip_prefix(&folder)?.to_string(), meta.size)))
             .collect();
 
-        let is_stored = |entry: &PartEntry| stored.get(&entry.object) == Some(&entry.bytes);
-        let (mut entries, waiting) = prepare(conn, device, before, options, &is_stored)?;
+        // 內容相同而且檔案還在，就沿用。
+        let reuse = |part: &str, sha256: &str| {
+            [
+                before.and_then(|before| before.get(part)),
+                state.uploaded.get(part),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|entry| entry.sha256 == sha256 && stored.get(&entry.object) == Some(&entry.bytes))
+            .cloned()
+        };
+        let rows_before = match before {
+            Some(before) => (before.iter())
+                .map(|(part, entry)| (part.clone(), entry.rows))
+                .collect(),
+            None => state.rows.clone(),
+        };
+        let (mut entries, waiting) = prepare(conn, device, &rows_before, options, &reuse)?;
         let allowed = |when: When| match self.conditional_writes {
             true => when,
             false => When::Always,
@@ -327,6 +385,8 @@ impl<S: Store + ?Sized> Space<'_, S> {
                 rows: part.rows,
                 bytes: sealed.len() as u64,
             };
+            state.uploaded.insert(part.part.clone(), entry.clone());
+            save(state).map_err(PublishError::Local)?;
             entries.insert(part.part, entry);
         }
 
@@ -371,6 +431,10 @@ impl<S: Store + ?Sized> Space<'_, S> {
         state.seq = manifest.seq;
         state.nonce = manifest.nonce;
         state.pending = None;
+        state.uploaded.clear();
+        state.rows = (manifest.parts.iter())
+            .map(|(part, entry)| (part.clone(), entry.rows))
+            .collect();
 
         // 只清理自己的資料夾，而且從「發現不再使用」起算夠久才刪。
         let used: Vec<_> = manifest.parts.values().map(|entry| &entry.object).collect();
@@ -397,6 +461,7 @@ impl<S: Store + ?Sized> Space<'_, S> {
         let own = self.keys.device_tag(own_id);
         let folder = self.manifest_key("");
         let mut found = BTreeMap::new();
+        let mut failed = None;
         for meta in self.store.list(&folder)? {
             let Some(tag) =
                 (meta.key.strip_prefix(&folder)).filter(|tag| *tag != own && is_tag(tag))
@@ -405,8 +470,13 @@ impl<S: Store + ?Sized> Space<'_, S> {
             };
             let status = match self.pull_device(conn, tag, &meta.tag, seen) {
                 Ok(status) => status,
-                Err(PullError::Store(error)) if !error.is_temporary() => match error.kind {
+                Err(PullError::Store(error)) => match error.kind {
                     Kind::Denied => Status::Waiting("沒有權限讀取"),
+                    Kind::TooLarge => Status::Tampered,
+                    _ if error.is_temporary() => {
+                        failed.get_or_insert(error);
+                        Status::Waiting("暫時讀不到")
+                    }
                     _ => Status::Waiting("檔案還沒到"),
                 },
                 Err(error) => return Err(error),
@@ -415,6 +485,11 @@ impl<S: Store + ?Sized> Space<'_, S> {
                 save(conn, seen).map_err(PullError::Local)?;
             }
             found.insert(tag.to_string(), status);
+        }
+        // 只有一台讀不到時繼續讀其他台；全部都讀不到，就是連線的問題。
+        let is_waiting = |status: &Status| matches!(status, Status::Waiting(_));
+        if let Some(error) = failed.filter(|_| found.values().all(is_waiting)) {
+            return Err(error.into());
         }
         for tag in seen.keys() {
             found.entry(tag.clone()).or_insert(Status::Vanished);
@@ -500,7 +575,8 @@ impl<S: Store + ?Sized> Space<'_, S> {
         Ok(Status::Waiting("檔案還沒到"))
     }
 
-    /// 下載有變的資料，全部放進同一筆交易。
+    /// 下載有變的資料。會取代舊資料時全部放進同一筆交易，報表才不會少算或重複；只有新增時
+    /// 分批寫入，第一次讀取中途斷線後可以接著讀。
     fn apply(
         &self,
         conn: &mut Connection,
@@ -516,8 +592,37 @@ impl<S: Store + ?Sized> Space<'_, S> {
         if total > MAX_ROUND {
             return Ok(Status::Tampered);
         }
+        let current: BTreeMap<String, String> = (manifest.parts.iter())
+            .map(|(part, entry)| (part.clone(), entry.sha256.clone()))
+            .collect();
+        let only_adds = applied
+            .iter()
+            .all(|(part, sha)| current.get(part) == Some(sha));
+        if only_adds && changed.len() > 1 {
+            let mut so_far = applied;
+            for part in changed {
+                so_far.insert(part.clone(), current[&part].clone());
+                match self.load(conn, tag, manifest, &so_far, &[part])? {
+                    Status::Updated => {}
+                    status => return Ok(status),
+                }
+            }
+            return Ok(Status::Updated);
+        }
+        self.load(conn, tag, manifest, &current, &changed)
+    }
+
+    /// 下載 `changed`，連同已經有的一起成為 `current`。
+    fn load(
+        &self,
+        conn: &mut Connection,
+        tag: &str,
+        manifest: &Manifest,
+        current: &BTreeMap<String, String>,
+        changed: &[String],
+    ) -> Result<Status, PullError> {
         let mut loaded = BTreeMap::new();
-        for part in &changed {
+        for part in changed {
             let entry = &manifest.parts[part];
             let key = self.part_key(tag, &entry.object);
             let body = match self.store.get(&key, entry.bytes, None) {
@@ -542,9 +647,6 @@ impl<S: Store + ?Sized> Space<'_, S> {
             app_version: text(&manifest.app_version),
             published_at: text(&manifest.published_at),
         };
-        let current: BTreeMap<String, String> = (manifest.parts.iter())
-            .map(|(part, entry)| (part.clone(), entry.sha256.clone()))
-            .collect();
         let load = |part: &str, row: &mut dyn FnMut(Vec<Value>) -> rusqlite::Result<()>| {
             let entry = &manifest.parts[part];
             snapshot::read_rows(
@@ -555,7 +657,7 @@ impl<S: Store + ?Sized> Space<'_, S> {
                 row,
             )
         };
-        match store::replace_months(conn, &device, &current, &changed, load) {
+        match store::replace_months(conn, &device, current, changed, load) {
             Ok(()) => Ok(Status::Updated),
             Err(ReplaceError::Unreadable(_)) => Ok(Status::Tampered),
             Err(ReplaceError::Database(error)) => Err(PullError::Local(format!(
@@ -585,27 +687,24 @@ type Entries = BTreeMap<String, PartEntry>;
 fn prepare(
     conn: &Connection,
     device: &LocalDevice,
-    before: Option<&Entries>,
+    before: &BTreeMap<String, usize>,
     options: &Options<'_>,
-    is_stored: &dyn Fn(&PartEntry) -> bool,
+    reuse: &dyn Fn(&str, &str) -> Option<PartEntry>,
 ) -> Result<(Entries, Vec<Prepared>), PublishError> {
     let conn = conn
         .unchecked_transaction()
         .map_err(|error| PublishError::Local(format!("讀取本機使用量失敗: {error}")))?;
     let counts = snapshot::part_counts(&conn, options.recent).map_err(PublishError::Local)?;
-    if let Some(before) = before.filter(|_| !options.force) {
-        let before = before.iter().map(|(part, entry)| (part, entry.rows));
-        check_shrink(before, counts.iter().map(|(part, rows)| (part, *rows)))?;
+    if !options.force.shrink {
+        let rows = |(part, rows): (&'_ String, &usize)| (part.clone(), *rows);
+        check_shrink(before.iter().map(rows), counts.iter().map(rows))?;
     }
     let (mut entries, mut waiting) = (Entries::new(), Vec::new());
     for part in counts.keys() {
         let built = snapshot::build_part(&conn, &device.id, part, options.recent, options.titles)
             .map_err(PublishError::Local)?;
-        let same = before
-            .and_then(|before| before.get(part))
-            .filter(|entry| entry.sha256 == built.sha256 && is_stored(entry));
-        if let Some(entry) = same {
-            entries.insert(part.clone(), entry.clone());
+        if let Some(entry) = reuse(part, &built.sha256) {
+            entries.insert(part.clone(), entry);
             continue;
         }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
@@ -623,29 +722,34 @@ fn prepare(
 }
 
 /// 逐月比較：每天一份的月份之後會合併成一份，不能用名稱直接比。
-fn check_shrink<'a>(
-    before: impl Iterator<Item = (&'a String, usize)>,
-    after: impl Iterator<Item = (&'a String, usize)>,
+fn check_shrink(
+    before: impl Iterator<Item = (String, usize)>,
+    after: impl Iterator<Item = (String, usize)>,
 ) -> Result<(), PublishError> {
-    fn by_month<'a>(parts: impl Iterator<Item = (&'a String, usize)>) -> BTreeMap<&'a str, usize> {
+    fn by_month(parts: impl Iterator<Item = (String, usize)>) -> BTreeMap<String, usize> {
         let mut months = BTreeMap::new();
-        for (part, rows) in parts {
-            *months.entry(part.get(..7).unwrap_or(part)).or_default() += rows;
+        for (mut part, rows) in parts {
+            part.truncate(7);
+            *months.entry(part).or_default() += rows;
         }
         months
     }
     let (before, after) = (by_month(before), by_month(after));
     let mut lost = 0;
-    let mut details = Vec::new();
+    let mut months = Vec::new();
     for (month, before) in before {
-        let after = after.get(month).copied().unwrap_or(0);
+        let after = after.get(&month).copied().unwrap_or(0);
         if after * 2 < before {
             lost += before - after;
-            details.push(format!("{month} 從 {before} 筆變成 {after} 筆"));
+            months.push(Lost {
+                month,
+                before,
+                after,
+            });
         }
     }
     if lost < SHRINK_GUARD_MIN_ROWS {
         return Ok(());
     }
-    Err(PublishError::Shrunk(details.join("、")))
+    Err(PublishError::Shrunk(months))
 }

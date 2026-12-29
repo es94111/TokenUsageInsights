@@ -532,15 +532,15 @@ The data format matches the frontend and contains these fields:
 Instead of a cloud drive you can use your own S3-compatible storage, such as MEGA S4, AWS S3 or Cloudflare R2. Open "Sync computers (S3)" in the More menu of the native panel:
 
 1. On the first computer, enter the endpoint, the bucket and the keys, choose "Create a sync key", save it in your password manager, then choose "Save and sync".
-2. On the other computers, enter the same bucket and paste the same sync key.
+2. On the other computers, enter the same endpoint, bucket and folder prefix, and paste the same sync key.
 
 While the dashboard is running it uploads every 60 minutes and reads the other computers every 5 minutes; the panel does not need to be open. The dashboard on every computer must be a version that supports S3.
 
 - **Everything is encrypted before it is uploaded** (XChaCha20-Poly1305). The provider sees how many computers there are, file sizes and times, but not titles, models, dates or computer names.
 - **The keys are stored only in the macOS login keychain**, never in a settings file. The dashboard reads them in the background, so other programs of the same user can read them too.
-- **Without the sync key the files on S3 cannot be read**, but every computer still has its own usage; create a new key and sync again.
+- **Keep the sync key safe.** If you forget it, choose "Show sync key" on a computer that is still set up. If it is lost everywhere, the files on S3 cannot be read, but every computer still has its own usage: choose "Disconnect" on every computer, create a new key with a new folder prefix on the first one, then enter the same prefix and key on the others.
 - **Permissions**: use a dedicated bucket and key. Only `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` are needed.
-- Once S3 is set up it replaces the shared folder. Only macOS can be set up at the moment.
+- Setting up S3 replaces the shared folder and clears that setting. Disconnecting S3 does not switch back to the folder. Only macOS can be set up at the moment.
 
 ### Source diagnostics and cache reset (`sources` / `reset`)
 
