@@ -386,7 +386,7 @@ Pi Coding Agent はツリー構造のディレクトリ配下に Session をロ�
 3. 左側で Pi Coding Agent を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-Pi Coding Agent のコストは、各 Session が各 turn ごとに報告する `usage.cost` と関連 usage データから常に直接読み取られます。Pi は turn ごとの権威ある token / cost 情報をネイティブに提供するため、Grok Build のような context snapshot 推定へのフォールバックはありません。
+Pi Coding Agent は呼び出しごとの token 数を記録し、コストには Session に記録された `usage.cost` を使います。`0` と記録されている場合は価格が不明という意味なので、呼び出し時点の公式価格で計算します。`/fork` と `/clone` で新しい Session にコピーされた記録は二重に数えません。
 
 * * *
 
@@ -407,7 +407,7 @@ OMP は Pi Coding Agent のオープンソースフォーク（<https://github.c
 3. 左側で OMP を選択します。
 4. 右上の同期ボタンをクリックするか、バックグラウンド同期を待ちます。
 
-OMP のコストは、各 Session が各 turn ごとに報告する `usage.cost` と関連 usage データから常に直接読み取られます。OMP は turn ごとの権威ある token / cost 情報をネイティブに提供するため、Grok Build のような context snapshot 推定へのフォールバックはありません。
+OMP は呼び出しごとの token 数を記録し、コストには Session に記録された `usage.cost` を使います。`0` と記録されている場合は価格が不明という意味なので、呼び出し時点の公式価格で計算します。`/fork` と `/clone` で新しい Session にコピーされた記録は二重に数えません。
 
 * * *
 
@@ -883,14 +883,14 @@ token-usage-insights update --check
 # 最新バージョンへの自動更新（--force、--target-version にも対応）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.1
+token-usage-insights update --target-version v1.14.2
 ```
 
 環境変数でバージョンとインストール先を指定できます（すべて任意）：
 
 | 変数 | 対応プラットフォーム | 説明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.14.1` のようなインストール対象の Release tag。デフォルトは `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.14.2` のようなインストール対象の Release tag。デフォルトは `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh` に渡すインストールディレクトリ |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh` に渡す実行ファイルリンクディレクトリ |
 

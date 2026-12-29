@@ -386,7 +386,7 @@ Pi Coding Agent 会以树状目录结构自动将 Session 保存为本地 JSONL 
 3. 在左侧选择 Pi Coding Agent。
 4. 按右上角同步按钮，或等待后台同步。
 
-Pi Coding Agent 的成本始终直接读取自 Session 每个 turn 自行报告的 `usage.cost` 与相关 usage 数据，不会像 Grok Build 那样回退到 context snapshot 估算；因为 Pi 原生就会提供权威的 token 与成本信息。
+Pi Coding Agent 会记录每次调用的 token 数，费用以 Session 记录的 `usage.cost` 为准；报告为 `0` 代表它不知道价格，改以调用当时的官方价格计算。`/fork` 与 `/clone` 照抄到新 Session 的记录不会重复计算。
 
 * * *
 
@@ -407,7 +407,7 @@ OMP 是 Pi Coding Agent 的开源分支（<https://github.com/can1357/oh-my-pi>�
 3. 在左侧选择 OMP。
 4. 按右上角同步按钮，或等待后台同步。
 
-OMP 的成本始终直接读取自 Session 每个 turn 自行报告的 `usage.cost` 与相关 usage 数据，不会像 Grok Build 那样回退到 context snapshot 估算；因为 OMP 原生就会提供权威的 token 与成本信息。
+OMP 会记录每次调用的 token 数，费用以 Session 记录的 `usage.cost` 为准；报告为 `0` 代表它不知道价格，改以调用当时的官方价格计算。`/fork` 与 `/clone` 照抄到新 Session 的记录不会重复计算。
 
 * * *
 
@@ -883,14 +883,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支持 --force 强制覆盖、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.1
+token-usage-insights update --target-version v1.14.2
 ```
 
 环境变量可控制版本与安装路径（均为可选）：
 
 | 变量 | 适用平台 | 说明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.14.1`。默认 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.14.2`。默认 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安装目录，会传递给 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 可执行文件链接目录，会传递给 `install.sh` |
 

@@ -75,7 +75,7 @@ export function officialKey(name) {
 // 取出價格文字中的第一個金額；若為促銷格式（"$0.75 through Dec 31, 2026. $1.50 starting ..."）一併回傳促銷後價格。
 export function parsePrice(cell) {
   if (!cell) return null;
-  const promo = cell.match(/\$([\d.]+)\s+through\s+(.+?\d{4})\.\s*\$([\d.]+)\s+starting/i);
+  const promo = cell.match(/\$([\d.]+)(?:\s*\([^)]*\))?\s+through\s+(.+?\d{4})\.[\s\\]*\$([\d.]+)(?:\s*\([^)]*\))?\s+starting/i);
   if (promo) return { now: Number(promo[1]), after: Number(promo[3]), until: promo[2] };
   const m = cell.match(/\$\s*([\d,]*\.?\d+)/);
   return m ? { now: Number(m[1].replace(/,/g, '')), after: null, until: null } : null;
@@ -114,7 +114,7 @@ export function parseTableProvider(md, heading) {
       const find = (re, not) => headers.findIndex((h) => re.test(h) && !(not && not.test(h)));
       cols = {
         input: find(/input/i, /cache|write|audio/i),
-        cached: find(/cache hits|cached input/i),
+        cached: find(/cache hits|cached input|prompt caching read/i),
         output: find(/output/i),
       };
       i++; // 略過分隔列

@@ -260,7 +260,7 @@ pub enum Doubt {
     NotModeled,
     /// 沒有對應的快取價格，以一般輸入計價。
     CachePrice,
-    /// Claude 的快取寫入比較貴，但工具沒有記錄寫入了多少。
+    /// 供應商的快取寫入比較貴，但工具沒有記錄寫入了多少。
     CacheWrites,
 }
 
@@ -295,7 +295,7 @@ pub enum Unpriced {
 const NO_FAST_LONG_PROMPTS: [&str; 2] = ["openai/gpt-5.4", "openai/gpt-5.5"];
 
 /// 這些工具會記錄快取寫入，沒有寫入就是真的沒有。
-const RECORDS_CACHE_WRITES: [&str; 3] = ["claude", "pi", "omp"];
+const RECORDS_CACHE_WRITES: [&str; 4] = ["claude", "codex", "pi", "omp"];
 
 impl ModelPrices {
     fn charge(
@@ -348,9 +348,11 @@ impl ModelPrices {
             doubts.push(Doubt::NotModeled);
         }
         let writes = tokens.cache_write_short + tokens.cache_write_long;
+        let costs_more = rate.cache_write.values().any(|price| *price > rate.input);
+        // 第一次呼叫只有寫入、沒有讀取，所以不能用有沒有讀取快取來判斷。
         if !RECORDS_CACHE_WRITES.contains(&usage.agent)
-            && key.contains("/claude-")
-            && tokens.cache_read > 0
+            && costs_more
+            && tokens.input > 0
             && writes == 0
         {
             doubts.push(Doubt::CacheWrites);

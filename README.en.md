@@ -386,7 +386,7 @@ Usage:
 3. Select Pi Coding Agent on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-Pi Coding Agent cost is always read directly from each session's own per-turn `usage.cost` and related usage data. Unlike Grok Build, there is no context-snapshot estimation fallback because Pi natively reports authoritative token and cost usage per turn.
+Pi Coding Agent records the token count of every call, and the `usage.cost` recorded in the session is used as the cost. A reported cost of `0` means it does not know the price, so the official price at the time of the call is used instead. Records that `/fork` and `/clone` copy into a new session are not counted twice.
 
 * * *
 
@@ -407,7 +407,7 @@ Usage:
 3. Select OMP on the left.
 4. Click the sync button in the upper-right corner, or wait for background sync.
 
-OMP cost is always read directly from each session's own per-turn `usage.cost` and related usage data. Unlike Grok Build, there is no context-snapshot estimation fallback because OMP natively reports authoritative token and cost usage per turn.
+OMP records the token count of every call, and the `usage.cost` recorded in the session is used as the cost. A reported cost of `0` means it does not know the price, so the official price at the time of the call is used instead. Records that `/fork` and `/clone` copy into a new session are not counted twice.
 
 * * *
 
@@ -883,14 +883,14 @@ token-usage-insights update --check
 # Self-update to the latest release (also supports --force and --target-version)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.1
+token-usage-insights update --target-version v1.14.2
 ```
 
 Environment variables can control the version and installation paths (all optional):
 
 | Variable | Platforms | Description |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.14.1`; defaults to `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.14.2`; defaults to `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | Installation directory, passed to `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | Executable-link directory, passed to `install.sh` |
 

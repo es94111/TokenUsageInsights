@@ -386,7 +386,7 @@ Pi Coding Agent는 트리 구조 디렉터리 아래에 Session을 로컬 JSONL 
 3. 왼쪽에서 Pi Coding Agent를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-Pi Coding Agent의 비용은 각 Session이 각 turn마다 보고하는 `usage.cost` 및 관련 usage 데이터에서 항상 직접 읽습니다. Pi는 turn별 권위 있는 token 및 비용 정보를 기본 제공하므로 Grok Build처럼 context snapshot 추정으로 되돌아가지 않습니다.
+Pi Coding Agent는 호출마다 token 수를 기록하며, 비용은 Session에 기록된 `usage.cost`를 사용합니다. `0`으로 기록된 경우는 가격을 모른다는 뜻이므로 호출 당시의 공식 가격으로 계산합니다. `/fork`와 `/clone`으로 새 Session에 복사된 기록은 중복으로 계산하지 않습니다.
 
 * * *
 
@@ -407,7 +407,7 @@ OMP는 Pi Coding Agent의 오픈 소스 포크(<https://github.com/can1357/oh-my
 3. 왼쪽에서 OMP를 선택합니다.
 4. 오른쪽 위 동기화 버튼을 클릭하거나 백그라운드 동기화를 기다립니다.
 
-OMP의 비용은 각 Session이 각 turn마다 보고하는 `usage.cost` 및 관련 usage 데이터에서 항상 직접 읽습니다. OMP는 turn별 권위 있는 token 및 비용 정보를 기본 제공하므로 Grok Build처럼 context snapshot 추정으로 되돌아가지 않습니다.
+OMP는 호출마다 token 수를 기록하며, 비용은 Session에 기록된 `usage.cost`를 사용합니다. `0`으로 기록된 경우는 가격을 모른다는 뜻이므로 호출 당시의 공식 가격으로 계산합니다. `/fork`와 `/clone`으로 새 Session에 복사된 기록은 중복으로 계산하지 않습니다.
 
 * * *
 
@@ -883,14 +883,14 @@ token-usage-insights update --check
 # 최신 버전으로 자동 업데이트 (--force, --target-version 지원)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.1
+token-usage-insights update --target-version v1.14.2
 ```
 
 환경 변수로 버전과 설치 경로를 제어할 수 있습니다(모두 선택 사항).
 
 | 변수 | 대상 플랫폼 | 설명 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.14.1`); 기본값은 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.14.2`); 기본값은 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh`에 전달할 설치 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh`에 전달할 실행 파일 링크 디렉터리 |
 
