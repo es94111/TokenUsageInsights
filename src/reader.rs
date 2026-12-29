@@ -113,11 +113,15 @@ mod tests {
         });
         assert_eq!(seen, Some(Ok((1, 1))));
         assert_eq!(reader.read(&Cancel::default(), count), Some(Ok(2)));
+        // Windows 不能刪除還開著的檔案。
+        drop((reader, writer));
         std::fs::remove_file(path).unwrap();
         assert!(Reader::open(Path::new("/nonexistent/x.db")).is_err());
     }
 
+    /// Windows 不允許刪除或換掉還開著的檔案，不會發生這種情況。
     #[test]
+    #[cfg(unix)]
     fn a_rebuilt_database_is_noticed() {
         let (path, other) = (database(), database());
         let reader = Reader::open(&path).unwrap();
@@ -152,6 +156,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         stopper.join().unwrap();
         assert_eq!(reader.read(&Cancel::default(), count), Some(Ok(1)));
+        drop(reader);
         std::fs::remove_file(path).unwrap();
     }
 }

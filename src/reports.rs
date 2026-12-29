@@ -313,6 +313,8 @@ mod tests {
             assert_eq!(!next.is_same(&last), is_new, "{change}");
             last = next;
         }
+        // Windows 不能刪除還開著的檔案。
+        drop((reader, writer));
         std::fs::remove_file(path).unwrap();
     }
 }
