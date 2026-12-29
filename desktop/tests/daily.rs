@@ -1185,12 +1185,12 @@ async fn exported_usage_can_be_imported_and_undone(cx: &mut TestAppContext) {
     let before = count(&database);
 
     // 按了取消就什麼都不做。
-    test.menu(1);
+    test.menu(2);
     test.until(|test| test.cx.did_prompt_for_new_path());
     test.cx.simulate_new_path_selection(|_| None);
     test.written();
     assert!(!file.exists());
-    test.menu(1);
+    test.menu(2);
     test.until(|test| test.cx.did_prompt_for_new_path());
     let chosen = file.clone();
     test.cx.simulate_new_path_selection(move |_| Some(chosen));
@@ -1213,7 +1213,7 @@ async fn exported_usage_can_be_imported_and_undone(cx: &mut TestAppContext) {
     }
     std::fs::write(&file, whole.to_string()).unwrap();
     let choose = |test: &mut Test, path: &std::path::Path| {
-        test.menu(2);
+        test.menu(3);
         let path = path.to_path_buf();
         test.cx
             .simulate_path_prompt_response(move |_| Some(vec![path]));
@@ -1254,7 +1254,7 @@ async fn exported_usage_can_be_imported_and_undone(cx: &mut TestAppContext) {
     assert_eq!(count(&database), (before.0 + 3, 3));
 
     // 第一次按只會要求確認。沒有新增資料的那一次不能撤銷。
-    test.menu(3);
+    test.menu(4);
     test.until(|test| test.label(("import-batch", 1usize)).is_some());
     assert_eq!(test.label(("import-undo", 0usize)), None);
     test.click(("import-undo", 1usize));
@@ -1279,7 +1279,7 @@ async fn exported_usage_can_be_imported_and_undone(cx: &mut TestAppContext) {
 async fn the_guide_lists_every_source_and_copies_commands(cx: &mut TestAppContext) {
     let database = Database::new("guide");
     let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
-    test.menu(5);
+    test.menu(6);
     test.until(|test| test.label(("source", 9usize)).is_some());
     assert_eq!(test.label(("source-guide", 8usize)), None);
     let list = test.label("sheet-title").unwrap();

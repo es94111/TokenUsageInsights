@@ -2,6 +2,7 @@
 
 mod cards;
 pub mod chat;
+mod cloud;
 mod daily;
 mod follow;
 mod guide;

@@ -76,6 +76,7 @@ impl Which {
 #[derive(Clone, Copy, PartialEq)]
 enum Item {
     Sync,
+    Cloud,
     Export,
     Import,
     History,
@@ -92,6 +93,7 @@ impl Item {
     fn look(self, dark: bool) -> (&'static str, f32, Key) {
         match self {
             Self::Sync => ("refresh", 16.3, k::HEADER_MENU_SYNC_DB),
+            Self::Cloud => ("cloud", 17.0, k::HEADER_MENU_CLOUD),
             Self::Export => ("export", 17.0, k::BTN_EXPORT_DAY_TITLE),
             Self::Import => ("import", 17.0, k::BTN_IMPORT_DAY_TITLE),
             Self::History => ("history", 17.0, k::BTN_IMPORT_HISTORY_TITLE),
@@ -146,7 +148,7 @@ impl Panel {
     }
 
     fn items(&self) -> Vec<Item> {
-        let mut items = vec![Item::Sync];
+        let mut items = vec![Item::Sync, Item::Cloud];
         if self.wanted.agent != agents::ALL {
             items.extend(self.can_export().then_some(Item::Export));
             items.extend([Item::Import, Item::History]);
@@ -276,6 +278,7 @@ impl Panel {
                     Some(Item::CopyLink) => self.copy_link(cx),
                     Some(Item::OpenLink) => self.paste_link(cx),
                     Some(Item::Sync) => self.collect_now(cx),
+                    Some(Item::Cloud) => self.open_cloud(window, cx),
                     Some(Item::Export) => self.export(window, cx),
                     Some(Item::Import) => self.choose_import(window, cx),
                     Some(Item::History) => self.open_history(window, cx),

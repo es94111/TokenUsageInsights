@@ -1,8 +1,8 @@
 //! 置中的對話框：標題列、關閉、焦點，以及可以選取的說明文字。
 //!
-//! 費用標準、匯入、匯入紀錄與設定教學共用這個外框，內容各自放在自己的檔案。
+//! 費用標準、匯入、匯入紀錄、設定教學與多台電腦同步共用這個外框，內容各自放在自己的檔案。
 
-use super::{Panel, guide, import, prices, scrollbar};
+use super::{Panel, cloud, guide, import, prices, scrollbar};
 use crate::{
     i18n::{k, t},
     text::{
@@ -50,6 +50,7 @@ pub(super) enum Kind {
     Import(import::Import),
     History(import::History),
     Guide(guide::Guide),
+    Cloud(cloud::Cloud),
 }
 
 pub(super) struct Sheet {
@@ -226,6 +227,7 @@ impl Panel {
             Kind::Import(import) => self.import_sheet(sheet, import, window, cx),
             Kind::History(history) => self.history_sheet(sheet, history, window, cx),
             Kind::Guide(guide) => self.guide_sheet(sheet, guide, window, cx),
+            Kind::Cloud(cloud) => self.cloud_sheet(sheet, cloud, window, cx),
         };
         let born = window.use_keyed_state("sheet-born", cx, |_, _| false);
         let shown = *born.read(cx);
@@ -351,7 +353,7 @@ impl Panel {
             .w(px(width.min(screen.width * 0.9)))
             .when_some(height, |frame, height| frame.h(px(height)))
             .max_h(px(match &sheet.kind {
-                Kind::Guide(_) => screen.height * 0.9,
+                Kind::Guide(_) | Kind::Cloud(_) => screen.height * 0.9,
                 _ => tallest(window),
             }))
             .rounded(px(10.0))
