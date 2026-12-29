@@ -99,9 +99,8 @@ impl Draft {
     }
 
     /// 測試通過後才呼叫。先存金鑰，成功了才寫設定，看板不會讀到缺少金鑰的設定。
-    pub fn save(self, folder: &Path, report: &Report) -> Result<(), String> {
-        let key =
-            SyncKey::from_code(&self.secrets.sync_key).map_err(|_| "同步金鑰不正確".to_string())?;
+    pub fn save(self, folder: &Path, report: &Report) -> Result<(), Cause> {
+        let key = SyncKey::from_code(&self.secrets.sync_key).map_err(|_| Cause::WrongKey)?;
         // 只改名稱或選項時，不可以順便恢復已經暫停的背景同步。
         let paused = config::load(folder).is_ok_and(|old| old.is_some_and(|old| old.paused));
         let region = match self.place.has_default_region() {
@@ -119,9 +118,9 @@ impl Draft {
             paused,
         };
         device::rename_in(folder, &self.name)?;
-        secrets::save(folder, &self.secrets).map_err(|problem| problem.to_string())?;
+        secrets::save(folder, &self.secrets).map_err(Cause::Keychain)?;
         config::save(folder, &config)?;
-        device::leave_shared_folder(folder)
+        Ok(device::leave_shared_folder(folder)?)
     }
 }
 
@@ -139,7 +138,7 @@ pub fn disconnect(folder: &Path) -> Result<(), Cause> {
 }
 
 /// 同步失敗的原因。背景同步用 `Display` 的說明，面板依種類選擇使用者的語言。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Cause {
     NotSetUp,
     /// 看板或另一個面板正在同步。
@@ -265,6 +264,11 @@ impl Session {
         })
     }
 
+    /// 設定還是開始時的那一份。中斷、暫停或改了位置之後，不可以再送出或讀取。
+    fn is_current(&self) -> bool {
+        config::load(&self.folder).is_ok_and(|now| now.as_ref() == Some(&self.config))
+    }
+
     fn space(&self) -> Space<'_, S3Store> {
         Space {
             store: &self.store,
@@ -298,6 +302,7 @@ impl Session {
             titles: self.config.titles,
             force,
             now: Utc::now().timestamp().max(0) as u64,
+            go_on: &|| self.is_current(),
         };
         let mut save = |state: &Published| {
             states.insert(place.clone(), state.clone());
@@ -315,6 +320,9 @@ impl Session {
 
     /// 讀取其他電腦的用量。
     pub fn pull(&self, conn: &mut Connection) -> Result<Vec<PullReport>, Cause> {
+        if !self.is_current() {
+            return Err(PublishError::Changed.into());
+        }
         let device = device::load_or_create_in(&self.folder)?;
         let mut seen = self.seen(conn)?;
         let mut save = |conn: &Connection, seen: &SeenMap| {
@@ -357,8 +365,16 @@ pub(crate) fn describe(report: &PullReport) -> Option<String> {
     })
 }
 
-/// 面板的「立即同步」：送出並讀取一次。回傳讀到幾台其他電腦。
-pub fn sync_now(database: &Path, force: Force) -> Result<usize, Failure> {
+/// 「立即同步」讀到幾台其他電腦。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Others {
+    pub read: usize,
+    /// 看得到、這次卻讀不到。看板下次會再試，但要讓人知道。
+    pub waiting: usize,
+}
+
+/// 面板的「立即同步」：送出並讀取一次。
+pub fn sync_now(database: &Path, force: Force) -> Result<Others, Failure> {
     let folder = database.parent().unwrap_or(Path::new("."));
     let config = config::load(folder)?.ok_or(Cause::NotSetUp)?;
     let mut turn = None;
@@ -382,11 +398,14 @@ pub fn sync_now(database: &Path, force: Force) -> Result<usize, Failure> {
         (Err(failure), _) => Err(failure),
         (_, Err(error)) => Err(error.into()),
         (Ok(_), Ok(reports)) => {
-            let is_here =
-                |report: &&PullReport| report.name.is_some() && report.status != Status::Vanished;
-            let others = reports.iter().filter(is_here);
-            let others = others.count();
-            // 還沒到齊的，看板下次會再讀。
+            let mut others = Others::default();
+            for report in &reports {
+                match report.status {
+                    Status::Updated | Status::Unchanged => others.read += 1,
+                    Status::Waiting(_) => others.waiting += 1,
+                    _ => {}
+                }
+            }
             let is_problem = |report: &PullReport| {
                 !matches!(report.status, Status::Waiting(_)) && describe(report).is_some()
             };
@@ -398,8 +417,8 @@ pub fn sync_now(database: &Path, force: Force) -> Result<usize, Failure> {
         }
     };
     let error = result.as_ref().err();
-    let error = error.map(|failure: &Failure| failure.cause.to_string());
-    crate::sync::auto::record(&conn, error);
+    let error = error.map(|failure: &Failure| failure.cause.clone());
+    crate::sync::auto::record(&conn, error.into_iter().collect());
     result
 }
 

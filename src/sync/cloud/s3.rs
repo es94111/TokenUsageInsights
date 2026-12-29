@@ -14,7 +14,7 @@ use url::Url;
 
 /// 也等於能容忍的時鐘誤差，因為過了這段時間伺服器就會拒絕。
 const SIGNATURE_LIFETIME: Duration = Duration::from_secs(15 * 60);
-/// 這麼久沒有任何進展，就當作斷線。
+/// 這麼久沒有回應就當作斷線。上傳時看不到進度，所以依大小再多等。
 const STALL: Duration = Duration::from_secs(30);
 /// 上傳至少要有這個速度（每秒位元組）。
 const SLOWEST: u64 = 20_000;
@@ -35,6 +35,8 @@ pub(crate) struct S3Store {
     pub backoff: Duration,
     /// 背景工作會重試，「測試連線」有人在等，只試一次。
     pub attempts: u32,
+    /// 多久沒有回應就放棄；測試會縮短。
+    pub stall: Duration,
     pub stop: Stop,
 }
 
@@ -70,6 +72,7 @@ impl S3Store {
             runtime,
             backoff: Duration::from_millis(500),
             attempts: 4,
+            stall: STALL,
             stop: Stop::default(),
         })
     }
@@ -94,25 +97,29 @@ impl S3Store {
                 .timeout(LONGEST)
                 .body(body.to_vec());
             // 上傳完才會有回應，所以依大小多等一些。
-            let patience = STALL + Duration::from_secs(body.len() as u64 / SLOWEST);
+            let patience = self.stall + Duration::from_secs(body.len() as u64 / SLOWEST);
             let work = async {
                 let response = in_time(patience, request.send()).await?;
-                read(response, max).await
+                read(response, max, self.stall).await
             };
             let result = self.runtime.block_on(async {
                 tokio::select! {
                     result = work => result,
-                    () = stopped(&self.stop) => Err((Error::new(Kind::Offline), None)),
+                    () = stopped(&self.stop) => Err((Error::new(Kind::Offline), Retry::Never)),
                 }
             });
-            let (error, wait) = match result {
+            let (error, retry) = match result {
                 Ok(done) => return Ok(done),
-                Err((error, wait)) => (error, wait),
+                Err((error, retry)) => (error, retry),
             };
             if attempt >= self.attempts || !error.is_temporary() || is_stopped(&self.stop) {
                 return Err(error);
             }
-            let wait = wait.unwrap_or_else(|| self.jitter(attempt));
+            let wait = match retry {
+                Retry::Never => return Err(error),
+                Retry::After(wait) => wait,
+                Retry::Soon => self.jitter(attempt),
+            };
             let _ = (self.runtime)
                 .block_on(async { tokio::time::timeout(wait, stopped(&self.stop)).await });
         }
@@ -140,7 +147,15 @@ async fn stopped(stop: &Stop) {
     }
 }
 
-type Failure = (Error, Option<Duration>);
+/// 暫時的問題什麼時候再試。
+enum Retry {
+    Soon,
+    After(Duration),
+    /// 已經等到逾時。馬上再試多半也一樣，留給下一輪。
+    Never,
+}
+
+type Failure = (Error, Retry);
 
 /// `reqwest::Error` 會印出含簽章的網址，所以只看它的種類。
 fn network(error: reqwest::Error) -> Failure {
@@ -151,7 +166,7 @@ fn network(error: reqwest::Error) -> Failure {
         source = inner.source();
     }
     let kind = if untrusted { Kind::Tls } else { Kind::Offline };
-    (Error::new(kind), None)
+    (Error::new(kind), Retry::Soon)
 }
 
 /// 只有憑證的問題才算。連線中途斷掉時，訊息裡也會有「TLS」，那種重試就好。
@@ -165,7 +180,7 @@ async fn in_time<T>(
 ) -> Result<T, Failure> {
     match tokio::time::timeout(limit, work).await {
         Ok(done) => done.map_err(network),
-        Err(_) => Err((Error::new(Kind::Offline), None)),
+        Err(_) => Err((Error::new(Kind::Offline), Retry::Never)),
     }
 }
 
@@ -175,11 +190,15 @@ impl From<Failure> for Error {
     }
 }
 
-async fn read(response: Response, max: u64) -> Result<(StatusCode, HeaderMap, Vec<u8>), Failure> {
+async fn read(
+    response: Response,
+    max: u64,
+    stall: Duration,
+) -> Result<(StatusCode, HeaderMap, Vec<u8>), Failure> {
     let status = response.status();
     let headers = response.headers().clone();
     let usable = status.is_success() || status == StatusCode::NOT_MODIFIED;
-    let body = capped(response, if usable { max } else { MAX_ERROR_BYTES }).await?;
+    let body = capped(response, if usable { max } else { MAX_ERROR_BYTES }, stall).await?;
     if usable {
         return Ok((status, headers, body));
     }
@@ -197,7 +216,9 @@ async fn read(response: Response, max: u64) -> Result<(StatusCode, HeaderMap, Ve
     let wait = headers
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok()?.parse().ok())
-        .map(|seconds: u64| Duration::from_secs(seconds.min(60)));
+        .map_or(Retry::Soon, |seconds: u64| {
+            Retry::After(Duration::from_secs(seconds.min(60)))
+        });
     let error = Error {
         kind,
         status: Some(status.as_u16()),
@@ -207,13 +228,13 @@ async fn read(response: Response, max: u64) -> Result<(StatusCode, HeaderMap, Ve
     Err((error, wait))
 }
 
-async fn capped(mut response: Response, max: u64) -> Result<Vec<u8>, Failure> {
-    let too_large = || (Error::new(Kind::TooLarge), None);
+async fn capped(mut response: Response, max: u64, stall: Duration) -> Result<Vec<u8>, Failure> {
+    let too_large = || (Error::new(Kind::TooLarge), Retry::Never);
     if response.content_length().is_some_and(|length| length > max) {
         return Err(too_large());
     }
     let mut body = Vec::new();
-    while let Some(chunk) = in_time(STALL, response.chunk()).await? {
+    while let Some(chunk) = in_time(stall, response.chunk()).await? {
         if (body.len() + chunk.len()) as u64 > max {
             return Err(too_large());
         }

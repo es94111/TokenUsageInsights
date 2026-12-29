@@ -28,10 +28,10 @@ use gpui_kit::{
 };
 use std::path::PathBuf;
 use token_usage_insights::sync::cloud::{
-    self, Force, KeyProblem, Lost, PublishError, PullReport, Report, Status, Step, SyncKey,
+    self, Force, KeyProblem, Lost, PublishError, PullReport, Report, Status, Step, SyncKey, Wait,
     place::{Invalid, Place},
     secrets::{Problem, Secrets},
-    session::{self, Cause, Current, Draft},
+    session::{self, Cause, Current, Draft, Others},
 };
 
 const WIDTH: f32 = 720.0;
@@ -141,7 +141,7 @@ enum Message {
     /// 這個位置的資料用的是另一把同步金鑰。
     OtherKey,
     /// 同步完成。
-    Synced { others: usize, paused: bool },
+    Synced { others: Others, paused: bool },
     /// 剛按下暫停或繼續。
     Paused(bool),
 }
@@ -313,7 +313,7 @@ impl Panel {
             _typed: typed,
         };
         self.open_sheet(Open::Cloud(Box::new(cloud)), window, cx);
-        self.read_cloud(window, cx);
+        self.read_cloud(false, window, cx);
     }
 
     fn cloud(&self) -> Option<&Cloud> {
@@ -347,13 +347,17 @@ impl Panel {
     }
 
     /// 讀取目前的設定。鑰匙圈可能要等使用者解鎖，所以不在畫面的執行緒上做。
-    fn read_cloud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    ///
+    /// `keep` 時留著使用者改過、還沒儲存的欄位。
+    fn read_cloud(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.sync_folder();
         let job = work(move || session::current(&folder));
         let task = cx.spawn_in(window, async move |this, cx| {
             let current = job.await;
-            this.update_in(cx, |this, window, cx| this.show_cloud(current, window, cx))
-                .ok();
+            this.update_in(cx, |this, window, cx| {
+                this.show_cloud(current, keep, window, cx)
+            })
+            .ok();
         });
         if let Some(cloud) = self.cloud_mut() {
             cloud._reading = Some(task);
@@ -363,6 +367,7 @@ impl Panel {
     fn show_cloud(
         &mut self,
         current: Result<Current, String>,
+        keep: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -370,6 +375,11 @@ impl Panel {
             return;
         };
         cloud.loaded = true;
+        let mut edited = Field::ALL.map(|_| false);
+        for (field, before) in Field::ALL.into_iter().zip(&cloud.before) {
+            edited[field as usize] = keep && cloud.text(field, cx) != *before;
+        }
+        let chosen = cloud.saved.as_ref().map(|saved| saved.titles) != Some(cloud.titles);
         match current {
             Ok(current) => {
                 let mut texts = Field::ALL.map(|_| String::new());
@@ -379,7 +389,9 @@ impl Panel {
                     texts[Field::Bucket as usize] = config.bucket.clone();
                     texts[Field::Region as usize] = config.region.clone();
                     texts[Field::Prefix as usize] = config.prefix.clone();
-                    cloud.titles = config.titles;
+                    if !(keep && chosen) {
+                        cloud.titles = config.titles;
+                    }
                 }
                 (cloud.kept, cloud.locked) = match current.secrets {
                     Ok(None) if current.config.is_some() => (None, Some(Cause::WrongKey)),
@@ -393,9 +405,14 @@ impl Panel {
                 cloud.saved = current.config;
                 cloud.shared_folder = current.shared_folder;
                 cloud.before = texts.to_vec();
-                // 祕密不帶回畫面；剛輸入的也在這裡清掉。
-                (cloud.fresh, cloud.shown) = (false, false);
+                // 祕密不帶回畫面；儲存之後，剛輸入的也在這裡清掉。
+                if !edited[Field::SyncKey as usize] {
+                    (cloud.fresh, cloud.shown) = (false, false);
+                }
                 for (field, input) in Field::ALL.into_iter().zip(cloud.fields.clone()) {
+                    if edited[field as usize] {
+                        continue;
+                    }
                     let text = std::mem::take(&mut texts[field as usize]);
                     input.update(cx, |input, cx| {
                         input.set_value(text, window, cx);
@@ -501,6 +518,7 @@ impl Panel {
             Err((field, reason)) => {
                 let input = cloud.field(field).clone();
                 input.update(cx, |input, cx| input.focus(window, cx));
+                ui::show_focus(window);
                 self.tell_cloud(Message::Wrong(field, reason), cx);
                 return;
             }
@@ -518,17 +536,17 @@ impl Panel {
             // 默默建立第二份會讓兩台電腦永遠看不到彼此。
             let other = !same && !report.key_ids.is_empty();
             let passed = report.failed.is_none() && !other;
-            if save && passed {
-                draft.save(&folder, &report)?;
-            }
-            Ok((report, same, other))
+            Ok(match save && passed {
+                true => (draft.save(&folder, &report)).map(|()| (report, same, other)),
+                false => Ok((report, same, other)),
+            })
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
             this.update_in(cx, |this, window, cx| {
                 this.end_cloud(cx);
-                let message = match result {
-                    Err(error) => Message::Broken(error.into()),
+                let message = match result.unwrap_or_else(|error| Err(error.into())) {
+                    Err(cause) => Message::Broken(cause),
                     Ok((
                         Report {
                             failed: Some((step, error)),
@@ -540,7 +558,7 @@ impl Panel {
                     Ok((_, same, _)) if !save => Message::Passed(same),
                     Ok(_) => {
                         // 設定已經儲存；不管畫面還在不在，都要同步一次。
-                        this.read_cloud(window, cx);
+                        this.read_cloud(false, window, cx);
                         this.sync_cloud(Force::default(), window, cx);
                         return;
                     }
@@ -576,7 +594,7 @@ impl Panel {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = job.await;
-            this.update_in(cx, |this, _, cx| {
+            this.update_in(cx, |this, window, cx| {
                 this.end_cloud(cx);
                 let (message, force) = match result {
                     Ok((Ok(others), paused)) => (Message::Synced { others, paused }, None),
@@ -584,8 +602,15 @@ impl Panel {
                     Err(error) => (Message::Broken(error.into()), None),
                 };
                 this.tell_cloud(message, cx);
+                let mut unlocked = false;
                 if let Some(cloud) = this.cloud_mut() {
+                    let worked = matches!(cloud.message, Some(Message::Synced { .. }));
+                    unlocked = worked && cloud.locked.is_some();
                     cloud.force = force;
+                }
+                if unlocked {
+                    // 剛才讀不到的金鑰現在讀得到了。
+                    this.read_cloud(true, window, cx);
                 }
                 // 失敗時也可能已經讀到一部分電腦。
                 this.fetch(cx);
@@ -606,11 +631,15 @@ impl Panel {
             return;
         };
         let paused = !saved.paused;
-        let message = match session::set_paused(&folder, paused) {
-            Ok(()) => {
-                saved.paused = paused;
-                Message::Paused(paused)
-            }
+        let result = session::set_paused(&folder, paused);
+        if result.is_ok() {
+            saved.paused = paused;
+        }
+        if let Some(cloud) = self.cloud_mut() {
+            cloud.forget_result();
+        }
+        let message = match result {
+            Ok(()) => Message::Paused(paused),
             Err(error) => Message::Broken(error.into()),
         };
         self.tell_cloud(message, cx);
@@ -720,7 +749,7 @@ impl Panel {
         let locked = cloud.locked.clone().map(|cause| {
             let again = t(k::CLOUD_AGAIN, cx);
             let again = small_button("cloud-again", again, self.is_free(cloud), window, cx)
-                .on_click(cx.listener(|this, _, window, cx| this.read_cloud(window, cx)));
+                .on_click(cx.listener(|this, _, window, cx| this.read_cloud(true, window, cx)));
             let cause = Message::Broken(cause);
             ui::column()
                 .items_start()
@@ -970,16 +999,25 @@ fn describe(message: &Message, cx: &App) -> (String, Option<bool>) {
         Message::Passed(false) => (text(k::CLOUD_PASSED), Some(true)),
         Message::OtherKey => (text(k::CLOUD_OTHER_KEY), Some(false)),
         Message::Synced { others, paused } => {
-            let done = match others {
-                0 => text(k::CLOUD_SYNCED_ALONE),
-                _ => m::cloud_synced(language, others),
+            let done = match (others.read, others.waiting) {
+                (0, 0) => text(k::CLOUD_SYNCED_ALONE),
+                (0, _) => text(k::CLOUD_SENT),
+                (read, _) => m::cloud_synced(language, read),
             };
+            let missing = (others.waiting > 0).then(|| m::cloud_waiting(language, others.waiting));
             let next = match paused {
                 true => k::CLOUD_STILL_PAUSED,
                 false => k::CLOUD_GOES_ON,
             };
             let next = text(next);
-            (format!("{done}{}{next}", space(language)), Some(true))
+            let all: Vec<_> = [Some(done), missing, Some(next)]
+                .into_iter()
+                .flatten()
+                .collect();
+            (
+                all.join(space(language)),
+                (others.waiting == 0).then_some(true),
+            )
         }
         Message::Paused(true) => (text(k::CLOUD_PAUSED), Some(true)),
         Message::Paused(false) => (text(k::CLOUD_GOES_ON), Some(true)),
@@ -1013,8 +1051,18 @@ fn few_months(months: &[Lost]) -> String {
     text.join(", ")
 }
 
+/// 自動同步的失敗說明，給側欄用。看不懂種類時，照後端的文字顯示。
+pub(super) fn why_failed(error: &str, causes: &[Cause], cx: &App) -> String {
+    let language = i18n::lang(cx);
+    if causes.is_empty() {
+        return visible(&ui::one_line(super::reason(error, language)));
+    }
+    let causes: Vec<_> = causes.iter().map(|cause| why(cause, cx)).collect();
+    causes.join(space(language))
+}
+
 /// 同步失敗的原因，用使用者的語言說明。
-fn why(cause: &Cause, cx: &App) -> String {
+pub(super) fn why(cause: &Cause, cx: &App) -> String {
     let language = i18n::lang(cx);
     let key = match cause {
         Cause::NotSetUp => k::CLOUD_NOT_SET_UP,
@@ -1029,6 +1077,7 @@ fn why(cause: &Cause, cx: &App) -> String {
         Cause::Refused(PublishError::Stale) => k::CLOUD_STALE,
         Cause::Refused(PublishError::Unreadable) => k::CLOUD_UNREADABLE,
         Cause::Refused(PublishError::NewerFormat) => k::CLOUD_NEWER,
+        Cause::Refused(PublishError::Changed) => k::CLOUD_CHANGED,
         Cause::Refused(PublishError::Shrunk(months)) => {
             return m::cloud_shrunk(language, few_months(months));
         }
@@ -1052,7 +1101,15 @@ fn about(peer: &PullReport, cx: &App) -> Option<String> {
         Status::Tampered => m::cloud_peer_changed(language, name),
         Status::RolledBack => m::cloud_peer_older(language, name),
         Status::Forked => m::cloud_peer_twice(language, name),
-        Status::Updated | Status::Unchanged | Status::Waiting(_) | Status::Vanished => return None,
+        Status::Waiting(wait) => {
+            let why = match wait {
+                Wait::NotArrived => k::CLOUD_WAIT_FILES,
+                Wait::Denied => k::CLOUD_WAIT_DENIED,
+                Wait::Unreachable => k::CLOUD_WAIT_OFFLINE,
+            };
+            m::cloud_peer_waiting(language, name, t(why, cx))
+        }
+        Status::Updated | Status::Unchanged | Status::Vanished => return None,
     })
 }
 

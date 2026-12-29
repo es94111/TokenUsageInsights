@@ -98,14 +98,14 @@ pub struct Force {
 }
 
 /// 筆數明顯變少的月份。
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Lost {
     pub month: String,
     pub before: usize,
     pub after: usize,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum PublishError {
     Store(Error),
     Local(String),
@@ -118,6 +118,8 @@ pub enum PublishError {
     /// 目錄是較新的程式寫的。
     NewerFormat,
     Shrunk(Vec<Lost>),
+    /// 送到一半時，使用者中斷、暫停或改了設定。
+    Changed,
 }
 
 impl PublishError {
@@ -132,7 +134,7 @@ impl PublishError {
                 shrink: true,
                 ..given
             }),
-            Self::Store(_) | Self::Local(_) | Self::NewerFormat => None,
+            Self::Store(_) | Self::Local(_) | Self::NewerFormat | Self::Changed => None,
         }
     }
 }
@@ -148,6 +150,7 @@ impl std::fmt::Display for PublishError {
             ),
             Self::Stale => f.write_str("S3 上這台電腦的資料比上次送出的舊"),
             Self::Unreadable => f.write_str("S3 上這台電腦的資料已經損壞"),
+            Self::Changed => f.write_str("同步設定已經改變，先停止這一次"),
             Self::NewerFormat => f.write_str("這台電腦上次是用較新的版本送出，請先更新程式"),
             Self::Shrunk(months) => {
                 let months: Vec<_> = (months.iter())
@@ -168,12 +171,31 @@ impl From<Error> for PublishError {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// 為什麼還沒讀到。
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum Wait {
+    /// 目錄提到的檔案還不在。
+    NotArrived,
+    Denied,
+    Unreachable,
+}
+
+impl std::fmt::Display for Wait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotArrived => "檔案還沒到",
+            Self::Denied => "沒有權限讀取",
+            Self::Unreachable => "暫時讀不到",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Status {
     Updated,
     Unchanged,
     /// 還沒到齊，保留上次的資料。
-    Waiting(&'static str),
+    Waiting(Wait),
     NeedsUpdate,
     /// 內容被改過，或放在別的名稱底下。
     Tampered,
@@ -185,7 +207,7 @@ pub enum Status {
     Vanished,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PullReport {
     /// 裝置標籤。
     pub tag: String,
@@ -223,6 +245,8 @@ pub(crate) struct Options<'a> {
     pub force: Force,
     /// 現在的 Unix 秒。
     pub now: u64,
+    /// 每次上傳前再問一次；使用者中斷連線後不可以繼續送。
+    pub go_on: &'a dyn Fn() -> bool,
 }
 
 pub(crate) struct Space<'a, S: Store + ?Sized> {
@@ -306,6 +330,7 @@ impl<S: Store + ?Sized> Space<'_, S> {
                 current => current?,
             },
         };
+        let mut ours = false;
         let (previous, when) = match current {
             Got::Body(body, etag) => {
                 let previous = match self.open_manifest(&key, &body) {
@@ -315,7 +340,7 @@ impl<S: Store + ?Sized> Space<'_, S> {
                     Err(ManifestError::Invalid) => return Err(PublishError::Unreadable),
                 };
                 if let Some(manifest) = &previous {
-                    let ours = manifest.nonce == state.nonce
+                    ours = manifest.nonce == state.nonce
                         || Some(&manifest.nonce) == state.pending.as_ref();
                     if !ours && !options.force.replace {
                         return Err(if manifest.seq < state.seq {
@@ -355,12 +380,15 @@ impl<S: Store + ?Sized> Space<'_, S> {
             .find(|entry| entry.sha256 == sha256 && stored.get(&entry.object) == Some(&entry.bytes))
             .cloned()
         };
-        let rows_before = match before {
-            Some(before) => (before.iter())
-                .map(|(part, entry)| (part.clone(), entry.rows))
-                .collect(),
-            None => state.rows.clone(),
-        };
+        let rows = before.into_iter().flatten();
+        let mut rows_before = by_month(rows.map(|(part, entry)| (part, entry.rows)));
+        if !ours {
+            // S3 上的目錄不見、比較舊或不是自己寫的，要和上次送出的一起比。
+            for (month, rows) in by_month(state.rows.iter().map(|(part, rows)| (part, *rows))) {
+                let before = rows_before.entry(month).or_default();
+                *before = rows.max(*before);
+            }
+        }
         let (mut entries, waiting) = prepare(conn, device, &rows_before, options, &reuse)?;
         let allowed = |when: When| match self.conditional_writes {
             true => when,
@@ -368,6 +396,9 @@ impl<S: Store + ?Sized> Space<'_, S> {
         };
         // 先上傳資料。目錄還沒提到它們之前，沒有人會讀。
         for part in waiting {
+            if !(options.go_on)() {
+                return Err(PublishError::Changed);
+            }
             let object = random_name();
             let object_key = self.part_key(&tag, &object);
             let sealed = self.keys.seal(Type::Part, &object_key, &part.zipped);
@@ -390,6 +421,9 @@ impl<S: Store + ?Sized> Space<'_, S> {
             entries.insert(part.part, entry);
         }
 
+        if !(options.go_on)() {
+            return Err(PublishError::Changed);
+        }
         let known = peers.values().filter_map(|seen| seen.peers.get(&tag));
         let last = (known.copied().max().unwrap_or(0))
             .max(previous.as_ref().map_or(0, |manifest| manifest.seq))
@@ -462,22 +496,32 @@ impl<S: Store + ?Sized> Space<'_, S> {
         let folder = self.manifest_key("");
         let mut found = BTreeMap::new();
         let mut failed = None;
+        // 連續兩台都連不到就是網路的問題，不必每台都等到逾時。
+        let mut offline = 0;
         for meta in self.store.list(&folder)? {
             let Some(tag) =
                 (meta.key.strip_prefix(&folder)).filter(|tag| *tag != own && is_tag(tag))
             else {
                 continue;
             };
-            let status = match self.pull_device(conn, tag, &meta.tag, seen) {
+            let result = match offline {
+                0 | 1 => self.pull_device(conn, tag, &meta.tag, seen),
+                _ => Err(Error::new(Kind::Offline).into()),
+            };
+            match &result {
+                Err(PullError::Store(error)) if error.kind == Kind::Offline => offline += 1,
+                _ => offline = 0,
+            }
+            let status = match result {
                 Ok(status) => status,
                 Err(PullError::Store(error)) => match error.kind {
-                    Kind::Denied => Status::Waiting("沒有權限讀取"),
+                    Kind::Denied => Status::Waiting(Wait::Denied),
                     Kind::TooLarge => Status::Tampered,
                     _ if error.is_temporary() => {
                         failed.get_or_insert(error);
-                        Status::Waiting("暫時讀不到")
+                        Status::Waiting(Wait::Unreachable)
                     }
-                    _ => Status::Waiting("檔案還沒到"),
+                    _ => Status::Waiting(Wait::NotArrived),
                 },
                 Err(error) => return Err(error),
             };
@@ -572,7 +616,7 @@ impl<S: Store + ?Sized> Space<'_, S> {
             seen.insert(tag.into(), now);
             return Ok(Status::Updated);
         }
-        Ok(Status::Waiting("檔案還沒到"))
+        Ok(Status::Waiting(Wait::NotArrived))
     }
 
     /// 下載有變的資料。會取代舊資料時全部放進同一筆交易，報表才不會少算或重複；只有新增時
@@ -627,9 +671,9 @@ impl<S: Store + ?Sized> Space<'_, S> {
             let key = self.part_key(tag, &entry.object);
             let body = match self.store.get(&key, entry.bytes, None) {
                 Ok(Got::Body(body, _)) => body,
-                Ok(_) => return Ok(Status::Waiting("檔案還沒到")),
+                Ok(_) => return Ok(Status::Waiting(Wait::NotArrived)),
                 Err(error) if error.kind == Kind::Denied => {
-                    return Ok(Status::Waiting("沒有權限讀取"));
+                    return Ok(Status::Waiting(Wait::Denied));
                 }
                 Err(error) if error.kind == Kind::TooLarge => return Ok(Status::Tampered),
                 Err(error) => return Err(error.into()),
@@ -696,8 +740,8 @@ fn prepare(
         .map_err(|error| PublishError::Local(format!("讀取本機使用量失敗: {error}")))?;
     let counts = snapshot::part_counts(&conn, options.recent).map_err(PublishError::Local)?;
     if !options.force.shrink {
-        let rows = |(part, rows): (&'_ String, &usize)| (part.clone(), *rows);
-        check_shrink(before.iter().map(rows), counts.iter().map(rows))?;
+        let now = by_month(counts.iter().map(|(part, rows)| (part, *rows)));
+        check_shrink(before, &now)?;
     }
     let (mut entries, mut waiting) = (Entries::new(), Vec::new());
     for part in counts.keys() {
@@ -721,28 +765,28 @@ fn prepare(
     Ok((entries, waiting))
 }
 
-/// 逐月比較：每天一份的月份之後會合併成一份，不能用名稱直接比。
-fn check_shrink(
-    before: impl Iterator<Item = (String, usize)>,
-    after: impl Iterator<Item = (String, usize)>,
-) -> Result<(), PublishError> {
-    fn by_month(parts: impl Iterator<Item = (String, usize)>) -> BTreeMap<String, usize> {
-        let mut months = BTreeMap::new();
-        for (mut part, rows) in parts {
-            part.truncate(7);
-            *months.entry(part).or_default() += rows;
-        }
-        months
+/// 每天一份的月份之後會合併成一份，不能用名稱直接比，所以先加總成每月的筆數。
+fn by_month<'a>(parts: impl Iterator<Item = (&'a String, usize)>) -> BTreeMap<String, usize> {
+    let mut months = BTreeMap::new();
+    for (part, rows) in parts {
+        let month = part.get(..7).unwrap_or(part).to_string();
+        *months.entry(month).or_default() += rows;
     }
-    let (before, after) = (by_month(before), by_month(after));
+    months
+}
+
+fn check_shrink(
+    before: &BTreeMap<String, usize>,
+    after: &BTreeMap<String, usize>,
+) -> Result<(), PublishError> {
     let mut lost = 0;
     let mut months = Vec::new();
-    for (month, before) in before {
-        let after = after.get(&month).copied().unwrap_or(0);
+    for (month, &before) in before {
+        let after = after.get(month).copied().unwrap_or(0);
         if after * 2 < before {
             lost += before - after;
             months.push(Lost {
-                month,
+                month: month.clone(),
                 before,
                 after,
             });

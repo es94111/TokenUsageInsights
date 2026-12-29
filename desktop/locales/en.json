@@ -756,5 +756,12 @@
   "cloud_peer_changed": "The data from \"{name}\" on S3 was changed or damaged. The last good data is kept.",
   "cloud_peer_older": "The data from \"{name}\" on S3 went back to an older version. The newer data is kept.",
   "cloud_peer_twice": "Two programs are uploading as \"{name}\".",
-  "cloud_again": "Retry"
+  "cloud_again": "Retry",
+  "cloud_sent": "This computer's usage was uploaded.",
+  "cloud_waiting": "Other computers that could not be read this time: {count}.",
+  "cloud_changed": "The sync settings just changed; try again",
+  "cloud_peer_waiting": "The data from \"{name}\" still cannot be read ({reason}).",
+  "cloud_wait_files": "files have not arrived",
+  "cloud_wait_denied": "not allowed",
+  "cloud_wait_offline": "cannot be reached"
 }

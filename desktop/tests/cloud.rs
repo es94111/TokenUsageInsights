@@ -314,6 +314,16 @@ async fn unsaved_changes_are_neither_lost_nor_skipped(cx: &mut TestAppContext) {
     test.fill("cloud-bucket", "other-bucket");
     test.click("cloud-pause");
     assert_eq!(test.value("cloud-bucket"), "other-bucket");
+    // 「重試」只重讀金鑰，不可以洗掉剛輸入的內容。
+    test.fill("cloud-access", "AKTYPED");
+    test.click("cloud-again");
+    for _ in 0..100 {
+        test.cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(test.value("cloud-bucket"), "other-bucket");
+    assert_eq!(test.value("cloud-access"), "AKTYPED");
+    test.fill("cloud-access", " ");
     assert_eq!(test.label("cloud-pause").unwrap(), "Resume");
     let now = config::load(&folder.0).unwrap().unwrap();
     assert!(now.paused && now.bucket == "token-usage");
@@ -323,4 +333,34 @@ async fn unsaved_changes_are_neither_lost_nor_skipped(cx: &mut TestAppContext) {
     test.click("cloud-sync");
     assert!(!test.is_writing());
     assert_eq!(test.message(), "Access key ID: Please fill this in");
+}
+
+/// 看板在背景同步失敗時，側欄用使用者的語言說明；看不懂的種類照原文顯示。
+#[gpui_kit::test]
+async fn the_sidebar_explains_failures_in_the_users_language(cx: &mut TestAppContext) {
+    let folder = Folder::new("sidebar");
+    let saved = config::Config {
+        endpoint: "http://127.0.0.1:9".into(),
+        region: String::new(),
+        bucket: "token-usage".into(),
+        prefix: String::new(),
+        key_id: "0123456789abcdef".into(),
+        titles: true,
+        conditional_writes: true,
+        paused: false,
+    };
+    config::save(&folder.0, &saved).unwrap();
+    let conn = Connection::open(folder.0.join("usage.db")).unwrap();
+    let status =
+        r#"{"last_success":null,"error":"鑰匙圈鎖住","causes":[{"Keychain":"NeedsPerson"}]}"#;
+    conn.execute(
+        "INSERT OR REPLACE INTO system_metadata VALUES ('auto_sync_status', ?1, '')",
+        [status],
+    )
+    .unwrap();
+    drop(conn);
+    let mut test = Test::new(&folder, cx).await;
+    test.press("escape");
+    let text = test.label("sync-status").unwrap();
+    assert!(text.contains("Unlock the login keychain"), "{text}");
 }

@@ -756,5 +756,12 @@
   "cloud_peer_changed": "S3 上の「{name}」のデータが変更されたか壊れています。前回のデータを使います。",
   "cloud_peer_older": "S3 上の「{name}」のデータが古い版に戻っています。前回のデータを使います。",
   "cloud_peer_twice": "2 つのプログラムが「{name}」として送信しています。",
-  "cloud_again": "再試行"
+  "cloud_again": "再試行",
+  "cloud_sent": "このコンピューターの使用量を送信しました。",
+  "cloud_waiting": "今回読み込めなかった他のコンピューター：{count} 台。",
+  "cloud_changed": "同期の設定が変わりました。もう一度お試しください",
+  "cloud_peer_waiting": "「{name}」のデータを読み込めない状態が続いています（{reason}）。",
+  "cloud_wait_files": "ファイルがまだ届いていません",
+  "cloud_wait_denied": "権限がありません",
+  "cloud_wait_offline": "接続できません"
 }

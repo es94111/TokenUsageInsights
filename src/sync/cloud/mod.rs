@@ -19,9 +19,10 @@ pub mod session;
 mod tests;
 
 pub use check::{Report, Step};
-pub use engine::{Force, Lost, PublishError, PullReport, Status};
+pub use engine::{Force, Lost, PublishError, PullReport, Status, Wait};
 pub use seal::{KeyProblem, SyncKey};
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// 物件的版本：S3 的 ETag。
@@ -50,7 +51,7 @@ pub(crate) enum When {
 }
 
 /// 請求失敗的原因。畫面依它選擇說明文字。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Kind {
     Offline,
     Tls,
@@ -71,7 +72,7 @@ pub enum Kind {
 }
 
 /// 只放種類與代碼。S3 的錯誤內容會重複存取金鑰與待簽字串，網址裡有簽章，都不可以留下。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Error {
     pub kind: Kind,
     pub status: Option<u16>,

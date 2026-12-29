@@ -756,5 +756,12 @@
   "cloud_peer_changed": "「{name}」在 S3 上的資料被改過或損壞，先沿用上次的資料。",
   "cloud_peer_older": "「{name}」在 S3 上的資料變回舊版本，先沿用上次的資料。",
   "cloud_peer_twice": "有兩個程式用「{name}」的身分送出資料。",
-  "cloud_again": "重試"
+  "cloud_again": "重試",
+  "cloud_sent": "這台電腦的用量已經送出。",
+  "cloud_waiting": "有 {count} 台其他電腦暫時讀不到。",
+  "cloud_changed": "同步設定剛剛改變了，請再試一次",
+  "cloud_peer_waiting": "一直讀不到「{name}」的資料（{reason}）。",
+  "cloud_wait_files": "檔案還沒到",
+  "cloud_wait_denied": "沒有權限",
+  "cloud_wait_offline": "連不上"
 }

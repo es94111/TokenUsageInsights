@@ -489,7 +489,7 @@ impl Panel {
         let language = i18n::lang(cx);
         let (text, tint) = match (&status.error, &status.last_success) {
             (Some(error), _) => {
-                let error = ui::one_line(super::reason(error, language));
+                let error = super::cloud::why_failed(error, &status.causes, cx);
                 (m::device_sync_failed(language, error), colors.red)
             }
             (None, Some(time)) => {

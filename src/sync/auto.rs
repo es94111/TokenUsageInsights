@@ -5,16 +5,16 @@
 
 use super::cloud::{
     config::{self, Config},
-    engine::{Force, Status},
+    engine::{Force, PublishError, PullReport, Status},
     s3::Stop,
     secrets,
-    session::{describe, with_turn, Session},
+    session::{describe, with_turn, Cause, Session},
 };
 use super::device::{self, LocalDevice};
 use super::folder::{self, PullStatus};
 use crate::db;
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Mutex, PoisonError};
@@ -40,11 +40,30 @@ pub struct AutoSyncStatus {
     /// 最近一次送出與讀取都正常的時間。
     pub last_success: Option<String>,
     pub error: Option<String>,
+    /// 失敗的種類，面板用來選擇使用者的語言。
+    #[serde(
+        default,
+        deserialize_with = "known_causes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub causes: Vec<Cause>,
+}
+
+/// 看板可能比面板新，看不懂的種類就只用 `error` 的文字。
+fn known_causes<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<Cause>, D::Error> {
+    let value = serde_json::Value::deserialize(from)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
+fn summary(causes: &[Cause]) -> Option<String> {
+    let texts: Vec<_> = causes.iter().map(Cause::to_string).collect();
+    (!texts.is_empty()).then(|| texts.join("；"))
 }
 
 static STATUS: Mutex<AutoSyncStatus> = Mutex::new(AutoSyncStatus {
     last_success: None,
     error: None,
+    causes: Vec::new(),
 });
 
 fn update_status(change: impl FnOnce(&mut AutoSyncStatus)) -> AutoSyncStatus {
@@ -85,17 +104,16 @@ fn target(folder: &Path) -> Result<Option<Target>, String> {
 
 /// 設定檔放在資料庫旁邊。資料庫本身是捷徑時，SQLite 給的是解開後的路徑，設定不在那裡。
 fn settings_folder(conn: &Connection) -> PathBuf {
-    let own = db::get_insights_dir();
-    let Some(path) = conn.path().filter(|path| !path.is_empty()).map(Path::new) else {
-        return own;
-    };
-    let linked = path
-        .file_name()
-        .is_some_and(|name| (own.join(name).canonicalize()).is_ok_and(|real| real == path));
-    match path.parent() {
-        Some(folder) if !linked => folder.into(),
-        _ => own,
+    match conn.path().filter(|path| !path.is_empty()) {
+        Some(path) => folder_beside(Path::new(path), &db::database_path()),
+        None => db::get_insights_dir(),
     }
+}
+
+fn folder_beside(opened: &Path, own: &Path) -> PathBuf {
+    let same = matches!((opened.canonicalize(), own.canonicalize()), (Ok(a), Ok(b)) if a == b);
+    let path = if same { own } else { opened };
+    path.parent().unwrap_or(Path::new(".")).into()
 }
 
 /// 沒有開啟自動同步時回傳 `None`；開啟了但還沒有結果時，兩個欄位都是空的。
@@ -121,26 +139,28 @@ fn status_of(folder: &Path, read: impl FnOnce() -> AutoSyncStatus) -> Option<Aut
         Err(error) => Some(AutoSyncStatus {
             last_success: None,
             error: Some(error),
+            causes: Vec::new(),
         }),
     }
 }
 
 /// 面板同步完也記下結果。
-pub(crate) fn record(conn: &Connection, error: Option<String>) {
+pub(crate) fn record(conn: &Connection, causes: Vec<Cause>) {
     let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
     let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
     let mut status: AutoSyncStatus = saved.unwrap_or_default();
-    status.finish(error);
+    status.finish(causes);
     save_status(conn, &status);
 }
 
 impl AutoSyncStatus {
-    fn finish(&mut self, error: Option<String>) {
-        if error.is_none() {
+    fn finish(&mut self, causes: Vec<Cause>) {
+        if causes.is_empty() {
             let now = chrono::Utc::now();
             self.last_success = Some(now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
         }
-        self.error = error;
+        self.error = summary(&causes);
+        self.causes = causes;
     }
 }
 
@@ -205,23 +225,27 @@ fn run(stopped: &mpsc::Receiver<()>, quit: &Stop) {
             continue;
         };
         let conn = db::get_db_conn();
-        let (conn, error) = match conn {
+        let (conn, causes) = match conn {
             Ok(mut conn) => match worker.run(&mut conn, &target, now) {
                 Round::Busy => continue,
                 // 因為關閉而中斷的，不算失敗。
                 Round::Done(_) if quit.load(std::sync::atomic::Ordering::Relaxed) => return,
-                Round::Done(error) => (Some(conn), error),
+                // 中途改了設定，下一次用新的設定重新開始。
+                Round::Done(causes) if causes.contains(&PublishError::Changed.into()) => continue,
+                Round::Done(causes) => (Some(conn), causes),
             },
-            Err(error) => (None, Some(error)),
+            Err(error) => (None, vec![error.into()]),
         };
         let status = update_status(|status| {
-            if let Some(error) = error
+            let before = status.error.take();
+            status.finish(causes);
+            if let Some(error) = status
+                .error
                 .as_ref()
-                .filter(|error| status.error.as_ref() != Some(*error))
+                .filter(|now| before.as_ref() != Some(now))
             {
                 eprintln!("⚠️ 自動同步失敗: {error}");
             }
-            status.finish(error);
         });
         if let Some(conn) = &conn {
             save_status(conn, &status);
@@ -250,7 +274,7 @@ impl Target {
 #[derive(Debug, PartialEq)]
 enum Round {
     /// 目前仍未解決的問題。
-    Done(Option<String>),
+    Done(Vec<Cause>),
     /// 面板正在同步，下次再試。
     Busy,
 }
@@ -260,8 +284,8 @@ struct Worker {
     id: String,
     next_publish: Instant,
     next_pull: Instant,
-    publish_error: Option<String>,
-    pull_error: Option<String>,
+    publish_error: Option<Cause>,
+    pull_error: Option<Cause>,
     /// 各台電腦連續幾次還沒到齊。
     waiting: BTreeMap<String, u32>,
     quit: Stop,
@@ -289,7 +313,10 @@ impl Worker {
         match target {
             Target::Folder(device, folder) => {
                 self.work(now, PUBLISH_EVERY, |worker, job| match job {
-                    Job::Publish => folder::publish(conn, folder, device, false).map(|_| ()),
+                    Job::Publish => {
+                        folder::publish(conn, folder, device, false)?;
+                        Ok(())
+                    }
                     Job::Pull => worker.pull_folder(conn, folder, &device.id),
                 });
             }
@@ -299,33 +326,33 @@ impl Worker {
                     match Session::open(folder, config.clone(), &self.quit) {
                         Ok(session) => self.work(now, every, |worker, job| match job {
                             Job::Publish => (session.publish(conn, Force::default()).map(|_| ()))
-                                .map_err(|failure| failure.cause.to_string()),
+                                .map_err(|failure| failure.cause),
                             Job::Pull => worker.pull_cloud(conn, &session),
                         }),
-                        Err(error) => self.work(now, every, |_, _| Err(error.to_string())),
+                        Err(error) => self.work(now, every, |_, _| Err(error.clone())),
                     }
                 });
                 match done {
                     Ok(Some(())) => {}
                     Ok(None) => return Round::Busy,
-                    Err(error) => return Round::Done(Some(error)),
+                    Err(error) => return Round::Done(vec![error.into()]),
                 }
             }
         }
-        let mut problems: Vec<&str> = [&self.publish_error, &self.pull_error]
+        let mut causes: Vec<Cause> = [&self.publish_error, &self.pull_error]
             .into_iter()
             .flatten()
-            .map(String::as_str)
+            .cloned()
             .collect();
-        problems.dedup();
-        Round::Done((!problems.is_empty()).then(|| problems.join("；")))
+        causes.dedup();
+        Round::Done(causes)
     }
 
     fn work(
         &mut self,
         now: Instant,
         every: Duration,
-        mut work: impl FnMut(&mut Self, Job) -> Result<(), String>,
+        mut work: impl FnMut(&mut Self, Job) -> Result<(), Cause>,
     ) {
         if now >= self.next_publish {
             self.publish_error = work(self, Job::Publish).err();
@@ -342,11 +369,7 @@ impl Worker {
     }
 
     /// 還沒到齊的電腦連續幾次之後才算問題。
-    fn count_waiting(
-        &mut self,
-        waiting: Vec<(String, String)>,
-        mut problems: Vec<String>,
-    ) -> Result<(), String> {
+    fn count_waiting<T>(&mut self, waiting: Vec<(String, T)>, mut problems: Vec<T>) -> Vec<T> {
         let mut counts = BTreeMap::new();
         for (id, problem) in waiting {
             let rounds = self.waiting.get(&id).unwrap_or(&0) + 1;
@@ -356,26 +379,26 @@ impl Worker {
             counts.insert(id, rounds);
         }
         self.waiting = counts;
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems.join("；"))
-        }
+        problems
     }
 
-    fn pull_cloud(&mut self, conn: &mut Connection, session: &Session) -> Result<(), String> {
-        let (mut waiting, mut problems) = (Vec::new(), Vec::new());
-        for report in session.pull(conn).map_err(|error| error.to_string())? {
+    fn pull_cloud(&mut self, conn: &mut Connection, session: &Session) -> Result<(), Cause> {
+        let (mut waiting, mut problems) = (Vec::new(), Vec::<PullReport>::new());
+        for report in session.pull(conn)? {
             if report.status == Status::Updated {
                 db::bump_sync_data_revision();
             }
-            match (describe(&report), &report.status) {
-                (Some(problem), Status::Waiting(_)) => waiting.push((report.tag, problem)),
-                (Some(problem), _) => problems.push(problem),
-                (None, _) => {}
+            match report.status {
+                Status::Waiting(_) => waiting.push((report.tag.clone(), report)),
+                _ if describe(&report).is_some() => problems.push(report),
+                _ => {}
             }
         }
-        self.count_waiting(waiting, problems)
+        let problems = self.count_waiting(waiting, problems);
+        match problems.is_empty() {
+            true => Ok(()),
+            false => Err(Cause::Peers(problems)),
+        }
     }
 
     fn pull_folder(
@@ -383,7 +406,7 @@ impl Worker {
         conn: &mut Connection,
         folder: &Path,
         local_id: &str,
-    ) -> Result<(), String> {
+    ) -> Result<(), Cause> {
         let (mut waiting, mut problems) = (Vec::new(), Vec::new());
         for report in folder::pull(conn, folder, local_id)? {
             let name = match report.name.as_str() {
@@ -402,7 +425,11 @@ impl Worker {
                 }
             }
         }
-        self.count_waiting(waiting, problems)
+        let problems = self.count_waiting(waiting, problems);
+        match problems.is_empty() {
+            true => Ok(()),
+            false => Err(problems.join("；").into()),
+        }
     }
 }
 
@@ -450,7 +477,7 @@ mod tests {
         fn run(&mut self, worker: &mut Worker, after: Duration) -> Option<String> {
             let target = Target::Folder(self.device.clone(), self.root.clone());
             match worker.run(&mut self.conn, &target, self.start + after) {
-                Round::Done(error) => error,
+                Round::Done(causes) => summary(&causes),
                 Round::Busy => panic!("沒有其他程式在同步"),
             }
         }
@@ -515,6 +542,24 @@ mod tests {
         );
     }
 
+    /// 資料庫檔可以是指向別處、別的檔名的捷徑，設定仍然在捷徑旁邊。
+    #[cfg(unix)]
+    #[test]
+    fn settings_are_beside_the_link_not_the_real_file() {
+        let root = std::env::temp_dir().join(format!("tui-link-{}", Uuid::now_v7()));
+        let (own, away) = (root.join("own/usage.db"), root.join("away/other-name.db"));
+        for path in [&own, &away] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+        }
+        fs::write(&away, "").unwrap();
+        std::os::unix::fs::symlink(&away, &own).unwrap();
+        let real = away.canonicalize().unwrap();
+        assert_eq!(folder_beside(&real, &own), root.join("own"));
+        let other = root.join("other/usage.db");
+        assert_eq!(folder_beside(&other, &own), root.join("other"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn another_program_reads_the_last_result() {
         let conn = Connection::open_in_memory().unwrap();
@@ -527,8 +572,19 @@ mod tests {
         let failed = AutoSyncStatus {
             last_success: Some("2026-12-24T15:00:00Z".into()),
             error: Some("找不到共用資料夾".into()),
+            causes: vec![Cause::Peers(vec![PullReport {
+                tag: "a".into(),
+                name: Some("桌機".into()),
+                status: Status::Waiting(super::super::cloud::Wait::Denied),
+            }])],
         };
         save_status(&conn, &failed);
-        assert_eq!(read(), Some(failed));
+        assert_eq!(read(), Some(failed.clone()));
+        // 較新的看板寫了這裡不認得的種類，仍然要看得到原因。
+        let newer = r#"{"last_success":null,"error":"新的問題","causes":[{"Future":1}]}"#;
+        db::set_system_metadata(&conn, STATUS_KEY, newer).unwrap();
+        let status = read().unwrap();
+        assert_eq!(status.error.as_deref(), Some("新的問題"));
+        assert!(status.causes.is_empty());
     }
 }

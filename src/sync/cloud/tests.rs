@@ -2,12 +2,14 @@
 
 use super::check::{check, Step};
 use super::config::{self, Config};
-use super::engine::{Force, Options, PublishError, Published, PullReport, SeenMap, Space, Status};
+use super::engine::{
+    Force, Options, PublishError, Published, PullReport, SeenMap, Space, Status, Wait,
+};
 use super::place::{Invalid, Place};
 use super::s3::S3Store;
 use super::seal::{KeyProblem, Keys, OpenError, SyncKey, Type};
 use super::secrets::{self, Secrets};
-use super::session::{self, Cause, Draft};
+use super::session::{self, Cause, Draft, Others};
 use super::{Got, Kind, Store, When};
 use crate::sync::device::LocalDevice;
 use crate::sync::store::applied_months;
@@ -50,6 +52,10 @@ enum Fault {
     NotFound,
     /// 另一個寫入正在進行。
     InProgress,
+    /// 一直不回應。
+    Hang,
+    /// 這一次照常，問題留給下一次。
+    Pass,
 }
 
 struct Request {
@@ -93,6 +99,23 @@ async fn answer(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    match reply(&shared, method, uri, headers, body) {
+        Some(response) => response,
+        None => {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            StatusCode::OK.into_response()
+        }
+    }
+}
+
+/// 一直不回應時是 `None`。
+fn reply(
+    shared: &Mutex<Shared>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Option<Response> {
     let mut shared = shared.lock().unwrap();
     let query: BTreeMap<String, String> =
         url::form_urlencoded::parse(uri.query().unwrap_or_default().as_bytes())
@@ -120,15 +143,16 @@ async fn answer(
         (shared.faults.iter()).position(|(method, part, _)| *method == kind && name.contains(part));
     let fault = fault.map(|index| shared.faults.remove(index).2);
     match fault {
-        Some(Fault::Busy) => return refusal(503, "SlowDown"),
-        Some(Fault::Skewed) => return refusal(403, "RequestTimeTooSkewed"),
-        Some(Fault::Redirect) => return refusal(301, "PermanentRedirect"),
-        Some(Fault::Denied) => return refusal(403, "AccessDenied"),
-        Some(Fault::NoBucket) => return refusal(404, "NoSuchBucket"),
-        Some(Fault::WebPage) => return "<html>welcome</html>".into_response(),
-        Some(Fault::NotFound) => return StatusCode::NOT_FOUND.into_response(),
-        Some(Fault::InProgress) => return refusal(409, "ConditionalRequestConflict"),
-        Some(Fault::LoseAnswer) | None => {}
+        Some(Fault::Busy) => return Some(refusal(503, "SlowDown")),
+        Some(Fault::Skewed) => return Some(refusal(403, "RequestTimeTooSkewed")),
+        Some(Fault::Redirect) => return Some(refusal(301, "PermanentRedirect")),
+        Some(Fault::Denied) => return Some(refusal(403, "AccessDenied")),
+        Some(Fault::NoBucket) => return Some(refusal(404, "NoSuchBucket")),
+        Some(Fault::WebPage) => return Some("<html>welcome</html>".into_response()),
+        Some(Fault::NotFound) => return Some(StatusCode::NOT_FOUND.into_response()),
+        Some(Fault::InProgress) => return Some(refusal(409, "ConditionalRequestConflict")),
+        Some(Fault::Hang) => return None,
+        Some(Fault::LoseAnswer | Fault::Pass) | None => {}
     }
     let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let current = shared.objects.get(&name).map(|body| etag(body));
@@ -172,10 +196,10 @@ async fn answer(
         shared.objects.remove(&name);
         StatusCode::NO_CONTENT.into_response()
     };
-    match fault {
+    Some(match fault {
         Some(Fault::LoseAnswer) => refusal(500, "InternalError"),
         _ => response,
-    }
+    })
 }
 
 impl Server {
@@ -248,6 +272,7 @@ struct Computer {
     recent: &'static str,
     titles: bool,
     conditional_writes: bool,
+    go_on: std::cell::Cell<bool>,
 }
 
 impl Computer {
@@ -271,6 +296,7 @@ impl Computer {
             recent: "2026-11",
             titles: true,
             conditional_writes: true,
+            go_on: true.into(),
         }
     }
 
@@ -305,6 +331,7 @@ impl Computer {
             titles: self.titles,
             force,
             now: self.now,
+            go_on: &|| self.go_on.get(),
         };
         let result = self.space().publish(
             &self.conn,
@@ -659,7 +686,7 @@ fn a_broken_first_round_continues_where_it_stopped() {
         });
         all
     };
-    assert_eq!(pc.only(), Status::Waiting("檔案還沒到"));
+    assert_eq!(pc.only(), Status::Waiting(Wait::NotArrived));
     let before = pc.remote().len();
     server.change(|objects| *objects = last);
     server.take_log();
@@ -747,6 +774,68 @@ fn a_lost_manifest_still_guards_against_losing_rows() {
     mac.publish_with(SHRINK).unwrap();
 }
 
+/// S3 換回舊的目錄，本機資料又變少：同意換掉目錄之後，仍要說會少多少。
+#[test]
+fn an_older_manifest_does_not_hide_lost_rows() {
+    let server = Server::start();
+    let (mut mac, _) = pair(&server);
+    mac.add("2026-12-22", "a", 1);
+    mac.publish().unwrap();
+    let old = server.objects();
+    mac.add("2026-12-22", "b", 60);
+    mac.publish().unwrap();
+    server.change(|objects| objects.extend(old));
+    mac.conn
+        .execute("DELETE FROM usage_entries WHERE session_id = 'b'", [])
+        .unwrap();
+    let error = mac.publish().unwrap_err();
+    assert!(matches!(error, PublishError::Stale));
+    let error = mac
+        .publish_with(error.force(Force::default()).unwrap())
+        .unwrap_err();
+    let PublishError::Shrunk(months) = &error else {
+        panic!("{error}");
+    };
+    assert_eq!((months[0].before, months[0].after), (61, 1));
+}
+
+/// 沒有回應時只等一次，連續兩台都這樣就不再等其他台。
+#[test]
+fn a_silent_server_is_given_up_quickly() {
+    let server = Server::start();
+    let (mut mac, mut pc) = pair(&server);
+    for ix in 0..4 {
+        mac.device.id = format!("019b5a00-0000-7000-8000-0000000000c{ix}");
+        (mac.state, mac.saved) = Default::default();
+        mac.publish().unwrap();
+        server.fault("GET", "/m/", Fault::Hang);
+    }
+    pc.store.stall = Duration::from_millis(300);
+    server.take_log();
+    let mut seen = SeenMap::new();
+    let started = std::time::Instant::now();
+    let mut conn = std::mem::replace(&mut pc.conn, Connection::open_in_memory().unwrap());
+    let result = (pc.space()).pull(&mut conn, PC, &mut seen, &mut |_, _| Ok(()));
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let asked = server.take_log();
+    let asked = asked.iter().filter(|request| request.method == "GET");
+    assert_eq!(asked.count(), 2);
+}
+
+/// 使用者中斷或暫停後，正在送的那一輪不可以繼續。
+#[test]
+fn leaving_stops_the_round_that_is_running() {
+    let server = Server::start();
+    let (mut mac, _) = pair(&server);
+    mac.add("2026-12-22", "a", 1);
+    mac.go_on.set(false);
+    assert!(matches!(mac.publish(), Err(PublishError::Changed)));
+    assert!(server.objects().is_empty());
+    mac.go_on.set(true);
+    mac.publish().unwrap();
+}
+
 #[test]
 fn days_join_into_a_month_without_a_gap() {
     let server = Server::start();
@@ -829,12 +918,12 @@ fn a_missing_file_is_waited_for_and_does_not_hide_others() {
     let folder = mac.space().part_key(&mac.tag(), "");
     let all = server.objects();
     server.change(|objects| objects.retain(|name, _| !name.starts_with(&folder)));
-    assert_eq!(pc.only(), Status::Waiting("檔案還沒到"));
+    assert_eq!(pc.only(), Status::Waiting(Wait::NotArrived));
     server.change(|objects| *objects = all);
     // 讀不到時會重讀一次目錄。
     server.fault("GET", "/o/", Fault::Denied);
     server.fault("GET", "/o/", Fault::Denied);
-    assert_eq!(pc.only(), Status::Waiting("沒有權限讀取"));
+    assert_eq!(pc.only(), Status::Waiting(Wait::Denied));
     assert_eq!(pc.only(), Status::Updated);
     // 對方清掉檔案後，本機的資料還在。
     server.change(BTreeMap::clear);
@@ -1070,10 +1159,29 @@ fn the_panel_saves_tests_and_syncs() {
     let error = sync(&one).unwrap_err();
     assert!(error.force.is_none() && matches!(error.cause, Cause::NotSetUp));
     assert_eq!(setup(&one, &code), 0);
-    assert_eq!(sync(&one).unwrap(), 0);
+    assert_eq!(sync(&one).unwrap(), Others::default());
     assert_eq!(setup(&two, &code), 1, "看得到這裡已經有一把金鑰");
-    assert_eq!(sync(&two).unwrap(), 1, "讀到一台其他電腦");
-    assert_eq!(sync(&one).unwrap(), 1);
+    let all = Others {
+        read: 1,
+        waiting: 0,
+    };
+    assert_eq!(sync(&two).unwrap(), all, "讀到一台其他電腦");
+    assert_eq!(sync(&one).unwrap(), all);
+    // 另一台有新資料卻讀不到時，不可以算成讀到了，也不可以說沒有其他電腦。
+    assert_eq!(setup(&two, &code), 1);
+    let conn = Connection::open(&two).unwrap();
+    conn.execute("UPDATE usage_entries SET delta_total = 6", [])
+        .unwrap();
+    drop(conn);
+    sync(&two).unwrap();
+    server.fault("GET", "/m/", Fault::Pass);
+    server.fault("GET", "/m/", Fault::Denied);
+    let missing = Others {
+        read: 0,
+        waiting: 1,
+    };
+    assert_eq!(sync(&one).unwrap(), missing);
+    assert_eq!(sync(&one).unwrap(), all);
     let dates = |database: &std::path::Path| {
         let conn = Connection::open(database).unwrap();
         let sql = "SELECT group_concat(date) FROM remote_usage_entries";
@@ -1127,7 +1235,7 @@ fn the_panel_saves_tests_and_syncs() {
     assert!(secrets::load(folder).unwrap().is_none());
     // 用同一組設定接回來，要認得自己的目錄。
     assert_eq!(setup(&one, &code), 1);
-    assert_eq!(sync(&one).unwrap(), 1);
+    assert_eq!(sync(&one).unwrap(), all);
     assert_eq!(
         dates(&one).as_deref(),
         Some("2026-12-02"),

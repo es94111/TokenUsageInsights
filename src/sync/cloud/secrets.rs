@@ -17,7 +17,7 @@ pub struct Secrets {
     pub sync_key: String,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum Problem {
     /// 鑰匙圈鎖住或拒絕存取，要由人處理。
     NeedsPerson,
