@@ -44,6 +44,7 @@ enum Sessions {
 pub(super) struct Drill {
     open: Option<(Chosen, Sessions)>,
     query: Option<Task<()>>,
+    wheel: ui::Wheel,
 }
 
 enum Line {
@@ -498,6 +499,8 @@ impl Panel {
                     .border_color(colors.border)
                     .bg(colors.surface_2)
                     .child(ui::enter(ui::Area::List(state.clone())))
+                    // 要放在清單前面，才會在清單處理完滾輪之後收到事件。
+                    .child(ui::hold_wheel(state.clone(), self.models.wheel.clone()))
                     .child(select::rows(DRILLED, count, print))
                     .child(lines.size_full())
                     .child(select::row(count))
@@ -545,6 +548,7 @@ impl Panel {
                     .clone()
                     .unwrap_or_else(|| t(k::UNKNOWN_DATE, cx).into());
                 let tint = if known { colors.accent } else { colors.muted };
+                let cell = |column| div().flex().child(select::cell(column));
                 let button = ui::row()
                     .h(px(19.0))
                     .px(px(4.0))
@@ -573,9 +577,9 @@ impl Panel {
                     ui::row()
                         .h(px(19.0))
                         .gap(px(12.0))
-                        .child(button)
-                        .child(small(m::model_sessions_count(language, *count)))
-                        .child(small(m::model_tokens_count(language, tokens))),
+                        .child(cell(0).child(button))
+                        .child(cell(1).child(small(m::model_sessions_count(language, *count))))
+                        .child(cell(2).child(small(m::model_tokens_count(language, tokens)))),
                 )
             }
             Line::Session(at, _) => {

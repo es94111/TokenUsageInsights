@@ -7,10 +7,11 @@ use crate::{
 };
 use gpui_kit::{
     AnyElement, AnyView, App, Bounds, Div, Element, ElementId, Entity, FocusHandle, FontWeight,
-    GlobalElementId, Hsla, Img, InspectorElementId, InteractiveElement as _, IntoElement, LayoutId,
-    ListState, ParentElement as _, Pixels, ScrollHandle, SharedString, Stateful,
-    StatefulInteractiveElement as _, Style, Styled as _, StyledImage as _, Svg,
-    TestSupportExt as _, TextRun, WeakFocusHandle, Window, WindowId,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, Img, InspectorElementId,
+    InteractiveElement as _, IntoElement, LayoutId, ListOffset, ListState, ParentElement as _,
+    Pixels, ScrollEvent, ScrollHandle, SharedString, Stateful, StatefulInteractiveElement as _,
+    Style, Styled as _, StyledImage as _, Svg, TestSupportExt as _, TextRun, WeakFocusHandle,
+    Window, WindowId,
     base::{ObservedElement, Transition, animation::cubic_bezier, transition},
     canvas,
     component::tooltip::Tooltip,
@@ -21,7 +22,7 @@ use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher as _},
     rc::Rc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub const REGULAR: FontWeight = FontWeight::NORMAL;
@@ -692,6 +693,53 @@ pub fn leave() -> impl IntoElement {
         |_, _, _, _| {},
     )
     .absolute()
+}
+
+/// 上一次滾輪的時間，以及捲的是不是裡面的清單。
+pub type Wheel = Rc<Cell<Option<(Instant, bool)>>>;
+
+/// 整頁裡面還有會捲動的清單時，同一次滾輪只捲其中一個，和瀏覽器相同：從哪一個開始，停下來
+/// 之前就一直是它。捲整頁時經過清單不會卡住，清單捲到底也不會突然捲動整頁。
+///
+/// 要放在清單的前面，讓清單先處理事件。
+pub fn hold_wheel(list: ListState, last: Wheel) -> impl IntoElement {
+    /// 隔多久沒有動才算另一次，和 Chrome 相同。
+    const PAUSE: Duration = Duration::from_millis(500);
+    let listen = move |_: Bounds<Pixels>, area: Hitbox, window: &mut Window, _: &mut App| {
+        let before = Cell::new(ListOffset::default());
+        window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
+            let by = event.delta.pixel_delta(px(20.0)).y;
+            if by == px(0.0) {
+                return;
+            }
+            if phase.capture() {
+                before.set(list.logical_scroll_top());
+                let now = cx.background_executor().now();
+                let over = area.should_handle_scroll(window);
+                // 滑鼠離開清單就換成捲整頁。
+                let going = last.get().filter(|(at, inside)| {
+                    now.saturating_duration_since(*at) < PAUSE && (over || !inside)
+                });
+                let inside = going.map_or_else(
+                    || {
+                        let at = -list.scroll_px_offset_for_scrollbar().y;
+                        let room = list.max_offset_for_scrollbar().y - at;
+                        over && if by < px(0.0) { room } else { at } > px(0.5)
+                    },
+                    |last| last.1,
+                );
+                last.set(Some((now, inside)));
+            } else if last.get().is_some_and(|last| last.1) {
+                cx.stop_propagation();
+            } else if list.logical_scroll_top() != before.get() {
+                list.scroll_to(before.get());
+            }
+        });
+    };
+    let area = |bounds, window: &mut Window, _: &mut App| {
+        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+    };
+    canvas(area, listen).absolute().inset_0()
 }
 
 /// 清單是不是已經捲到底。[`ListState::is_scrolled_to_end`] 要每一列都量過才知道，很長的

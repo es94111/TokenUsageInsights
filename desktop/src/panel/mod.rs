@@ -639,7 +639,6 @@ impl Panel {
     }
 
     fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
-        self.grounds[1].clear();
         if is_narrow(window) {
             self.drawer = !self.drawer;
         } else {
@@ -1036,6 +1035,10 @@ impl Render for Panel {
         let colors = palette(cx);
         let narrow = is_narrow(window);
         self.drawer &= narrow;
+        // 側欄收起來就看不到選取，也收不到取消它的點擊。
+        if !self.drawer && (self.collapsed || narrow) {
+            self.grounds[1].clear();
+        }
         let goal = if self.collapsed || narrow {
             0.0
         } else {

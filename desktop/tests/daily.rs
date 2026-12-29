@@ -1547,6 +1547,82 @@ async fn a_selection_covers_rows_that_were_not_drawn(cx: &mut TestAppContext) {
     assert_eq!(arrive("2026-12-02T06:00:00Z", "here"), "-");
 }
 
+/// 側欄收起來之後看不到選取，⌘C 不可以複製到它。
+#[gpui_kit::test]
+async fn a_hidden_sidebar_keeps_no_selection(cx: &mut TestAppContext) {
+    let database = Database::new("hidden");
+    let mut test = Test::sized(&database, (900.0, 1300.0), |_| {}, cx).await;
+    for close in ["escape", "secondary-b"] {
+        test.press("secondary-b");
+        test.pass(1);
+        let card = test.area("quick-tokens");
+        test.sweep(card);
+        assert!(test.copied().lines().count() > 1);
+        test.press(close);
+        test.pass(1);
+        assert_eq!(test.copied(), "-", "{close}");
+    }
+}
+
+/// 滾輪在展開的明細上時只捲明細；捲整頁時經過明細，仍然捲整頁。
+#[gpui_kit::test]
+async fn one_wheel_moves_the_list_or_the_page(cx: &mut TestAppContext) {
+    let database = Database::new("wheel");
+    let conn = Connection::open(&database.0).unwrap();
+    for ix in 0..40 {
+        conn.execute(
+            "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                source_kind, model, cwd, delta_input, delta_output, delta_total)
+             VALUES ('codex', ?1, '2026-12-02', ?2, 1, 'legacy', 'gpt-5.5', '/work/c', 900, 100,
+                1000)",
+            (format!("2026-12-02T04:{ix:02}:00Z"), format!("many-{ix}")),
+        )
+        .unwrap();
+    }
+    let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
+    let wheel = |test: &mut Test, spot: (f32, f32), by: f32| {
+        test.update(|window, cx| {
+            let event = gpui_kit::ScrollEvent {
+                position: point(px(spot.0), px(spot.1)),
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.0), px(by))),
+                ..Default::default()
+            };
+            window.dispatch_event(PlatformInput::Scroll(event), cx);
+            window.render_frame(cx);
+        });
+    };
+    while test.area(("model-toggle", 1usize)).1 > 300.0 {
+        wheel(&mut test, (900.0, 700.0), -60.0);
+    }
+    test.click(("model-toggle", 1usize));
+    test.until(|test| test.label(("session", 3usize)).is_some());
+    let row = test.area(("session", 3usize)).1;
+    test.update(|window, cx| move_mouse(900.0, row + 20.0, window, cx));
+    test.pass(1);
+    let tops = |test: &mut Test| {
+        let page = test.area(("model-toggle", 1usize)).1;
+        (page, test.area(("session", 3usize)).1)
+    };
+    let (page, row) = tops(&mut test);
+    let spot = (900.0, row + 20.0);
+    wheel(&mut test, spot, -40.0);
+    assert_eq!(tops(&mut test), (page, row - 40.0), "只捲明細");
+    wheel(&mut test, spot, 40.0);
+    wheel(&mut test, spot, 40.0);
+    assert_eq!(
+        tops(&mut test),
+        (page, row),
+        "捲到頂之後，同一次滾輪不會接著捲整頁"
+    );
+    // 停一下，或滑鼠移到明細外面，才捲整頁。
+    test.pass(1);
+    wheel(&mut test, spot, 30.0);
+    assert_eq!(tops(&mut test), (page + 30.0, row + 30.0));
+    // 還沒停下來，而且明細往下還能捲。
+    wheel(&mut test, spot, -30.0);
+    assert_eq!(tops(&mut test), (page, row), "仍然捲整頁");
+}
+
 /// 只能推估與沒有價格的費用，在側欄、K 線摘要與對話內容也要標明。
 #[gpui_kit::test]
 async fn guessed_and_missing_costs_are_marked_everywhere(cx: &mut TestAppContext) {

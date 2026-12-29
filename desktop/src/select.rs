@@ -107,6 +107,8 @@ struct Frame {
     next: u64,
     /// 下一行是長表格某一列的開頭，不和前一行接在一起。
     fresh: bool,
+    /// 正在畫長表格的一列時：這一列的第一個方塊，以及整個表格在哪張卡片裡。
+    row: Option<(usize, Option<usize>)>,
 }
 
 fn has_area(area: &Bounds<Pixels>) -> bool {
@@ -132,7 +134,8 @@ impl Frame {
     /// 包住這一塊的方塊。先看最近放進來的，所以是最裡面的那一個。不能只沿著上層往外找：
     /// 寬表格捲到卡片外面的格子沒有上層。
     ///
-    /// 只露出一部分時用看得到的那一部分判斷，捲到外面的部分可能蓋在別的格子上。
+    /// 只露出一部分時用看得到的那一部分判斷，捲到外面的部分可能蓋在別的格子上。長表格會
+    /// 多畫上緣外面的幾列，位置和上方的內容重疊，所以只看同一列的方塊。
     fn around(&self, place: &Bounds<Pixels>, seen: &Bounds<Pixels>) -> Option<usize> {
         let area = if has_area(seen) { seen } else { place };
         let y = area.center().y;
@@ -142,14 +145,17 @@ impl Frame {
             area.left() + px(0.5),
             area.right() - px(0.5),
         ];
-        (self.blocks.iter())
-            .rposition(|block| ends.iter().any(|x| block.place.contains(&point(*x, y))))
+        let (first, outer) = self.row.unwrap_or_default();
+        let found = (self.blocks[first..].iter())
+            .rposition(|block| ends.iter().any(|x| block.place.contains(&point(*x, y))));
+        found.map(|ix| first + ix).or(outer)
     }
 
     fn open(&mut self, place: Bounds<Pixels>, seen: Bounds<Pixels>, column: Option<usize>) {
         let parent = self.around(&place, &seen);
         let cell = column.map(|column| {
-            let last = self.blocks.last();
+            let first = self.row.map_or(0, |row| row.0);
+            let last = self.blocks[first..].last();
             let same = last.and_then(|last| {
                 let level = is_level(&last.place, &place);
                 last.cell.filter(|cell| level && cell.1 < column)
@@ -214,6 +220,9 @@ impl Frame {
         if let Some(list) = self.lists.last() {
             self.next = self.next.max(list.start + ix as u64 * STRIDE);
             self.fresh = true;
+            // 內容依先後畫出來，表格外面的卡片就是最近的那一張。
+            let outer = || self.blocks.iter().rposition(|block| block.cell.is_none());
+            self.row = (ix < list.count).then(|| (self.blocks.len(), outer()));
         }
     }
 
@@ -510,7 +519,8 @@ impl State {
         for (number, note) in self.seen.range(ends.0.0..=ends.1.0) {
             let chosen = part(ends, *number, note.text.len());
             let chosen = chosen.and_then(|(from, to)| note.text.get(from..to));
-            if let Some(text) = chosen.filter(|text| !text.trim().is_empty()) {
+            // 只有空白的文字也要留著，否則會連同它前面的換行或欄位一起不見。
+            if let Some(text) = chosen {
                 found.insert(*number, (note.gap, note.cell, text.to_string()));
             }
         }
@@ -692,7 +702,7 @@ impl Ground {
     /// 選到的文字；沒有選取時是 `None`。`row` 提供長表格裡沒有畫出來的列：表格的名稱與
     /// 第幾列。
     pub fn text(&self, row: impl Fn(&'static str, usize) -> String) -> Option<String> {
-        Some(self.0.borrow().text(row)).filter(|text| !text.is_empty())
+        Some(self.0.borrow().text(row)).filter(|text| !text.trim().is_empty())
     }
 
     /// 放在區域內容的最前面，到 [`leave`] 為止的文字都可以選。範圍是放進去的那個元件，
@@ -976,6 +986,42 @@ mod tests {
             drag(&mut state, (2.0, 31.0), (70.0, 80.0)),
             "row1\t$1\nrow2"
         );
+    }
+
+    /// 長表格多畫了上緣外面的兩列，和上方表格的格子重疊。
+    #[test]
+    fn rows_drawn_ahead_do_not_join_the_table_above() {
+        let mut frame = Frame::default();
+        open(&mut frame, area(0.0, 0.0, 400.0, 300.0), None);
+        open(&mut frame, area(0.0, 0.0, 100.0, 60.0), Some(0));
+        add(&mut frame, "above", 10.0, 5.0, false);
+        open(&mut frame, area(100.0, 0.0, 300.0, 60.0), Some(1));
+        add(&mut frame, "$9", 210.0, 5.0, false);
+        frame.open_list("long", 4, 1);
+        for ix in 0..4 {
+            frame.open_row(ix);
+            let top = ix as f32 * 30.0;
+            for (column, text) in ["day", "count"].into_iter().enumerate() {
+                let left = 90.0 + column as f32 * 60.0;
+                open(&mut frame, area(left, top, 60.0, 30.0), Some(column));
+                add(&mut frame, text, left, top + 5.0, false);
+            }
+        }
+        frame.open_row(4);
+        let gaps: Vec<_> = frame.lines[2..].iter().map(|line| line.note.gap).collect();
+        assert_eq!(gaps, [Gap::Break, Gap::Tab(1)].repeat(4));
+        assert!(
+            frame.blocks[3..]
+                .iter()
+                .all(|block| block.parent == Some(0))
+        );
+    }
+
+    #[test]
+    fn blank_text_keeps_its_place() {
+        let mut state = state(report("  "));
+        let text = drag(&mut state, (2.0, 161.0), (398.0, 279.0));
+        assert_eq!(text, "two id1\t$1\n   id2\t$2");
     }
 
     #[test]
