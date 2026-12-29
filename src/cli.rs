@@ -630,16 +630,12 @@ fn run_reset(args: &[String]) -> i32 {
 
     let mut rebuilt = false;
     if !dry_run && !no_sync {
-        match db::sync_usage_logs_with_cancel(&mut conn, &|| false) {
+        match crate::collect::collect(&mut conn, &|| false) {
             Ok(()) => rebuilt = true,
             Err(err) => {
                 eprintln!("⚠️ 重新掃描來源失敗: {err}");
                 eprintln!("   游標已清空，下次看板同步仍會重試；可用 sources 確認來源是否還存在。");
             }
-        }
-        if let Err(err) = crate::session_search::sync_search_index_with_cancel(&mut conn, &|| false)
-        {
-            eprintln!("⚠️ 重建搜尋索引失敗: {err}");
         }
     }
 

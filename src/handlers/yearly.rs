@@ -34,7 +34,7 @@ pub async fn get_available_years(
 
     let res: Result<Vec<String>, String> = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        db::get_available_years(&conn, &assistant, &scope)
+        reports::years(&conn, &assistant, &scope)
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));

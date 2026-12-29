@@ -14,7 +14,7 @@ use crate::reporting::{
 };
 use crate::reports;
 use crate::session_identity::SessionIdentity;
-use crate::sync::remote_device_id;
+use crate::sync::{remote_device_id, DeviceScope};
 
 #[derive(serde::Deserialize)]
 pub struct ModelSessionsQuery {
@@ -25,9 +25,9 @@ pub struct ModelSessionsQuery {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum ModelSessionPeriod {
-    Day,
-    Month,
-    Year,
+    Day(String),
+    Month(String),
+    Year(String),
     Range(String, String),
 }
 
@@ -85,13 +85,13 @@ fn parse_model_session_period(value: &str) -> Option<ModelSessionPeriod> {
     match value.len() {
         4 => chrono::NaiveDate::parse_from_str(&format!("{value}-01-01"), "%Y-%m-%d")
             .ok()
-            .map(|_| ModelSessionPeriod::Year),
+            .map(|_| ModelSessionPeriod::Year(value.to_string())),
         7 => chrono::NaiveDate::parse_from_str(&format!("{value}-01"), "%Y-%m-%d")
             .ok()
-            .map(|_| ModelSessionPeriod::Month),
+            .map(|_| ModelSessionPeriod::Month(value.to_string())),
         10 => chrono::NaiveDate::parse_from_str(value, "%Y-%m-%d")
             .ok()
-            .map(|_| ModelSessionPeriod::Day),
+            .map(|_| ModelSessionPeriod::Day(value.to_string())),
         _ => None,
     }
 }
@@ -252,6 +252,58 @@ fn collect_model_session_details(
     details
 }
 
+fn sessions_of_model(
+    conn: &rusqlite::Connection,
+    period: ModelSessionPeriod,
+    assistant: &str,
+    scope: &DeviceScope,
+    model: &str,
+    mode: Option<ModelSessionMode>,
+) -> Result<Vec<ModelSessionDetail>, String> {
+    let entries = match period {
+        ModelSessionPeriod::Day(date) => {
+            db::get_usage_entries_by_date_in_scope(conn, &date, assistant, scope)?
+                .into_iter()
+                .map(|row| db::DatedUsageEntry {
+                    entry: row.record.entry,
+                    assistant_type: row.assistant_type,
+                    date: row.date,
+                    import_source_id: row.record.import_source_id,
+                })
+                .collect()
+        }
+        ModelSessionPeriod::Month(month) => {
+            db::get_usage_entries_by_month(conn, &month, assistant, scope)?
+        }
+        ModelSessionPeriod::Year(year) => {
+            db::get_usage_entries_by_year(conn, &year, assistant, scope)?
+        }
+        ModelSessionPeriod::Range(start, end) => {
+            db::get_usage_entries_by_range(conn, &start, &end, assistant, scope)?
+        }
+    };
+    Ok(collect_model_session_details(
+        &entries,
+        model,
+        mode,
+        &Pricing::load(),
+    ))
+}
+
+/// 報表中某一列模型的所有會話。`mode` 是那一列的模式，`None` 代表沒有分類。
+pub(crate) fn model_sessions(
+    conn: &rusqlite::Connection,
+    period: &str,
+    assistant: &str,
+    scope: &DeviceScope,
+    model: &str,
+    mode: Option<&str>,
+) -> Result<Vec<ModelSessionDetail>, String> {
+    let period = parse_model_session_period(period).ok_or("期間格式不正確")?;
+    let mode = ModelSessionMode::parse(mode.unwrap_or("unclassified")).ok_or("模式不正確")?;
+    sessions_of_model(conn, period, assistant, scope, model, Some(mode))
+}
+
 pub async fn get_model_sessions(
     Path(assistant): Path<String>,
     Query(query): Query<ModelSessionsQuery>,
@@ -305,49 +357,17 @@ pub async fn get_model_sessions(
             .into_response();
     }
 
-    let assistant_for_query = assistant.clone();
-    let period_for_query = period.clone();
-    let model_for_query = model.clone();
-    let mode_for_query = mode;
+    let (assistant_for_query, model_for_query) = (assistant.clone(), model.clone());
     let result = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let entries = match period_kind {
-            ModelSessionPeriod::Day => db::get_usage_entries_by_date_in_scope(
-                &conn,
-                &period_for_query,
-                &assistant_for_query,
-                &scope,
-            )?
-            .into_iter()
-            .map(|row| db::DatedUsageEntry {
-                entry: row.record.entry,
-                assistant_type: row.assistant_type,
-                date: row.date,
-                import_source_id: row.record.import_source_id,
-            })
-            .collect(),
-            ModelSessionPeriod::Month => db::get_usage_entries_by_month(
-                &conn,
-                &period_for_query,
-                &assistant_for_query,
-                &scope,
-            )?,
-            ModelSessionPeriod::Year => db::get_usage_entries_by_year(
-                &conn,
-                &period_for_query,
-                &assistant_for_query,
-                &scope,
-            )?,
-            ModelSessionPeriod::Range(start, end) => {
-                db::get_usage_entries_by_range(&conn, &start, &end, &assistant_for_query, &scope)?
-            }
-        };
-        Ok::<_, String>(collect_model_session_details(
-            &entries,
+        sessions_of_model(
+            &conn,
+            period_kind,
+            &assistant_for_query,
+            &scope,
             &model_for_query,
-            mode_for_query,
-            &Pricing::load(),
-        ))
+            mode,
+        )
     })
     .await
     .unwrap_or_else(|_| Err("執行緒執行失敗".to_string()));
@@ -571,18 +591,18 @@ mod tests {
 
     #[test]
     fn model_session_period_accepts_valid_days_months_and_years() {
-        assert!(matches!(
+        assert_eq!(
             parse_model_session_period("2026"),
-            Some(ModelSessionPeriod::Year)
-        ));
-        assert!(matches!(
+            Some(ModelSessionPeriod::Year("2026".to_string()))
+        );
+        assert_eq!(
             parse_model_session_period("2026-07"),
-            Some(ModelSessionPeriod::Month)
-        ));
-        assert!(matches!(
+            Some(ModelSessionPeriod::Month("2026-07".to_string()))
+        );
+        assert_eq!(
             parse_model_session_period("2026-07-10"),
-            Some(ModelSessionPeriod::Day)
-        ));
+            Some(ModelSessionPeriod::Day("2026-07-10".to_string()))
+        );
         assert_eq!(
             parse_model_session_period("2026-07-06~2026-07-19"),
             Some(ModelSessionPeriod::Range(

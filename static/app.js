@@ -8,7 +8,7 @@ import {
   formatChartCostLabel,
   getChartDataPointX,
   layoutSessionTrendCostLabels,
-} from './chart-utils.js?v=17';
+} from './chart-utils.js?v=18';
 import {
   ALL_DEVICES,
   deviceUsageRows,

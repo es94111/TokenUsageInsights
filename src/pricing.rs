@@ -138,6 +138,13 @@ pub struct PriceTable {
     pub book: PriceBook,
 }
 
+/// 桌面程式使用：先讀看板最新存下來的價格與更新狀態。
+pub fn saved_price_table() -> PriceTable {
+    crate::prices::feed::reload();
+    crate::prices::feed::reload_status();
+    price_table()
+}
+
 pub fn price_table() -> PriceTable {
     let official = crate::prices::current();
     PriceTable {

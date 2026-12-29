@@ -3161,18 +3161,17 @@ pub fn parse_grok_timeline(
                 .map(|(stats, model)| (Some(stats.clone()), model.clone()))
                 .unwrap_or((None, current_model.clone()));
             current_model = model.clone();
-            if !reply.is_empty() || tokens.is_some() {
-                timeline.push(TimelineItem::AgentReply {
-                    timestamp,
-                    reply,
-                    reasoning,
-                    turn_no: current_turn,
-                    model,
-                    tokens,
-                    duration_ms: None,
-                    reasoning_effort: None,
-                });
-            }
+            // 沒有文字也要佔一個位置：搜尋索引沒有用量資料，略過就會對不上。畫面不會顯示它。
+            timeline.push(TimelineItem::AgentReply {
+                timestamp,
+                reply,
+                reasoning,
+                turn_no: current_turn,
+                model,
+                tokens,
+                duration_ms: None,
+                reasoning_effort: None,
+            });
             current_turn = 0;
         }
     }
@@ -3190,18 +3189,17 @@ pub fn parse_grok_timeline(
             .get(&current_turn)
             .map(|(stats, model)| (Some(stats.clone()), model.clone()))
             .unwrap_or((None, current_model.clone()));
-        if !reply.is_empty() || tokens.is_some() {
-            timeline.push(TimelineItem::AgentReply {
-                timestamp: last_timestamp,
-                reply,
-                reasoning,
-                turn_no: current_turn,
-                model,
-                tokens,
-                duration_ms: None,
-                reasoning_effort: None,
-            });
-        }
+        // 沒有文字也要佔一個位置：搜尋索引沒有用量資料，略過就會對不上。畫面不會顯示它。
+        timeline.push(TimelineItem::AgentReply {
+            timestamp: last_timestamp,
+            reply,
+            reasoning,
+            turn_no: current_turn,
+            model,
+            tokens,
+            duration_ms: None,
+            reasoning_effort: None,
+        });
     }
 
     metadata.insert(
@@ -3376,18 +3374,17 @@ fn parse_pi_family_timeline(
 
                 let reply = reply_parts.join("");
                 let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join(""));
-                if !reply.is_empty() || tokens.is_some() {
-                    timeline.push(TimelineItem::AgentReply {
-                        timestamp,
-                        reply,
-                        reasoning,
-                        turn_no,
-                        model,
-                        tokens,
-                        duration_ms: None,
-                        reasoning_effort: None,
-                    });
-                }
+                // 沒有文字也要佔一個位置：搜尋索引沒有用量資料，略過就會對不上。畫面不會顯示它。
+                timeline.push(TimelineItem::AgentReply {
+                    timestamp,
+                    reply,
+                    reasoning,
+                    turn_no,
+                    model,
+                    tokens,
+                    duration_ms: None,
+                    reasoning_effort: None,
+                });
             }
             "toolResult" => {
                 let call_id = message
@@ -3868,7 +3865,8 @@ pub fn parse_mcode_timeline(
 
                 let reply = reply_parts.join("");
                 let reasoning = (!reasoning_parts.is_empty()).then(|| reasoning_parts.join(""));
-                if !reply.is_empty() || tokens.is_some() {
+                // 只看檔案裡有沒有用量。搜尋索引沒有資料庫的用量，用它判斷會讓位置對不上。
+                if !reply.is_empty() || billable.is_some() {
                     timeline.push(TimelineItem::AgentReply {
                         timestamp,
                         reply,
@@ -4123,21 +4121,9 @@ mod antigravity_tests {
 #[cfg(test)]
 mod pi_family_tests {
     use super::*;
-    use std::io::Write;
 
-    fn make_reader(lines: &[&str]) -> BufReader<File> {
-        let path = std::env::temp_dir().join(format!(
-            "token-usage-insights-pi-timeline-test-{}-{}",
-            std::process::id(),
-            lines.len()
-        ));
-        let mut file = File::create(&path).unwrap();
-        for line in lines {
-            writeln!(file, "{line}").unwrap();
-        }
-        let file = File::open(&path).unwrap();
-        std::fs::remove_file(&path).ok();
-        BufReader::new(file)
+    fn make_reader(lines: &[&str]) -> impl BufRead {
+        std::io::Cursor::new(lines.join("\n"))
     }
 
     #[test]
@@ -4189,6 +4175,24 @@ mod pi_family_tests {
             tool_step,
             Some(("file.txt".to_string(), "success".to_string()))
         );
+    }
+
+    /// 搜尋索引沒有用量資料，兩邊的位置仍要相同。
+    #[test]
+    fn a_reply_without_text_takes_a_place_with_or_without_usage() {
+        let lines = [
+            r#"{"type":"message","message":{"role":"user","content":"go"}}"#,
+            r#"{"type":"message","message":{"role":"assistant","content":[{"type":"toolCall","id":"c","name":"bash","arguments":{}}],"model":"m","usage":{"input":1}}}"#,
+            r#"{"type":"message","message":{"role":"user","content":"more"}}"#,
+        ];
+        let known = HashMap::from([(1u32, (TokenStats::default(), "m".to_string()))]);
+        let places = [HashMap::new(), known].map(|stats| {
+            let (mut timeline, mut metadata) = (Vec::new(), HashMap::new());
+            parse_pi_timeline(make_reader(&lines), &stats, &mut timeline, &mut metadata);
+            let is_last = |item: &TimelineItem| matches!(item, TimelineItem::UserPrompt { prompt, .. } if prompt == "more");
+            timeline.iter().position(is_last)
+        });
+        assert_eq!(places, [Some(3), Some(3)]);
     }
 
     #[test]

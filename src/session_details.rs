@@ -5,8 +5,7 @@ use std::{collections::HashMap, path::Path};
 use crate::{
     db::{self, TokenStats},
     session_files::{
-        resolve_session_file_path, SessionFileError, SessionFileReason,
-        SessionFileResolutionContext,
+        resolve_session_files, SessionFileError, SessionFileReason, SessionFileResolutionContext,
     },
     timeline::{
         parse_antigravity_timeline, parse_claude_timeline, parse_codex_timeline,
@@ -16,15 +15,45 @@ use crate::{
     },
 };
 
+/// 每一輪的用量與模型。
+pub(crate) type TurnStats = HashMap<u32, (TokenStats, String)>;
 type TimelineMetadata = HashMap<String, serde_json::Value>;
 type SessionTimelineResult = Result<(Vec<TimelineItem>, TimelineMetadata), (StatusCode, String)>;
 
-pub(crate) struct SessionDetailsError {
-    pub status: StatusCode,
-    pub payload: serde_json::Value,
+#[derive(Debug)]
+pub struct SessionDetailsError {
+    pub(crate) status: StatusCode,
+    pub(crate) payload: serde_json::Value,
+}
+
+/// 一段對話：中繼資料，以及和網頁收到的內容相同的事件。
+#[derive(Debug)]
+pub struct SessionDetails {
+    pub metadata: HashMap<String, serde_json::Value>,
+    pub timeline: Vec<SessionEvent>,
+}
+
+/// 哪一段對話。同一個編號可能出現在不同來源，或同時是主會話與子代理。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionRef {
+    pub assistant: String,
+    pub session_id: String,
+    pub source_kind: Option<String>,
+    pub source_dir_key: Option<String>,
+    /// `None` 不限制；空字串只找主會話。
+    pub parent_session_id: Option<String>,
 }
 
 impl SessionDetailsError {
+    /// `no_events_yet`、`file_missing` 或 `content_unavailable`；其他失敗沒有。
+    pub fn reason(&self) -> Option<&str> {
+        self.payload["reason"].as_str()
+    }
+
+    pub fn message(&self) -> &str {
+        self.payload["error"].as_str().unwrap_or_default()
+    }
+
     fn new(status: StatusCode, error: impl Into<String>) -> Self {
         Self {
             status,
@@ -56,7 +85,7 @@ impl From<SessionFileError> for SessionDetailsError {
     }
 }
 
-pub(crate) fn parse_session_timeline_file(
+fn parse_session_timeline_file(
     assistant: &str,
     source_kind: &str,
     filepath: &Path,
@@ -125,6 +154,54 @@ pub(crate) fn parse_session_timeline_file(
     Ok((timeline, metadata))
 }
 
+/// 依序讀取一段對話的所有記錄檔，接成一條時間軸。
+///
+/// 搜尋索引記的是這裡的位置，所以建索引與顯示對話都要走這裡。
+pub(crate) fn read_transcripts(
+    assistant: &str,
+    source_kind: &str,
+    files: &[(&Path, &TurnStats)],
+    copilot_turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
+    copilot_agent_filter: Option<&str>,
+    copilot_session_model: Option<&str>,
+) -> SessionTimelineResult {
+    let mut whole = Vec::new();
+    let mut facts = HashMap::new();
+    let mut turns = 0;
+    for (ix, (path, stats)) in files.iter().enumerate() {
+        let (mut timeline, metadata) = parse_session_timeline_file(
+            assistant,
+            source_kind,
+            path,
+            stats,
+            copilot_turn_call_checkpoints,
+            copilot_agent_filter,
+            copilot_session_model,
+        )?;
+        if ix > 0 {
+            // 續接的檔案會再寫一次開頭與系統指示。
+            timeline.retain(|item| match item {
+                TimelineItem::SystemStatus { status_type, .. } => {
+                    !matches!(status_type.as_str(), "session_start" | "system_prompt")
+                }
+                _ => true,
+            });
+        }
+        let before = turns;
+        for item in &mut timeline {
+            if let TimelineItem::UserPrompt { turn_no, .. }
+            | TimelineItem::AgentReply { turn_no, .. } = item
+            {
+                *turn_no += before;
+                turns = turns.max(*turn_no);
+            }
+        }
+        whole.append(&mut timeline);
+        facts.extend(metadata);
+    }
+    Ok((whole, facts))
+}
+
 fn get_git_info(cwd: &str) -> (Option<String>, Option<String>) {
     let path = Path::new(cwd);
     if !path.exists() {
@@ -146,13 +223,13 @@ fn get_git_info(cwd: &str) -> (Option<String>, Option<String>) {
     )
 }
 
-#[derive(Serialize)]
-struct LegacyEventWrapper {
-    event_type: String,
-    event_data: serde_json::Value,
+#[derive(Debug, Serialize)]
+pub struct SessionEvent {
+    pub event_type: String,
+    pub event_data: serde_json::Value,
 }
 
-fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEventWrapper> {
+fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<SessionEvent> {
     timeline
         .into_iter()
         .map(|item| match item {
@@ -177,7 +254,7 @@ fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEv
                 } else {
                     &prompt
                 };
-                LegacyEventWrapper {
+                SessionEvent {
                     event_type: "UserPrompt".to_string(),
                     event_data: serde_json::json!({
                         "timestamp": timestamp,
@@ -206,7 +283,7 @@ fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEv
                         "<details><summary>🧠 LLM Reasoning Process</summary>\n{reasoning}\n</details>\n\n{reply}"
                     )
                 });
-                LegacyEventWrapper {
+                SessionEvent {
                     event_type: "AssistantReply".to_string(),
                     event_data: serde_json::json!({
                         "timestamp": timestamp,
@@ -243,7 +320,7 @@ fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEv
                 } else {
                     format!("Stdout:\n{stdout}\n\nStderr:\n{stderr}")
                 };
-                LegacyEventWrapper {
+                SessionEvent {
                     event_type: "ToolStep".to_string(),
                     event_data: serde_json::json!({
                         "timestamp": timestamp,
@@ -264,7 +341,7 @@ fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEv
                 timestamp,
                 status_type,
                 message,
-            } => LegacyEventWrapper {
+            } => SessionEvent {
                 event_type: "SystemStatus".to_string(),
                 event_data: serde_json::json!({
                     "timestamp": timestamp,
@@ -272,7 +349,7 @@ fn legacy_timeline(assistant: &str, timeline: Vec<TimelineItem>) -> Vec<LegacyEv
                     "message": message,
                 }),
             },
-            TimelineItem::Reasoning { timestamp, reasoning } => LegacyEventWrapper {
+            TimelineItem::Reasoning { timestamp, reasoning } => SessionEvent {
                 event_type: "Reasoning".to_string(),
                 event_data: serde_json::json!({
                     "timestamp": timestamp,
@@ -302,23 +379,44 @@ pub(crate) fn load_session_details(
     source_dir_key: Option<String>,
     parent_session_id: Option<String>,
 ) -> Result<serde_json::Value, SessionDetailsError> {
-    let parent_scope = match parent_session_id.as_deref() {
+    let conn = db::get_db_conn()
+        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let session = SessionRef {
+        assistant,
+        session_id,
+        source_kind: requested_source_kind,
+        source_dir_key,
+        parent_session_id,
+    };
+    let details = read_session(&conn, &session)?;
+    Ok(serde_json::json!({
+        "session_id": session.session_id,
+        "metadata": details.metadata,
+        "timeline": details.timeline,
+    }))
+}
+
+/// 還原一段對話。只讀資料庫與記錄檔，原生面板可以用唯讀連線呼叫。
+pub fn read_session(
+    conn: &rusqlite::Connection,
+    session: &SessionRef,
+) -> Result<SessionDetails, SessionDetailsError> {
+    let (assistant, session_id) = (&session.assistant, &session.session_id);
+    let parent_scope = match session.parent_session_id.as_deref() {
         None => db::ParentSessionScope::Unfiltered,
         Some("") => db::ParentSessionScope::RootOnly,
         Some(parent) => db::ParentSessionScope::ChildOf(parent),
     };
-    let conn = db::get_db_conn()
-        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let lookup = db::get_session_assistant_and_transcript_in_parent_scope(
-        &conn,
-        &assistant,
-        &session_id,
-        requested_source_kind.as_deref(),
-        source_dir_key.as_deref(),
+        conn,
+        assistant,
+        session_id,
+        session.source_kind.as_deref(),
+        session.source_dir_key.as_deref(),
         parent_scope,
     )
     .map_err(|error| SessionDetailsError::new(StatusCode::NOT_FOUND, error))?;
-    if lookup.assistant_type != assistant {
+    if lookup.assistant_type != *assistant {
         return Err(SessionDetailsError::new(
             StatusCode::NOT_FOUND,
             "找不到該會話資料或助理類型不符",
@@ -334,7 +432,7 @@ pub(crate) fn load_session_details(
             )
         })?;
         Some(
-            db::get_usage_source_directory(&conn, &lookup.assistant_type, &lookup.source_kind, key)
+            db::get_usage_source_directory(conn, &lookup.assistant_type, &lookup.source_kind, key)
                 .map_err(|error| {
                     SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
                 })?
@@ -350,10 +448,12 @@ pub(crate) fn load_session_details(
         None
     };
 
-    let filepath = resolve_session_file_path(
-        &lookup.assistant_type,
-        &session_id,
-        lookup.transcript_path.as_deref(),
+    let transcripts = lookup
+        .transcripts(conn, session_id, parent_scope)
+        .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let files = resolve_session_files(
+        (&lookup.assistant_type, session_id),
+        &transcripts,
         &lookup.source_kind,
         SessionFileResolutionContext {
             copilot_app_source_dir: copilot_app_source_dir.as_deref(),
@@ -361,7 +461,7 @@ pub(crate) fn load_session_details(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if !filepath.exists() {
+    if !files.iter().any(|(_, path)| path.exists()) {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -372,9 +472,9 @@ pub(crate) fn load_session_details(
             };
             let directory_id =
                 if matches!(lookup.source_kind.as_str(), "copilot-app" | "copilot-cli") {
-                    lookup.parent_session_id.as_deref().unwrap_or(&session_id)
+                    lookup.parent_session_id.as_deref().unwrap_or(session_id)
                 } else {
-                    &session_id
+                    session_id
                 };
             base_dir.join("session-state").join(directory_id).exists()
         } else {
@@ -392,7 +492,7 @@ pub(crate) fn load_session_details(
     }
 
     let session_data = lookup
-        .load_data_in_parent_scope(&conn, &session_id, parent_scope)
+        .load_data_in_parent_scope(conn, session_id, parent_scope)
         .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let session_cwd = session_data.cwd;
     let session_model = session_data.model;
@@ -402,11 +502,24 @@ pub(crate) fn load_session_details(
         && matches!(lookup.source_kind.as_str(), "copilot-app" | "copilot-cli"))
     .then_some(lookup.agent_nickname.as_deref())
     .flatten();
-    let (timeline, mut metadata) = parse_session_timeline_file(
+    // 續接的檔案各自從第 1 輪算起，用量也要分開。
+    let mut stats = Vec::new();
+    if files.len() > 1 {
+        for (path, _) in &files {
+            let path = path.unwrap_or_default();
+            let found = lookup.transcript_stats(conn, session_id, parent_scope, path);
+            stats.push(found.map_err(|error| {
+                SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
+            })?);
+        }
+    }
+    let files: Vec<_> = (files.iter().enumerate())
+        .map(|(ix, (_, path))| (path.as_path(), stats.get(ix).unwrap_or(&db_entries)))
+        .collect();
+    let (timeline, mut metadata) = read_transcripts(
         &lookup.assistant_type,
         &lookup.source_kind,
-        &filepath,
-        &db_entries,
+        &files,
         Some(&session_data.turn_call_checkpoints),
         agent_filter,
         session_model.as_deref(),
@@ -489,11 +602,10 @@ pub(crate) fn load_session_details(
         total_reasoning_tokens.into(),
     );
 
-    Ok(serde_json::json!({
-        "session_id": session_id,
-        "metadata": metadata,
-        "timeline": legacy_timeline(&assistant, timeline),
-    }))
+    Ok(SessionDetails {
+        metadata,
+        timeline: legacy_timeline(assistant, timeline),
+    })
 }
 
 #[cfg(test)]

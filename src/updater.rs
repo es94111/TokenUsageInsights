@@ -1133,6 +1133,17 @@ fn get_process_cwd_with_retry(pid: u32) -> Option<PathBuf> {
     None
 }
 
+/// 這個 PID 是不是本專案的程式。查不到時當成不是。
+pub(crate) fn is_dashboard_program(pid: u32) -> bool {
+    get_process_exe_path(pid).is_some_and(|path| is_dashboard_file(&path))
+}
+
+/// 更新後，舊的執行檔在 Linux 上會多出「 (deleted)」。
+fn is_dashboard_file(path: &Path) -> bool {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    name.starts_with(env!("CARGO_PKG_NAME"))
+}
+
 fn is_dashboard_server_process(pid: u32, server_pids: &std::collections::HashSet<u32>) -> bool {
     if let Some(cmdline) = get_process_cmdline_with_retry(pid) {
         if cmdline.iter().skip(1).any(|arg| is_cli_subcommand(arg)) {

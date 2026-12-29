@@ -68,6 +68,14 @@ pub(crate) fn expand_common_prefix(path: PathBuf) -> PathBuf {
     path
 }
 
+/// macOS 的 App 把資源放在執行檔隔壁的 `Resources`。
+fn bundled(executable: &Path) -> Option<PathBuf> {
+    let programs = executable.parent()?;
+    let contents = programs.parent()?;
+    let is_app = programs.ends_with("Contents/MacOS");
+    is_app.then(|| contents.join("Resources"))
+}
+
 /// Locate a release resource independently of the process working directory.
 pub fn find_resource(relative: impl AsRef<Path>) -> Option<PathBuf> {
     let relative = relative.as_ref();
@@ -76,9 +84,15 @@ pub fn find_resource(relative: impl AsRef<Path>) -> Option<PathBuf> {
     }
 
     let mut roots = Vec::new();
+    // App 自己帶的那一份優先；建置時的專案資料夾之後可能會搬走。
+    if let Ok(executable) = std::env::current_exe() {
+        roots.extend(bundled(&executable));
+    }
     if let Some(manifest_dir) = std::env::var_os("CARGO_MANIFEST_DIR") {
         roots.push(PathBuf::from(manifest_dir));
     }
+    // 正式版不記住建置時的專案資料夾，那是別人電腦裡的路徑。
+    #[cfg(debug_assertions)]
     if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
         roots.push(PathBuf::from(manifest_dir));
     }
@@ -144,6 +158,15 @@ mod tests {
     // warning (which is a hard error under `-D warnings`) on other platforms.
     #[cfg(windows)]
     use super::*;
+
+    #[test]
+    fn an_app_brings_its_own_resources() {
+        let find = |path: &str| super::bundled(std::path::Path::new(path));
+        let found = find("/Applications/Token.app/Contents/MacOS/token-panel");
+        let resources = std::path::PathBuf::from("/Applications/Token.app/Contents/Resources");
+        assert_eq!(found, Some(resources));
+        assert_eq!(find("/usr/local/bin/token-panel"), None);
+    }
 
     #[test]
     fn verbatim_drive_prefix_is_stripped() {

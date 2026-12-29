@@ -17,7 +17,7 @@ use tower_http::services::ServeDir;
 use tower_http::set_header::SetResponseHeaderLayer;
 
 use token_usage_insights::{
-    browser, cli, config, db, handlers::*, paths, prices, pricing, session_search, sync, updater,
+    browser, cli, collect, config, db, handlers::*, paths, prices, pricing, sync, updater,
 };
 
 const MAX_IMPORT_PAYLOAD_BYTES: usize = 200_000_000;
@@ -180,16 +180,7 @@ fn spawn_usage_sync_task() -> UsageSyncTask {
                 if should_migrate {
                     db::migrate_old_databases(&mut conn)?;
                 }
-                db::sync_usage_logs_with_cancel(&mut conn, &|| *cancel_rx.borrow())?;
-                if !*cancel_rx.borrow() {
-                    if let Err(err) =
-                        session_search::sync_search_index_with_cancel(&mut conn, &|| {
-                            *cancel_rx.borrow()
-                        })
-                    {
-                        eprintln!("⚠️ 背景搜尋索引同步失敗: {err}");
-                    }
-                }
+                collect::collect(&mut conn, &|| *cancel_rx.borrow())?;
                 Ok::<(), String>(())
             })
             .await;
@@ -441,6 +432,7 @@ async fn main() {
             std::process::exit(1);
         });
     println!("🌐 服務綁定位址: {bind_address}");
+    collect::announce(listener.local_addr().unwrap_or(bind_address));
     announce_additional_sources();
     prices::feed::load_saved();
     pricing::announce_own_prices();
@@ -512,6 +504,7 @@ async fn main() {
     usage_sync_task.shutdown().await;
     auto_sync.shutdown().await;
 
+    collect::leave();
     drop(pid_guard);
 
     let shutdown_reason = shutdown_reason_task

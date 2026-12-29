@@ -15,10 +15,13 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 
 /// 依平台產生 `statusLine.command` 字串。
 ///
-/// 非 Windows 平台直接回傳腳本路徑（由 shell 執行 `.sh`）。
+/// 其他平台由 shell 執行 `.sh`；路徑含空白或特殊字元時加上單引號，否則找不到檔案。
 pub fn statusline_command(script_path: &str, assistant: &str, windows: bool) -> String {
     if !windows {
-        return script_path.to_string();
+        if is_simple_command_token(script_path) {
+            return script_path.to_string();
+        }
+        return format!("'{}'", script_path.replace('\'', "'\\''"));
     }
 
     let normalized_path = normalize_windows_script_path(script_path);
@@ -80,6 +83,17 @@ mod tests {
             .map(u16::from_le_bytes)
             .collect();
         String::from_utf16(&units).expect("valid UTF-16LE")
+    }
+
+    #[test]
+    fn other_platforms_quote_paths_the_shell_would_split() {
+        let command = |path| statusline_command(path, "copilot", false);
+        assert_eq!(
+            command("/Users/me/.copilot/statusline.sh"),
+            "/Users/me/.copilot/statusline.sh"
+        );
+        assert_eq!(command("/Users/me/my dir/s.sh"), "'/Users/me/my dir/s.sh'");
+        assert_eq!(command("/it's $HOME/s.sh"), "'/it'\\''s $HOME/s.sh'");
     }
 
     #[test]

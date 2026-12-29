@@ -138,8 +138,13 @@ pub struct SessionSummary {
 #[derive(Serialize)]
 pub struct RawUsageEntry {
     pub assistant_type: String,
+    /// `delta_tokens` 是這一列實際計入的用量，加總等於會話的總量；沒有計入的列是 0。
     #[serde(flatten)]
     pub entry: UsageEntry,
+    /// 這一列依當時價格計算的費用。
+    pub cost_usd: f64,
+    pub estimated_cost_usd: f64,
+    pub unpriced_tokens: u64,
 }
 
 #[derive(Serialize)]
@@ -150,7 +155,7 @@ pub struct UsageDetailsResponse {
     pub sessions: Vec<SessionSummary>,
     pub raw_entries: Vec<RawUsageEntry>,
     pub models: Vec<MonthlyModelSummary>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -227,7 +232,7 @@ pub struct MonthlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]
@@ -254,7 +259,7 @@ pub struct YearlyDetailsResponse {
     pub projects: Vec<MonthlyProjectSummary>,
     pub models: Vec<MonthlyModelSummary>,
     pub agent_breakdown: BTreeMap<String, AgentBreakdown>,
-    pub(crate) devices: Vec<DeviceUsage>,
+    pub devices: Vec<DeviceUsage>,
 }
 
 #[derive(Serialize)]

@@ -856,7 +856,7 @@ pub fn get_db_conn() -> Result<Connection, String> {
     let dir = get_insights_dir();
     fs::create_dir_all(&dir).map_err(|error| format!("無法建立資料庫目錄 {:?}: {}", dir, error))?;
     allow_only_the_owner(&dir);
-    let db_path = dir.join("token_usage_insights.db");
+    let db_path = database_path();
 
     // Automatically move old centralized database if it exists in the legacy folder
     if !db_path.exists() {
@@ -876,7 +876,12 @@ pub fn get_db_conn() -> Result<Connection, String> {
         }
     }
 
-    let conn = Connection::open(&db_path).map_err(|e| format!("無法開啟資料庫: {}", e))?;
+    open_database(&db_path)
+}
+
+/// 可以寫入的連線。其他程式正在寫入時會等一段時間。
+pub fn open_database(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = Connection::open(path).map_err(|e| format!("無法開啟資料庫: {}", e))?;
     let _ = conn.busy_timeout(std::time::Duration::from_millis(15000));
     let _ = conn.execute_batch(
         "PRAGMA journal_mode = WAL;
@@ -884,6 +889,26 @@ pub fn get_db_conn() -> Result<Connection, String> {
          PRAGMA temp_store = MEMORY;",
     );
     Ok(conn)
+}
+
+/// 桌面程式匯入與撤銷用的連線。
+///
+/// 已經有資料時不更新結構：正在執行的看板可能是舊版，升級由看板或收集時處理。
+pub fn open_existing(path: &std::path::Path) -> Result<Connection, String> {
+    let conn = open_database(path)?;
+    let known = "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'import_batches')";
+    let known = conn
+        .query_row(known, [], |row| row.get::<_, bool>(0))
+        .map_err(|error| format!("無法讀取資料庫: {error}"))?;
+    if !known {
+        init_db(&conn)?;
+    }
+    Ok(conn)
+}
+
+/// 看板與原生面板共用的資料庫。
+pub fn database_path() -> PathBuf {
+    get_insights_dir().join("token_usage_insights.db")
 }
 
 /// Initialize SQLite DB tables and indexes
@@ -1555,6 +1580,12 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             index_version INTEGER NOT NULL DEFAULT 1
         );
 
+        CREATE TABLE IF NOT EXISTS search_index_progress (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            indexed INTEGER NOT NULL,
+            total INTEGER NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS search_documents (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             session_key TEXT NOT NULL,
@@ -1603,6 +1634,51 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("建立全域搜尋索引表失敗: {error}"))?;
 
+    track_usage_changes(conn)
+}
+
+/// 每一筆用量寫入時，`usage_revision` 就加一，桌面程式才知道畫面需不需要更新。
+///
+/// 只看列數與 Token 加總會漏掉補上的模型名稱、更正的日期或目錄。放在資料庫裡，所有寫入
+/// 的地方才不會漏掉。更新時只有內容真的不同才算。
+fn track_usage_changes(conn: &Connection) -> Result<(), String> {
+    let describe = |error: rusqlite::Error| format!("建立用量變更記錄失敗: {error}");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS usage_revision (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            value INTEGER NOT NULL
+         );
+         INSERT OR IGNORE INTO usage_revision VALUES (1, 0);
+         -- 每個資料庫檔案自己的編號，重建後會不同。
+         CREATE TABLE IF NOT EXISTS usage_database (id INTEGER NOT NULL);
+         INSERT INTO usage_database
+            SELECT random() WHERE NOT EXISTS (SELECT 1 FROM usage_database);",
+    )
+    .map_err(describe)?;
+    let bump = "UPDATE usage_revision SET value = value + 1 WHERE id = 1;";
+    for table in ["usage_entries", "remote_usage_entries", "sync_devices"] {
+        let columns = (conn.prepare(&format!("PRAGMA table_info({table})")))
+            .and_then(|mut statement| {
+                let names = statement.query_map([], |row| row.get::<_, String>(1))?;
+                names.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .map_err(describe)?;
+        let changed = (columns.iter())
+            .map(|column| format!("old.{column} IS NOT new.{column}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        // 之後的版本可能增加欄位，所以每次開啟都重新建立。
+        conn.execute_batch(&format!(
+            "DROP TRIGGER IF EXISTS trg_{table}_revision_u;
+             CREATE TRIGGER IF NOT EXISTS trg_{table}_revision_i
+                AFTER INSERT ON {table} BEGIN {bump} END;
+             CREATE TRIGGER IF NOT EXISTS trg_{table}_revision_d
+                AFTER DELETE ON {table} BEGIN {bump} END;
+             CREATE TRIGGER trg_{table}_revision_u
+                AFTER UPDATE ON {table} WHEN {changed} BEGIN {bump} END;"
+        ))
+        .map_err(describe)?;
+    }
     Ok(())
 }
 
@@ -9109,7 +9185,8 @@ pub(crate) struct SearchableSessionMeta {
     pub source_kind: String,
     pub source_dir_key: Option<String>,
     pub parent_session_id: Option<String>,
-    pub transcript_path: Option<String>,
+    /// 由舊到新；續接的 Codex 對話才會有好幾個。
+    pub transcripts: Vec<String>,
     pub session_name: Option<String>,
     pub cwd: Option<String>,
     pub agent_nickname: Option<String>,
@@ -9185,9 +9262,7 @@ pub(crate) fn list_all_searchable_sessions(
         };
 
         if let Some(existing) = map.get_mut(&key) {
-            if existing.transcript_path.is_none() && transcript_path.is_some() {
-                existing.transcript_path = transcript_path;
-            }
+            add_transcript(&mut existing.transcripts, &assistant_type, transcript_path);
             if session_name.is_some() {
                 existing.session_name = session_name;
             }
@@ -9211,7 +9286,7 @@ pub(crate) fn list_all_searchable_sessions(
                     source_kind,
                     source_dir_key,
                     parent_session_id,
-                    transcript_path,
+                    transcripts: transcript_path.into_iter().collect(),
                     session_name,
                     cwd,
                     agent_nickname,
@@ -9231,6 +9306,14 @@ pub(crate) fn list_all_searchable_sessions(
             .then_with(|| a.session_id.cmp(&b.session_id))
     });
     Ok(sessions)
+}
+
+/// 記下新的記錄檔。只有 Codex 續接的對話需要讀好幾個。
+pub(crate) fn add_transcript(paths: &mut Vec<String>, assistant: &str, path: Option<String>) {
+    let wanted = paths.is_empty() || assistant == "codex";
+    if let Some(path) = path.filter(|path| wanted && !paths.contains(path)) {
+        paths.push(path);
+    }
 }
 
 fn entry_date_from_timestamp(timestamp: &str) -> Option<&str> {
@@ -9514,7 +9597,7 @@ pub fn import_usage_day_entries(
     let mut skipped_conflicts = 0usize;
 
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("建立匯入交易失敗: {}", e))?;
     tx.execute(
         "INSERT INTO import_batches (
@@ -9575,6 +9658,8 @@ pub fn import_usage_day_entries(
         }
         let normalized_id = normalize_import_source_id(import_source_id.as_deref());
         let record_date = entry_date_from_timestamp(&entry.timestamp)
+            // 不存在的日期（例如 2026-13-45）會讓月份選單多出不存在的月份。
+            .filter(|date| chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok())
             .ok_or_else(|| "無效的 timestamp 格式，無法取得日期".to_string())?
             .to_string();
         let mut source_kind = entry
@@ -9900,7 +9985,7 @@ pub fn rollback_usage_import_batch(
     batch_id: &str,
 ) -> Result<UsageImportRollbackSummary, String> {
     let tx = conn
-        .transaction()
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("建立撤銷交易失敗: {e}"))?;
     let rolled_back_at = match tx.query_row(
         "SELECT rolled_back_at
@@ -10161,6 +10246,56 @@ pub struct SessionData {
 }
 
 impl SessionLookup {
+    /// 這段對話的記錄檔，由舊到新。Codex 每次續接都會換一個新檔案，內容不重複。
+    pub(crate) fn transcripts(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        parent_scope: ParentSessionScope<'_>,
+    ) -> Result<Vec<String>, String> {
+        if self.assistant_type != "codex" {
+            return Ok(self.transcript_path.clone().into_iter().collect());
+        }
+        let mut sql = String::from(
+            "SELECT transcript_path FROM usage_entries
+             WHERE assistant_type = ? AND session_id = ? AND source_kind = ?
+               AND source_dir_key IS ? AND transcript_path <> ''",
+        );
+        let text = |text: &str| rusqlite::types::Value::Text(text.to_string());
+        let mut values = vec![
+            text(&self.assistant_type),
+            text(session_id),
+            text(&self.source_kind),
+            self.source_dir_key.clone().into(),
+        ];
+        parent_scope.push_filter(&mut sql, &mut values);
+        sql.push_str(" GROUP BY transcript_path ORDER BY MIN(timestamp), transcript_path");
+        let describe = |error: rusqlite::Error| format!("查詢會話的記錄檔失敗: {error}");
+        let mut query = conn.prepare(&sql).map_err(describe)?;
+        let paths = query
+            .query_map(rusqlite::params_from_iter(values), |row| row.get(0))
+            .map_err(describe)?;
+        paths.collect::<Result<_, _>>().map_err(describe)
+    }
+
+    /// 某一個記錄檔裡每個回合的用量。
+    pub(crate) fn transcript_stats(
+        &self,
+        conn: &rusqlite::Connection,
+        session_id: &str,
+        parent_scope: ParentSessionScope<'_>,
+        transcript: &str,
+    ) -> Result<HashMap<u32, (TokenStats, String)>, String> {
+        turn_token_stats(
+            conn,
+            (&self.assistant_type, session_id),
+            Some(&self.source_kind),
+            self.source_dir_key.as_deref(),
+            parent_scope,
+            Some(transcript),
+        )
+    }
+
     /// Legacy entry point preserving the pre-existing behaviour for callers
     /// that do not pass a parent ([`ParentSessionScope::Unfiltered`]).
     #[allow(dead_code)] // 保留既有 load_data 呼叫介面（既有測試仍在使用）；正式路徑一律改走 load_data_in_parent_scope。
@@ -10795,6 +10930,25 @@ pub fn get_session_turns_token_stats_in_parent_scope(
     source_dir_key: Option<&str>,
     parent_scope: ParentSessionScope<'_>,
 ) -> Result<HashMap<u32, (TokenStats, String)>, String> {
+    turn_token_stats(
+        conn,
+        (assistant, session_id),
+        source_kind,
+        source_dir_key,
+        parent_scope,
+        None,
+    )
+}
+
+/// `transcript` 只計算某一個記錄檔的回合。續接的對話每個檔案都從第 1 回合算起。
+fn turn_token_stats(
+    conn: &rusqlite::Connection,
+    (assistant, session_id): (&str, &str),
+    source_kind: Option<&str>,
+    source_dir_key: Option<&str>,
+    parent_scope: ParentSessionScope<'_>,
+    transcript: Option<&str>,
+) -> Result<HashMap<u32, (TokenStats, String)>, String> {
     let mut map: HashMap<u32, (TokenStats, String)> = HashMap::new();
     // None means source_dir_key IS NULL (non-App rows only), not "any source".
     // The legacy `source_kind = None` path MUST resolve a single
@@ -10836,6 +10990,10 @@ pub fn get_session_turns_token_stats_in_parent_scope(
         sql.push_str(" AND source_dir_key IS NULL");
     }
     parent_scope.push_filter(&mut sql, &mut params_vec);
+    if let Some(transcript) = transcript {
+        sql.push_str(" AND transcript_path = ?");
+        params_vec.push(rusqlite::types::Value::Text(transcript.to_string()));
+    }
     // Order by turn_no first so the per-turn map mirrors natural turn order.
     // Within the same turn_no, prefer main agent rows
     // (`(parent_session_id IS NULL) DESC` puts NULL/main rows ahead of
@@ -12466,6 +12624,25 @@ mod tests {
         let report = crate::reports::yearly(&conn, "2026", "all", &DeviceScope::Local).unwrap();
         let limit = crate::sync::MAX_COUNT as u64;
         assert_eq!(report.unwrap().summary.total_tokens, 2 * limit + 100);
+    }
+
+    #[test]
+    fn imports_with_a_date_that_does_not_exist_write_nothing() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        for bad in ["2026-13-45T00:00:00Z", "2026-02-30T00:00:00Z", "abcdefghij"] {
+            let mut record = sample_import_record();
+            record.entry.timestamp = bad.to_string();
+            let records = vec![sample_import_record(), record];
+            let metadata = UsageImportMetadata::default();
+            let result = import_usage_day_entries(&mut conn, "claude", "all", records, metadata);
+            assert!(result.is_err_and(|error| error.contains("日期")), "{bad}");
+        }
+        for table in ["usage_entries", "import_batches"] {
+            let count = format!("SELECT COUNT(*) FROM {table}");
+            let count: i64 = conn.query_row(&count, [], |row| row.get(0)).unwrap();
+            assert_eq!(count, 0, "{table}");
+        }
     }
 
     #[test]

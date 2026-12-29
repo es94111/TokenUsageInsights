@@ -7,7 +7,7 @@ use super::device::{self, LocalDevice};
 use super::folder::{self, PullStatus};
 use crate::db;
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{mpsc, Mutex, PoisonError};
@@ -26,7 +26,7 @@ const WAITING_ROUNDS_BEFORE_NOTICE: u32 = 3;
 /// 停機時最多等這麼久。檔案以改名完成寫入，資料庫使用交易，中途結束不會留下一半的資料。
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct AutoSyncStatus {
     /// 最近一次送出與讀取都正常的時間。
     pub last_success: Option<String>,
@@ -38,8 +38,37 @@ static STATUS: Mutex<AutoSyncStatus> = Mutex::new(AutoSyncStatus {
     error: None,
 });
 
-fn update_status(change: impl FnOnce(&mut AutoSyncStatus)) {
-    change(&mut STATUS.lock().unwrap_or_else(PoisonError::into_inner));
+fn update_status(change: impl FnOnce(&mut AutoSyncStatus)) -> AutoSyncStatus {
+    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    change(&mut status);
+    status.clone()
+}
+
+/// 桌面程式是另一個程式，要從資料庫讀看板最近一次的結果。
+const STATUS_KEY: &str = "auto_sync_status";
+
+fn save_status(conn: &Connection, status: &AutoSyncStatus) {
+    let saved = serde_json::to_string(status)
+        .map_err(|error| error.to_string())
+        .and_then(|text| db::set_system_metadata(conn, STATUS_KEY, &text));
+    if let Err(error) = saved {
+        eprintln!("⚠️ 無法記錄自動同步的結果: {error}");
+    }
+}
+
+/// 沒有開啟自動同步時回傳 `None`；開啟了但還沒有結果時，兩個欄位都是空的。
+pub fn saved_status(conn: &Connection) -> Option<AutoSyncStatus> {
+    match device::load() {
+        Ok(device) => device?.auto_sync_folder.map(|_| {
+            let saved = db::get_system_metadata(conn, STATUS_KEY).ok().flatten();
+            let saved = saved.and_then(|text| serde_json::from_str(&text).ok());
+            saved.unwrap_or_default()
+        }),
+        Err(error) => Some(AutoSyncStatus {
+            last_success: None,
+            error: Some(error),
+        }),
+    }
 }
 
 /// 沒有開啟自動同步時回傳 `None`。
@@ -110,11 +139,15 @@ fn run(stopped: &mpsc::Receiver<()>) {
         let Some(worker) = worker.as_mut().filter(|worker| worker.is_due(now)) else {
             continue;
         };
-        let error = match db::get_db_conn() {
-            Ok(mut conn) => worker.run(&mut conn, &device, now),
-            Err(error) => Some(error),
+        let conn = db::get_db_conn();
+        let (conn, error) = match conn {
+            Ok(mut conn) => {
+                let error = worker.run(&mut conn, &device, now);
+                (Some(conn), error)
+            }
+            Err(error) => (None, Some(error)),
         };
-        update_status(|status| {
+        let status = update_status(|status| {
             if let Some(error) = &error {
                 if status.error.as_ref() != Some(error) {
                     eprintln!("⚠️ 自動同步失敗: {error}");
@@ -125,6 +158,9 @@ fn run(stopped: &mpsc::Receiver<()>) {
             }
             status.error = error;
         });
+        if let Some(conn) = &conn {
+            save_status(conn, &status);
+        }
     }
 }
 
@@ -308,5 +344,22 @@ mod tests {
             setup.run(&mut worker, PULL_EVERY * WAITING_ROUNDS_BEFORE_NOTICE),
             None
         );
+    }
+
+    #[test]
+    fn another_program_reads_the_last_result() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        let read = || -> Option<AutoSyncStatus> {
+            let text = db::get_system_metadata(&conn, STATUS_KEY).unwrap()?;
+            serde_json::from_str(&text).ok()
+        };
+        assert_eq!(read(), None);
+        let failed = AutoSyncStatus {
+            last_success: Some("2026-12-24T15:00:00Z".into()),
+            error: Some("找不到共用資料夾".into()),
+        };
+        save_status(&conn, &failed);
+        assert_eq!(read(), Some(failed));
     }
 }

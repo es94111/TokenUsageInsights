@@ -5,13 +5,14 @@ use serde::{Deserialize, Serialize};
 use super::*;
 use crate::db::{self, UsageDayExportRecord};
 
+/// 匯出的檔案。
 #[derive(Serialize)]
-struct UsageDayExportResponse {
-    version: u8,
-    assistant: String,
-    date: String,
-    exported_at: String,
-    records: Vec<UsageDayExportRecord>,
+pub struct UsageFile {
+    pub version: u8,
+    pub assistant: String,
+    pub date: String,
+    pub exported_at: String,
+    pub records: Vec<UsageDayExportRecord>,
 }
 
 #[derive(Serialize)]
@@ -21,6 +22,8 @@ pub struct AppVersionResponse {
     pub syncing: bool,
     pub initial_sync_completed: bool,
     pub data_revision: u64,
+    /// 桌面程式用它確認這是不是同一個資料夾的看板。
+    pub data_dir: String,
 }
 
 pub async fn get_app_version() -> Json<AppVersionResponse> {
@@ -31,10 +34,11 @@ pub async fn get_app_version() -> Json<AppVersionResponse> {
         syncing: sync_status.syncing,
         initial_sync_completed: sync_status.initial_sync_completed,
         data_revision: sync_status.data_revision,
+        data_dir: db::get_insights_dir().to_string_lossy().into_owned(),
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct UsageDayImportRequest {
     #[serde(default)]
     pub assistant: Option<String>,
@@ -81,17 +85,8 @@ pub async fn trigger_manual_sync(Path(assistant): Path<String>) -> impl IntoResp
     }
 
     let sync_res = tokio::task::spawn_blocking(|| {
-        if let Ok(mut conn) = db::get_db_conn() {
-            db::sync_usage_logs(&mut conn)?;
-            if let Err(err) =
-                crate::session_search::sync_search_index_with_cancel(&mut conn, &|| false)
-            {
-                eprintln!("⚠️ 手動同步搜尋索引失敗: {err}");
-            }
-            Ok(())
-        } else {
-            Err("無法連接至 SQLite 資料庫".to_string())
-        }
+        let mut conn = db::get_db_conn()?;
+        crate::collect::collect(&mut conn, &|| false)
     })
     .await;
 
@@ -243,37 +238,87 @@ pub async fn export_usage_day(
     let date_clone = date.clone();
     let export_res = tokio::task::spawn_blocking(move || {
         let conn = db::get_db_conn()?;
-        let records = db::export_usage_period_entries(&conn, &assistant_clone, &date_clone)?;
-        Ok::<Vec<crate::db::UsageDayExportRecord>, String>(records)
+        export_usage(&conn, &assistant_clone, &date_clone)
     })
     .await
     .unwrap_or_else(|_| Err("導出任務執行失敗".to_string()));
 
     match export_res {
-        Ok(records) => {
-            if records.is_empty() {
-                (
-                    StatusCode::NOT_FOUND,
-                    Json(serde_json::json!({ "error": "指定資料範圍沒有可匯出的使用紀錄" })),
-                )
-                    .into_response()
-            } else {
-                let payload = UsageDayExportResponse {
-                    version: 1,
-                    assistant: assistant.clone(),
-                    date: date.clone(),
-                    exported_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
-                    records,
-                };
-                (StatusCode::OK, Json(payload)).into_response()
-            }
-        }
+        Ok(Some(file)) => (StatusCode::OK, Json(file)).into_response(),
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "指定資料範圍沒有可匯出的使用紀錄" })),
+        )
+            .into_response(),
         Err(err) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": err })),
         )
             .into_response(),
     }
+}
+
+/// 這台電腦某一天、某個月或某一年的用量；沒有資料時是 `None`。
+pub fn export_usage(
+    conn: &rusqlite::Connection,
+    assistant: &str,
+    period: &str,
+) -> Result<Option<UsageFile>, String> {
+    let records = db::export_usage_period_entries(conn, assistant, period)?;
+    Ok((!records.is_empty()).then(|| UsageFile {
+        version: 1,
+        assistant: assistant.to_string(),
+        date: period.to_string(),
+        exported_at: Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        records,
+    }))
+}
+
+/// 匯入的結果；檔案內容有問題時是 `Err(Rejected)`。
+pub enum ImportError {
+    Rejected(String),
+    Failed(String),
+}
+
+impl ImportError {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Rejected(message) | Self::Failed(message) => message,
+        }
+    }
+}
+
+/// 把檔案裡的用量加進資料庫。`confirmed_assistant` 要和檔案標示的來源相同。
+pub fn import_usage(
+    conn: &mut rusqlite::Connection,
+    assistant: &str,
+    fallback_date: &str,
+    payload: UsageDayImportRequest,
+) -> Result<db::UsageDayImportSummary, ImportError> {
+    let source_assistant = validate_import_assistant(
+        assistant,
+        payload.assistant.as_deref(),
+        payload.confirmed_assistant.as_deref(),
+    )
+    .map_err(ImportError::Rejected)?;
+    if payload.records.is_empty() {
+        return Err(ImportError::Rejected("匯入資料為空".to_string()));
+    }
+    let date = payload.date.filter(|value| !value.trim().is_empty());
+    let metadata = db::UsageImportMetadata {
+        source_assistant,
+        source_file_name: payload.source_file_name,
+    };
+    let date = date.unwrap_or_else(|| fallback_date.to_string());
+    db::import_usage_day_entries(conn, assistant, &date, payload.records, metadata).map_err(
+        |error| {
+            if error.contains("日期") || error.contains("無效") {
+                ImportError::Rejected(error)
+            } else {
+                ImportError::Failed(error)
+            }
+        },
+    )
 }
 
 pub async fn import_usage_day(
@@ -289,64 +334,22 @@ pub async fn import_usage_day(
             .into_response();
     }
 
-    let source_assistant = match validate_import_assistant(
-        &assistant,
-        payload.assistant.as_deref(),
-        payload.confirmed_assistant.as_deref(),
-    ) {
-        Ok(value) => value,
-        Err(err) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": err })),
-            )
-                .into_response();
-        }
-    };
-
-    let import_date = payload
-        .date
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or(date);
-
-    if payload.records.is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": "匯入資料為空" })),
-        )
-            .into_response();
-    }
-
-    let assistant_clone = assistant.clone();
-    let import_date_clone = import_date.clone();
-    let records = payload.records;
-    let source_file_name = payload.source_file_name;
     let import_res = tokio::task::spawn_blocking(move || {
-        let mut conn = db::get_db_conn()?;
-        let summary = db::import_usage_day_entries(
-            &mut conn,
-            &assistant_clone,
-            &import_date_clone,
-            records,
-            db::UsageImportMetadata {
-                source_assistant,
-                source_file_name,
-            },
-        )?;
-        Ok::<crate::db::UsageDayImportSummary, String>(summary)
+        let mut conn = db::get_db_conn().map_err(ImportError::Failed)?;
+        import_usage(&mut conn, &assistant, &date, payload)
     })
     .await
-    .unwrap_or_else(|_| Err("匯入任務執行失敗".to_string()));
+    .unwrap_or_else(|_| Err(ImportError::Failed("匯入任務執行失敗".to_string())));
 
     match import_res {
         Ok(summary) => (StatusCode::OK, Json(summary)).into_response(),
         Err(err) => {
-            let status = if err.contains("日期") || err.contains("無效") {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::INTERNAL_SERVER_ERROR
+            let status = match err {
+                ImportError::Rejected(_) => StatusCode::BAD_REQUEST,
+                ImportError::Failed(_) => StatusCode::INTERNAL_SERVER_ERROR,
             };
-            (status, Json(serde_json::json!({ "error": err }))).into_response()
+            let error = err.message();
+            (status, Json(serde_json::json!({ "error": error }))).into_response()
         }
     }
 }
