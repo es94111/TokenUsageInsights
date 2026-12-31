@@ -4,6 +4,16 @@
 
 ## [未發行]
 
+## [1.15.1] - 2026-12-31
+
+修正 S3 自動同步讀不到金鑰的問題。
+
+在 v1.15.0 的面板設定過 S3 的電腦，看板與面板都更新後，請開啟面板的「多台電腦同步（S3）」。macOS 詢問時輸入登入密碼並允許，或重新輸入金鑰再儲存一次。
+
+### 修正
+
+- 看板現在讀得到面板存進鑰匙圈的 S3 金鑰，會在背景自動同步。過去 macOS 只允許存入金鑰的那個程式讀取，所以只有在面板按「立即同步」才會同步。
+
 ## [1.15.0] - 2026-12-31
 
 多台 Mac 可以透過自己的 S3 儲存空間自動同步用量，並新增 macOS 原生桌面面板。
@@ -1515,7 +1525,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.0...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.1...HEAD
+[1.15.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.2...v1.15.0
 [1.14.2]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...v1.14.1
