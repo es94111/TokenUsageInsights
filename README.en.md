@@ -527,6 +527,21 @@ The data format matches the frontend and contains these fields:
 
 `import_source_id` forms a unique key together with `assistant_type`. Re-importing the same record is detected as a duplicate and skipped automatically, so it is not written to the database twice.
 
+#### Sync through S3 (macOS panel)
+
+Instead of a cloud drive you can use your own S3-compatible storage, such as MEGA S4, AWS S3 or Cloudflare R2. Open "Sync computers (S3)" in the More menu of the native panel:
+
+1. On the first computer, enter the endpoint, the bucket and the keys, choose "Create a sync key", save it in your password manager, then choose "Save and sync".
+2. On the other computers, enter the same endpoint, bucket and folder prefix, and paste the same sync key.
+
+While the dashboard is running it uploads every 60 minutes and reads the other computers every 5 minutes; the panel does not need to be open. The dashboard on every computer must be a version that supports S3.
+
+- **Everything is encrypted before it is uploaded** (XChaCha20-Poly1305). The provider sees how many computers there are, file sizes and times, but not titles, models, dates or computer names.
+- **The keys are stored only in the macOS login keychain**, never in a settings file. The dashboard reads them in the background, so other programs of the same user can read them too.
+- **Keep the sync key safe.** If you forget it, choose "Show sync key" on a computer that is still set up. If it is lost everywhere, the files on S3 cannot be read, but every computer still has its own usage: choose "Disconnect" on every computer, create a new key with a new folder prefix on the first one, then enter the same prefix and key on the others.
+- **Permissions**: use a dedicated bucket and key. Only `s3:ListBucket`, `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` are needed.
+- Setting up S3 replaces the shared folder and clears that setting. Disconnecting S3 does not switch back to the folder. Only macOS can be set up at the moment.
+
 ### Source diagnostics and cache reset (`sources` / `reset`)
 
 `sources` is a read-only diagnostic command. It lists every source root each agent actually reads, its row and session counts, whether the directory still exists, and whether it is still configured:
@@ -890,14 +905,14 @@ token-usage-insights update --check
 # Self-update to the latest release (also supports --force and --target-version)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.2
+token-usage-insights update --target-version v1.15.0
 ```
 
 Environment variables can control the version and installation paths (all optional):
 
 | Variable | Platforms | Description |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.14.2`; defaults to `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.15.0`; defaults to `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | Installation directory, passed to `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | Executable-link directory, passed to `install.sh` |
 

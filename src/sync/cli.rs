@@ -69,11 +69,20 @@ fn parse_auto(args: &[String]) -> Result<Auto, String> {
 
 fn auto(action: Auto) -> Result<i32, String> {
     match action {
+        Auto::Show
+            if crate::sync::cloud::config::load(&crate::db::get_insights_dir())?.is_some() =>
+        {
+            println!("正在使用 S3 同步，請在面板的「多台電腦同步」調整。");
+        }
         Auto::Show => match device::load()?.and_then(|device| device.auto_sync_folder) {
             Some(folder) => println!("自動同步已開啟：{}", folder.display()),
             None => println!("自動同步沒有開啟。用 sync auto --dir <共用資料夾> 開啟。"),
         },
         Auto::Off => {
+            let folder = crate::db::get_insights_dir();
+            if crate::sync::cloud::config::load(&folder)?.is_some() {
+                crate::sync::cloud::session::set_paused(&folder, true)?;
+            }
             if device::load()?.is_some() {
                 device::set_auto_sync_folder(None)?;
             }
@@ -82,6 +91,9 @@ fn auto(action: Auto) -> Result<i32, String> {
         Auto::On(dir) => {
             if !dir.is_dir() {
                 return Err(format!("找不到共用資料夾: {}", dir.display()));
+            }
+            if crate::sync::cloud::config::load(&crate::db::get_insights_dir())?.is_some() {
+                return Err("這台電腦正在使用 S3 同步。請先在面板中斷 S3 連線。".to_string());
             }
             // 背景服務的工作目錄與這裡不同，必須存成絕對路徑。
             let folder = crate::config::absolute_root(&dir);

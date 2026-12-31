@@ -527,6 +527,21 @@ cargo build --release --bin token-usage-insights
 
 `import_source_id`는 `assistant_type`과 함께 고유 키를 구성합니다. 같은 레코드를 다시 가져오면 중복으로 판정되어 자동으로 건너뛰므로 데이터베이스에 중복 기록되지 않습니다.
 
+#### S3로 동기화(macOS 패널)
+
+클라우드 드라이브 대신 MEGA S4, AWS S3, Cloudflare R2 같은 자신의 S3 호환 저장소를 사용할 수 있습니다. 네이티브 패널 오른쪽 위의 '더 많은 기능 및 설정' 메뉴에서 '여러 컴퓨터 동기화(S3)'를 엽니다.
+
+1. 첫 번째 컴퓨터에서 엔드포인트, 버킷, 키를 입력하고 '새 동기화 키 만들기'를 눌러 비밀번호 관리자에 저장한 뒤 '저장하고 동기화'를 누릅니다.
+2. 다른 컴퓨터에서는 같은 엔드포인트, 버킷, 폴더 접두사를 입력하고 같은 동기화 키를 붙여 넣습니다.
+
+대시보드가 실행되는 동안 60분마다 보내고 5분마다 다른 컴퓨터를 읽습니다. 패널을 열어 둘 필요는 없습니다. 모든 컴퓨터의 대시보드를 S3 지원 버전으로 업데이트하세요.
+
+- **내용은 암호화한 뒤 업로드합니다**(XChaCha20-Poly1305). 업체는 컴퓨터 수, 파일 크기, 시간만 볼 수 있고 제목, 모델, 날짜, 컴퓨터 이름은 볼 수 없습니다.
+- **키는 macOS 로그인 키체인에만 저장하며** 설정 파일에는 쓰지 않습니다. 대시보드가 백그라운드에서 읽어야 하므로 같은 사용자의 다른 프로그램도 읽을 수 있습니다.
+- **동기화 키를 잘 보관하세요**. 잊었다면 아직 설정되어 있는 컴퓨터에서 '동기화 키 표시'를 누르세요. 모두 잃어버리면 S3의 내용을 읽을 수 없지만 각 컴퓨터의 사용량은 남아 있습니다. 모든 컴퓨터에서 '연결 해제'를 누르고, 첫 번째 컴퓨터에서 새 키를 만들고 다른 폴더 접두사를 정한 뒤, 다른 컴퓨터에 같은 접두사와 키를 입력하세요.
+- **권한**: 전용 버킷과 키를 사용하세요. `s3:ListBucket`, `s3:GetObject`, `s3:PutObject`, `s3:DeleteObject`만 필요합니다.
+- S3를 설정하면 S3로 바뀌고 공유 폴더 설정은 지워집니다. S3 연결을 해제해도 공유 폴더로 돌아가지 않습니다. 현재 macOS에서만 설정할 수 있습니다.
+
 ### 소스 진단 및 캐시 초기화(`sources` / `reset`)
 
 `sources`는 읽기 전용 진단 명령입니다. 각 Agent가 실제로 읽는 소스 루트, 행 수와 세션 수, 디렉터리가 아직 존재하는지, 현재 설정에 포함되어 있는지를 나열합니다.
@@ -890,14 +905,14 @@ token-usage-insights update --check
 # 최신 버전으로 자동 업데이트 (--force, --target-version 지원)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.2
+token-usage-insights update --target-version v1.15.0
 ```
 
 환경 변수로 버전과 설치 경로를 제어할 수 있습니다(모두 선택 사항).
 
 | 변수 | 대상 플랫폼 | 설명 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.14.2`); 기본값은 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.15.0`); 기본값은 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh`에 전달할 설치 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh`에 전달할 실행 파일 링크 디렉터리 |
 

@@ -1,6 +1,6 @@
 [package]
 name = "token-usage-insights"
-version = "1.14.2"
+version = "1.15.0"
 edition = "2021"
 default-run = "token-usage-insights"
 
@@ -15,7 +15,7 @@ tower-http = { version = "0.5", features = ["fs", "set-header"] }
 tower = { version = "0.5", features = ["util"] }
 dirs = "5.0"
 rusqlite = { version = "0.44.0", features = ["bundled", "fallible_uint", "hooks"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "system-proxy", "json", "stream"] }
 sha2 = "0.10"
 hex = "0.4"
 flate2 = "1.0"
@@ -26,6 +26,12 @@ self-replace = "1.5.0"
 base64 = "0.22"
 uuid = { version = "1", features = ["v7"] }
 same-file = "1.0.6"
+chacha20poly1305 = { version = "0.10", features = ["std"] }
+hkdf = "0.12"
+getrandom = "0.4"
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto", "xml"] }
+url = "2"
+zeroize = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
 

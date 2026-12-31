@@ -527,6 +527,21 @@ cargo build --release --bin token-usage-insights
 
 `import_source_id` 会与 `assistant_type` 一起组成唯一键；重复导入同一条记录会被判定为重复并自动跳过，不会重复写入数据库。
 
+#### 用 S3 同步（macOS 面板）
+
+不想用云盘时，可以改用自己的 S3 兼容存储，例如 MEGA S4、AWS S3、Cloudflare R2。在原生面板的“更多”菜单打开“多台电脑同步（S3）”：
+
+1. 第一台电脑填写端点、bucket 与密钥，点击“生成新的同步密钥”并存进密码管理器，再点击“保存并同步”。
+2. 其他电脑填写相同的端点、bucket 与文件夹前缀，粘贴同一把同步密钥。
+
+看板运行时，每 60 分钟送出一次，每 5 分钟读取其他电脑，不需要打开面板。每台电脑的看板都要更新到支持 S3 的版本。
+
+- **内容先加密再上传**（XChaCha20-Poly1305）。存储商能看到电脑数量、文件大小与时间，看不到标题、模型、日期与电脑名称。
+- **密钥只放在 macOS 的登录钥匙串**，不写进配置文件。看板要在后台读取，所以同一位用户的其他程序也能读取。
+- **同步密钥要收好**。忘记时，可以在还设置着的电脑点击“显示同步密钥”。全部遗失就无法还原 S3 上的内容，但每台电脑自己的用量都还在：先在每台电脑点击“断开连接”，第一台生成新的密钥并换一个文件夹前缀，其他电脑再填写相同的前缀与密钥。
+- **权限**：请用专用的 bucket 与密钥，只需要 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject` 与 `s3:DeleteObject`。
+- 设置 S3 之后会改用 S3，并清除共用文件夹的设置。断开 S3 不会自动改回共用文件夹。目前只有 macOS 可以设置。
+
 ### 来源诊断与缓存重置（`sources` / `reset`）
 
 `sources` 是只读诊断命令，列出每个 Agent 实际读取的来源根目录、行数、session 数，以及该目录是否仍然存在、是否仍在当前设置中：
@@ -890,14 +905,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支持 --force 强制覆盖、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.2
+token-usage-insights update --target-version v1.15.0
 ```
 
 环境变量可控制版本与安装路径（均为可选）：
 
 | 变量 | 适用平台 | 说明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.14.2`。默认 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安装的 Release tag，例如 `v1.15.0`。默认 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安装目录，会传递给 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 可执行文件链接目录，会传递给 `install.sh` |
 

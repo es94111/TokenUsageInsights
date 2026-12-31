@@ -12,19 +12,17 @@
 use super::device::{clean_name, LocalDevice};
 use super::snapshot;
 use super::store::{self, RemoteDevice, ReplaceError};
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::{write::GzEncoder, Compression};
 use rusqlite::types::Value;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const FORMAT: u32 = 1;
 const MANIFEST: &str = "manifest.json";
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_MONTH_BYTES: u64 = 512 * 1024 * 1024;
 /// 縮水的月份合計少掉這麼多筆才停止發布，避免為了幾筆修正誤擋。
 const SHRINK_GUARD_MIN_ROWS: usize = 20;
 
@@ -356,35 +354,7 @@ fn read_month(
     if !file.metadata().is_ok_and(|file| file.len() == entry.bytes) {
         return Err(unreadable("檔案還沒下載完".to_string()));
     }
-    let content = HashingReader {
-        inner: GzDecoder::new(file).take(MAX_MONTH_BYTES),
-        hasher: Sha256::new(),
-    };
-    let mut rows = snapshot::Rows::new(month, BufReader::new(content));
-    while let Some(values) = rows.next_row().map_err(unreadable)? {
-        row(values)?;
-    }
-    let count = rows.count;
-    if hex::encode(rows.into_inner().into_inner().hasher.finalize()) != entry.sha256 {
-        return Err(unreadable("檔案內容與目錄不符".to_string()));
-    }
-    if count != entry.rows {
-        return Err(unreadable("筆數與目錄不符".to_string()));
-    }
-    Ok(())
-}
-
-struct HashingReader<R> {
-    inner: R,
-    hasher: Sha256,
-}
-
-impl<R: Read> Read for HashingReader<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        self.hasher.update(&buffer[..read]);
-        Ok(read)
-    }
+    snapshot::read_rows(file, month, &entry.sha256, entry.rows, row)
 }
 
 /// 先寫入同目錄的暫存檔再改名，其他程式不會看到寫到一半的內容。

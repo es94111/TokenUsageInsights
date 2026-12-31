@@ -165,7 +165,7 @@ fn read_file(path: &Path) -> Result<Import, Problem> {
 }
 
 /// 在自己的執行緒上做完，不佔用畫面。
-fn work<T: Send + 'static>(
+pub(super) fn work<T: Send + 'static>(
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> impl Future<Output = Result<T, String>> {
     let (done, result) = oneshot::channel();
@@ -197,8 +197,12 @@ impl Panel {
     }
 
     /// 一次只做一件會寫入或開啟檔案的事。
-    fn begin_writing(&mut self) -> bool {
+    pub(super) fn begin_writing(&mut self) -> bool {
         !std::mem::replace(&mut self.writing, true)
+    }
+
+    pub(super) fn end_writing(&mut self) {
+        self.writing = false;
     }
 
     /// 立即同步：看板開著時請它做，否則由面板自己收集。

@@ -668,6 +668,8 @@ struct Track {
     keyboard: HashSet<WindowId>,
     /// 目前正在排版的元件在哪些區域裡，由外到內。
     areas: Vec<Area>,
+    /// 下一個焦點一定要捲進畫面的視窗，即使剛才是用滑鼠。
+    show: HashSet<WindowId>,
     /// 每個視窗上次捲到的焦點。共用一份的話，兩個視窗會互相蓋掉，永遠重畫不完。
     last: HashMap<WindowId, WeakFocusHandle>,
 }
@@ -752,8 +754,17 @@ pub fn is_at_end(list: &ListState) -> bool {
     })
 }
 
+/// 程式自己移動焦點時使用，例如指出填錯的欄位：不管剛才用什麼操作，都捲進畫面。
+pub fn show_focus(window: &Window) {
+    let id = window.window_handle().window_id();
+    TRACK.with_borrow_mut(|track| {
+        track.last.remove(&id);
+        track.show.insert(id);
+    });
+}
+
 /// 焦點移到這個元件時，把它捲進畫面。用滑鼠點的本來就看得到。
-fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
+pub fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
     let focus = focus.clone();
     canvas(
         move |bounds, window, cx| {
@@ -763,7 +774,8 @@ fn reveal(focus: &FocusHandle) -> impl IntoElement + use<> {
                     return Vec::new();
                 }
                 track.last.insert(id, focus.downgrade());
-                if window.last_input_was_keyboard() || track.keyboard.contains(&id) {
+                let show = track.show.remove(&id);
+                if show || window.last_input_was_keyboard() || track.keyboard.contains(&id) {
                     track.areas.clone()
                 } else {
                     Vec::new()

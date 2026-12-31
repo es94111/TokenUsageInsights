@@ -527,6 +527,21 @@ cargo build --release --bin token-usage-insights
 
 `import_source_id` は `assistant_type` と組み合わせて一意キーになります。同じレコードを再インポートすると重複として検出され自動的にスキップされるため、データベースに二重登録されません。
 
+#### S3 で同期する（macOS パネル）
+
+クラウドドライブの代わりに、MEGA S4、AWS S3、Cloudflare R2 など自分の S3 互換ストレージを使えます。ネイティブパネル右上の「その他の機能と設定」メニューから「複数台の同期（S3）」を開きます。
+
+1. 1 台目でエンドポイント、バケット、キーを入力し、「新しい同期キーを作成」を押してパスワードマネージャーに保存してから、「保存して同期」を押します。
+2. 他のコンピューターでは同じエンドポイント、バケット、フォルダーの接頭辞を入力し、同じ同期キーを貼り付けます。
+
+ダッシュボードの実行中は 60 分ごとに送信し、5 分ごとに他のコンピューターを読み込みます。パネルを開いておく必要はありません。すべてのコンピューターのダッシュボードを S3 対応版に更新してください。
+
+- **内容は暗号化してからアップロードします**（XChaCha20-Poly1305）。事業者に見えるのは台数、ファイルサイズ、時刻だけで、タイトル、モデル、日付、コンピューター名は見えません。
+- **キーは macOS のログインキーチェーンにだけ保存し**、設定ファイルには書きません。ダッシュボードがバックグラウンドで読むため、同じユーザーの他のプログラムからも読めます。
+- **同期キーは大切に保管してください**。忘れた場合は、設定が残っているコンピューターで「同期キーを表示」を押します。すべて失くすと S3 上の内容は読めませんが、各コンピューターの使用量は残ります。すべてのコンピューターで「接続を解除」を押し、1 台目で新しいキーを作成して別のフォルダーの接頭辞を設定し、他のコンピューターにも同じ接頭辞とキーを入力してください。
+- **権限**：専用のバケットとキーを使ってください。必要なのは `s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:DeleteObject` だけです。
+- S3 を設定すると S3 に切り替わり、共有フォルダーの設定は消えます。S3 の接続を解除しても共有フォルダーには戻りません。現在設定できるのは macOS だけです。
+
 ### ソース診断とキャッシュのリセット（`sources` / `reset`）
 
 `sources` は読み取り専用の診断コマンドです。各 Agent が実際に読んでいるソースルート、行数とセッション数、ディレクトリがまだ存在するか、現在の設定に含まれているかを一覧表示します。
@@ -890,14 +905,14 @@ token-usage-insights update --check
 # 最新バージョンへの自動更新（--force、--target-version にも対応）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.2
+token-usage-insights update --target-version v1.15.0
 ```
 
 環境変数でバージョンとインストール先を指定できます（すべて任意）：
 
 | 変数 | 対応プラットフォーム | 説明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.14.2` のようなインストール対象の Release tag。デフォルトは `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.15.0` のようなインストール対象の Release tag。デフォルトは `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh` に渡すインストールディレクトリ |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh` に渡す実行ファイルリンクディレクトリ |
 

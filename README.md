@@ -600,6 +600,21 @@ token-usage-insights sync devices
 - 其他電腦的對話內容只能在原本那台查看。看板的匯出按鈕只包含這台電腦的資料。
 - 費用由正在看的這台電腦計算。各台的價格設定不同時，同一筆用量顯示的金額可能不同。
 
+#### 用 S3 同步（macOS 面板）
+
+不想用雲端硬碟時，可以改用自己的 S3 相容儲存空間，例如 MEGA S4、AWS S3、Cloudflare R2。在原生面板的「更多」選單開啟「多台電腦同步（S3）」：
+
+1. 第一台電腦填入端點、bucket 與金鑰，按「產生新的同步金鑰」並存進密碼管理器，再按「儲存並同步」。
+2. 其他電腦填相同的端點、bucket 與資料夾前綴，貼上同一把同步金鑰。
+
+看板執行時，每 60 分鐘送出一次，每 5 分鐘讀取其他電腦，不需要開著面板。每台電腦的看板都要更新到支援 S3 的版本。
+
+- **內容先加密再上傳**（XChaCha20-Poly1305）。儲存商看得到電腦數量、檔案大小與時間，看不到標題、模型、日期與電腦名稱。
+- **金鑰只放在 macOS 的登入鑰匙圈**，不寫進設定檔。看板要在背景讀取，所以同一位使用者的其他程式也讀得到。
+- **同步金鑰要收好**。忘記時，可以在還設定著的電腦按「顯示同步金鑰」。全部遺失就無法還原 S3 上的內容，但每台電腦自己的用量都還在：先在每台電腦按「中斷連線」，第一台產生新的金鑰並換一個資料夾前綴，其他電腦再填相同的前綴與金鑰。
+- **權限**：請用專用的 bucket 與金鑰，只需要 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject` 與 `s3:DeleteObject`。
+- 設定 S3 之後會改用 S3，並清除共用資料夾的設定。中斷 S3 不會自動改回共用資料夾。目前只有 macOS 可以設定。
+
 ### 來源診斷與快取重置（`sources` / `reset`）
 
 `sources` 是唯讀診斷指令，列出每個 Agent 實際讀到的來源根目錄、筆數、session 數，以及該目錄是否還存在、是否仍在目前的設定中：
@@ -994,14 +1009,14 @@ token-usage-insights update --check
 # 原地自我更新至最新版本（亦支援 --force 強制覆蓋、--target-version 指定版本）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.14.2
+token-usage-insights update --target-version v1.15.0
 ```
 
 環境變數可控制版本與安裝路徑（皆為選用）：
 
 | 變數 | 適用平台 | 說明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.14.2`。預設 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.15.0`。預設 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安裝目錄，會轉交給 `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 執行檔連結目錄，會轉交給 `install.sh` |
 

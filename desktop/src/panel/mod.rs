@@ -2,6 +2,7 @@
 
 mod cards;
 pub mod chat;
+mod cloud;
 mod daily;
 mod follow;
 mod guide;
@@ -168,6 +169,8 @@ pub struct Panel {
     collecting: bool,
     /// 正在寫入資料庫或等待選擇檔案。
     writing: bool,
+    /// 多台電腦同步正在做的事。關掉設定再打開，仍然看得到。
+    cloud_doing: Option<cloud::Doing>,
     /// 開著的對話框。
     sheet: Option<sheet::Sheet>,
     toasts: Vec<Toast>,
@@ -256,6 +259,7 @@ impl Panel {
             grounds: Default::default(),
             collecting: false,
             writing: false,
+            cloud_doing: None,
             sheet: None,
             toasts: Vec::new(),
             toast_count: 0,
