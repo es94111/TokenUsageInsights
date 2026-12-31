@@ -1,8 +1,10 @@
 //! 存取金鑰與同步金鑰，放在 macOS 的登入鑰匙圈，所有祕密合成一個項目。
 //!
-//! 面板寫入，看板在背景讀取。看板是臨時簽章，每次更新後鑰匙圈都會把它當成新的程式，所以
-//! 建立時允許同一位使用者的其他程式讀取，否則每次更新都會跳出詢問，背景同步也會停住。
-//! 內容在磁碟與備份裡仍然是加密的，登入後才能讀。
+//! 面板寫入，看板在背景讀取。macOS 除了項目自己的允許清單，還會記住是哪個簽章建立的，
+//! 其他簽章一律要人輸入密碼。面板與看板的簽章不同，看板每次更新後也會改變，所以兩邊都
+//! 透過系統的 `security` 工具存取，建立與讀取的才會是同一個程式。
+//!
+//! 同一位使用者的其他程式也能用這個工具讀取。內容在磁碟與備份裡仍然是加密的，登入後才能讀。
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -124,35 +126,30 @@ mod keychain {
 #[cfg(all(not(test), target_os = "macos"))]
 mod keychain {
     use super::{Problem, Zeroizing};
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     use std::ffi::{c_char, c_void, CString};
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
 
-    const SERVICE: &str = "token-usage-insights sync";
+    const TOOL: &str = "/usr/bin/security";
+    const SERVICE: &str = "token-usage-insights s3";
+    /// v1.15.0 的面板直接用自己的簽章建立，其他程式讀不到。
+    const LEGACY: &str = "token-usage-insights sync";
+    /// `security` 找不到項目時的結束碼。
+    const TOOL_NOT_FOUND: i32 = 44;
+    /// 平常不到一秒。超過就是在等人回答，背景程式不可以一直等。
+    const TOOL_LIMIT: Duration = Duration::from_secs(20);
     /// 開發與測試時改用另一個鑰匙圈檔案，不碰登入鑰匙圈。
     const OVERRIDE: &str = "TOKEN_USAGE_INSIGHTS_KEYCHAIN";
     const NOT_FOUND: i32 = -25300;
     const UNLOCKED: u32 = 1;
-    const UTF8: u32 = 0x0800_0100;
-    const GENERIC_PASSWORD: u32 = u32::from_be_bytes(*b"genp");
 
     type Ref = *const c_void;
 
-    #[repr(C)]
-    struct Attribute {
-        tag: u32,
-        length: u32,
-        data: *const c_void,
-    }
-
-    #[repr(C)]
-    struct Attributes {
-        count: u32,
-        list: *const Attribute,
-    }
-
     #[link(name = "Security", kind = "framework")]
     extern "C" {
-        static kSecACLAuthorizationDecrypt: Ref;
         fn SecKeychainOpen(path: *const c_char, keychain: *mut Ref) -> i32;
         fn SecKeychainSetUserInteractionAllowed(allowed: u8) -> i32;
         fn SecKeychainGetStatus(keychain: Ref, status: *mut u32) -> i32;
@@ -161,12 +158,6 @@ mod keychain {
             length: u32,
             password: *const c_void,
             use_password: u8,
-        ) -> i32;
-        fn SecKeychainItemModifyAttributesAndData(
-            item: Ref,
-            attributes: *const Attributes,
-            length: u32,
-            data: *const c_void,
         ) -> i32;
         fn SecKeychainFindGenericPassword(
             keychain: Ref,
@@ -180,32 +171,11 @@ mod keychain {
         ) -> i32;
         fn SecKeychainItemFreeContent(attributes: *const c_void, data: *mut c_void) -> i32;
         fn SecKeychainItemDelete(item: Ref) -> i32;
-        fn SecAccessCreate(name: Ref, trusted: Ref, access: *mut Ref) -> i32;
-        fn SecAccessCopyMatchingACLList(access: Ref, authorization: Ref) -> Ref;
-        fn SecACLSetContents(acl: Ref, applications: Ref, name: Ref, prompt: u16) -> i32;
-        fn SecKeychainItemCreateFromContent(
-            class: u32,
-            attributes: *const Attributes,
-            length: u32,
-            data: *const c_void,
-            keychain: Ref,
-            access: Ref,
-            item: *mut Ref,
-        ) -> i32;
     }
 
     #[link(name = "CoreFoundation", kind = "framework")]
     extern "C" {
         fn CFRelease(value: Ref);
-        fn CFArrayGetCount(array: Ref) -> isize;
-        fn CFArrayGetValueAtIndex(array: Ref, index: isize) -> Ref;
-        fn CFStringCreateWithBytes(
-            allocator: Ref,
-            bytes: *const u8,
-            length: isize,
-            encoding: u32,
-            external: u8,
-        ) -> Ref;
     }
 
     /// 離開範圍時釋放的 CoreFoundation 物件。
@@ -246,7 +216,7 @@ mod keychain {
         Ok(keychain)
     }
 
-    fn find(
+    fn find_legacy(
         keychain: &Owned,
         account: &str,
         content: Option<&mut Option<Zeroizing<Vec<u8>>>>,
@@ -257,8 +227,8 @@ mod keychain {
         unsafe {
             let status = SecKeychainFindGenericPassword(
                 keychain.0,
-                SERVICE.len() as u32,
-                SERVICE.as_ptr().cast(),
+                LEGACY.len() as u32,
+                LEGACY.as_ptr().cast(),
                 account.len() as u32,
                 account.as_ptr().cast(),
                 if wants { &mut length } else { null_mut() },
@@ -281,79 +251,117 @@ mod keychain {
         Ok(Some(Owned(item)))
     }
 
-    pub fn read(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, Problem> {
-        let mut content = None;
-        find(&keychain()?, account, Some(&mut content))?;
-        Ok(content)
-    }
-
-    pub fn delete(account: &str) -> Result<(), Problem> {
-        match find(&keychain()?, account, None)? {
+    fn delete_legacy(keychain: &Owned, account: &str) -> Result<(), Problem> {
+        match find_legacy(keychain, account, None)? {
             // SAFETY: `item` 是剛找到的項目。
             Some(item) => check(unsafe { SecKeychainItemDelete(item.0) }),
             None => Ok(()),
         }
     }
 
+    /// 執行 `security`，回傳結束碼與輸出。`input` 從標準輸入給，祕密不會出現在程序清單。
+    fn tool(arguments: &[&str], input: &str) -> Result<(i32, Zeroizing<Vec<u8>>), Problem> {
+        let failed = |_: std::io::Error| Problem::NeedsPerson;
+        let mut child = Command::new(TOOL)
+            .args(arguments)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(failed)?;
+        // 寫完就關閉，工具才知道指令結束了。
+        let sent = (child.stdin.take()).map_or(Ok(()), |mut pipe| pipe.write_all(input.as_bytes()));
+        let started = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if started.elapsed() < TOOL_LIMIT => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(Problem::NeedsPerson);
+                }
+            }
+        };
+        sent.map_err(failed)?;
+        // 內容只有幾百個位元組，不會塞滿管線。
+        let mut output = Zeroizing::new(Vec::with_capacity(4096));
+        if let Some(mut pipe) = child.stdout.take() {
+            pipe.read_to_end(&mut output).map_err(failed)?;
+        }
+        Ok((status.code().unwrap_or(-1), output))
+    }
+
+    /// 開發與測試時指定的鑰匙圈檔案。
+    fn chosen() -> Result<Option<String>, Problem> {
+        let Some(path) = std::env::var_os(OVERRIDE) else {
+            return Ok(None);
+        };
+        let path = path.into_string().map_err(|_| Problem::NeedsPerson)?;
+        let plain = !path.contains(['"', '\\', '\n']);
+        plain.then_some(Some(path)).ok_or(Problem::NeedsPerson)
+    }
+
+    /// 呼叫前要先確認已經解鎖，否則工具會自己跳出系統視窗。
+    fn read_item(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, Problem> {
+        let chosen = chosen()?;
+        let mut arguments = vec!["find-generic-password", "-a", account, "-s", SERVICE, "-w"];
+        arguments.extend(chosen.as_deref());
+        match tool(&arguments, "")? {
+            (0, text) => {
+                let content = STANDARD.decode(text.trim_ascii());
+                let content = content.map_err(|_| Problem::Damaged)?;
+                Ok(Some(Zeroizing::new(content)))
+            }
+            (TOOL_NOT_FOUND, _) => Ok(None),
+            _ => Err(Problem::NeedsPerson),
+        }
+    }
+
+    pub fn read(account: &str) -> Result<Option<Zeroizing<Vec<u8>>>, Problem> {
+        let keychain = keychain()?;
+        if let Some(content) = read_item(account)? {
+            return Ok(Some(content));
+        }
+        let mut content = None;
+        find_legacy(&keychain, account, Some(&mut content))?;
+        if let Some(content) = &content {
+            // 搬過去之後看板才讀得到。失敗時這次仍然可以用，下次再搬。
+            let _ = write(account, content);
+        }
+        Ok(content)
+    }
+
+    pub fn delete(account: &str) -> Result<(), Problem> {
+        let keychain = keychain()?;
+        let chosen = chosen()?;
+        let mut arguments = vec!["delete-generic-password", "-a", account, "-s", SERVICE];
+        arguments.extend(chosen.as_deref());
+        match tool(&arguments, "")?.0 {
+            0 | TOOL_NOT_FOUND => delete_legacy(&keychain, account),
+            _ => Err(Problem::NeedsPerson),
+        }
+    }
+
     pub fn write(account: &str, content: &[u8]) -> Result<(), Problem> {
         let keychain = keychain()?;
-        let (length, data) = (content.len() as u32, content.as_ptr().cast());
-        if let Some(item) = find(&keychain, account, None)? {
-            // SAFETY: `item` 是剛找到的項目，只換掉內容。
-            let status =
-                unsafe { SecKeychainItemModifyAttributesAndData(item.0, null(), length, data) };
-            return check(status);
+        let text = Zeroizing::new(STANDARD.encode(content));
+        let place = chosen()?.map_or(String::new(), |path| format!(" \"{path}\""));
+        // `-U` 會直接換掉原本的內容，不必先刪除。
+        let command = Zeroizing::new(format!(
+            "add-generic-password -U -a {account} -s \"{SERVICE}\" -w \"{}\"{place}\n",
+            *text
+        ));
+        tool(&["-i"], &command)?;
+        // 互動模式的結束碼不可靠，讀回來確認才算存好。
+        match read_item(account)? {
+            Some(saved) if *saved == content => {}
+            _ => return Err(Problem::NeedsPerson),
         }
-        // SAFETY: 屬性指到的字串在呼叫期間都還在；取得的物件都由 `Owned` 釋放。
-        unsafe {
-            let name = Owned(CFStringCreateWithBytes(
-                null(),
-                SERVICE.as_ptr(),
-                SERVICE.len() as isize,
-                UTF8,
-                0,
-            ));
-            let mut access = null();
-            check(SecAccessCreate(name.0, null(), &mut access))?;
-            let access = Owned(access);
-            let lists = Owned(SecAccessCopyMatchingACLList(
-                access.0,
-                kSecACLAuthorizationDecrypt,
-            ));
-            if lists.0.is_null() {
-                return Err(Problem::NeedsPerson);
-            }
-            for index in 0..CFArrayGetCount(lists.0) {
-                // 沒有指定程式，代表同一位使用者的任何程式都可以讀。
-                let list = CFArrayGetValueAtIndex(lists.0, index);
-                check(SecACLSetContents(list, null(), name.0, 0))?;
-            }
-            let attribute = |tag: &[u8; 4], text: &str| Attribute {
-                tag: u32::from_be_bytes(*tag),
-                length: text.len() as u32,
-                data: text.as_ptr().cast(),
-            };
-            let list = [
-                attribute(b"svce", SERVICE),
-                attribute(b"acct", account),
-                attribute(b"labl", SERVICE),
-            ];
-            let attributes = Attributes {
-                count: list.len() as u32,
-                list: list.as_ptr(),
-            };
-            let mut item = null();
-            check(SecKeychainItemCreateFromContent(
-                GENERIC_PASSWORD,
-                &attributes,
-                length,
-                data,
-                keychain.0,
-                access.0,
-                &mut item,
-            ))?;
-            drop(Owned(item));
-        }
+        // 舊的那一份已經沒有用；刪不掉也不影響。
+        let _ = delete_legacy(&keychain, account);
         Ok(())
     }
 
