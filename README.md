@@ -10,7 +10,7 @@
 
 ## 最短上手路徑
 
-第一次使用，先在自己的電腦上執行解壓後的看板。這條路徑不需要 Node.js、Rust 或背景服務。啟動會建立本機資料庫並掃描現有紀錄。用過舊版獨立看板請先看[舊資料遷移](#舊資料遷移)。只想用假資料測試，請跳到[隔離驗收](#隔離驗收)。
+第一次使用，先在自己的電腦上執行解壓後的看板。這條路徑不需要 Node.js、Rust 或背景服務。啟動會建立本機資料庫並掃描現有紀錄。用過舊版看板請先看[舊資料遷移](#舊資料遷移)。只想用假資料測試，請跳到[隔離驗收](#隔離驗收)。
 
 ### 1. 下載與核對
 
@@ -31,7 +31,9 @@
 
 ### 2. 確認版本並啟動
 
-**升級前先關閉面板、停止舊看板與[背景服務](#管理服務)。** 備份[資料目錄](#本地資料同步方式)中的 `token_usage_insights.db`，連同現有的 `-wal`、`-shm` 檔案一起保存。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
+**升級前先確認舊看板使用的資料目錄。** 在舊看板的 `/api/version` 查 `data_dir`。若已停機或舊版未提供此欄位，核對原啟動命令與服務的 `INSIGHTS_DIR`、[預設位置](#本地資料同步方式)和[舊資料位置](#舊資料遷移)。關閉面板、停止舊看板與[背景服務](#管理服務)，備份實際使用的 `token_usage_insights.db` 與現有的 `-wal`、`-shm` 檔案。
+
+新版請沿用原本的資料目錄與來源設定。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
 
 在解壓後含有執行檔的目錄開啟終端機。前兩行不會啟動服務或交換資料。版本應符合下載的標籤，`sync usage` 應列出 `auto`、`publish` 和 `pull`。
 
@@ -153,7 +155,7 @@ fi
 | [S3](#用-s3-同步macos-面板) | 多台 Mac 使用自己的 S3 相容儲存空間 | 60 分鐘／5 分鐘 |
 | [匯出與匯入](#匯入--匯出跨機器彙整) | 一次性搬移或篩選特定日期、工具 | 手動操作 |
 
-快照包含時間、工具、模型、Token、費用欄位與會話 ID。共用資料夾會傳送標題，S3 預設也會傳送。**標題可能含第一句提示詞的前 100 字。** 其餘對話、工作目錄、逐字稿路徑與手動匯入的用量不隨快照傳送。共用資料夾中的檔案可被有權限的人讀取，請先確認成員。
+快照包含時間、工具、模型、Token、費用欄位與會話 ID。共用資料夾會傳送標題，S3 預設也會傳送。**標題可能含第一句提示詞的前 100 字。** 其餘對話、工作目錄、逐字稿路徑與手動匯入的用量不隨快照傳送。共用資料夾中的檔案可被有權限的人讀取，請先確認成員與[分享範圍](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#哪些資料可能離開電腦)。
 
 ### 用共用資料夾同步
 
@@ -249,7 +251,7 @@ additional_sources:
 
 其他可用鍵為 `antigravity`、`antigravity_app`、`copilot`、`copilot_app`、`cursor`、`grok`、`pi`、`omp`、`muse`、`mcode`。Pi 和 OMP 的根目錄下應有 `agent/sessions/`。`copilot` 也會檢查同一位置的 App 資料，分開存放時再指定 `copilot_app`。
 
-存檔後按「立即同步」，以 `sources` 查新來源。相同實體目錄會去重。暫時離線的目錄會略過，移除設定後已收錄的用量仍在，原始會話可能無法打開。若解析失敗，先查縮排與路徑，程式不會自動改讀下一份設定。
+存檔後按「立即同步」，在看板核對新來源的用量。需要查來源路徑時，請停止寫入並[在副本診斷](#在副本診斷)。相同實體目錄會去重。暫時離線的目錄會略過，移除設定後已收錄的用量仍在，原始會話可能無法打開。若解析失敗，先查縮排與路徑，程式不會自動改讀下一份設定。
 
 <a id="custom-model-pricing"></a>
 
@@ -292,7 +294,7 @@ pricing:
 | --- | --- | --- |
 | Linux，已提供使用者層級 systemd | `./install.sh --service` | `systemctl --user status token-usage-insights.service` |
 | macOS，launchd | `./install.sh --service` | `launchctl print "gui/$(id -u)/com.tokenusageinsights"` |
-| Windows PowerShell | `.\install.ps1 -Service` | `Get-ScheduledTask -TaskName "TokenUsageInsights_$env:USERNAME"` |
+| Windows PowerShell | `.\install.ps1 -Service` | `Get-ScheduledTask -TaskName "TokenUsageInsights_$env:USERNAME"`。若安裝時改用[啟動捷徑](#管理服務)，請到 `shell:startup` 查捷徑目標，並核對 `/api/version`。 |
 
 ### 管理服務
 
@@ -305,11 +307,14 @@ pricing:
 
 ## 舊資料遷移
 
-曾用過獨立看板時，先停止舊服務並備份以下存在的檔案和對應的 `-wal`、`-shm`。新看板第一次掃描會嘗試匯入，成功後將舊資料庫改名加上 `.bak`。
+先關閉面板、停止舊服務並備份以下存在的檔案和對應的 `-wal`、`-shm`。
 
-- `~/.gemini/antigravity-cli/antigravity_cli_token_insights.db`
-- `~/.copilot/copilot_cli_token_insights.db`
-- `~/.codex/codex_cli_token_insights.db`
+- **舊版統一資料庫**。當目標目錄沒有 `token_usage_insights.db`，開啟資料庫的命令會嘗試將 `~/.gemini/antigravity-cli/token_usage_insights.db` 搬到新位置。Windows 會先查 `%USERPROFILE%\.token-usage-insights\token_usage_insights.db`。只指定空白的 `INSIGHTS_DIR` 仍可能搬動舊檔，測試請用[隔離驗收](#隔離驗收)。
+- **各工具的獨立資料庫**。新看板第一次掃描會嘗試匯入下列檔案，成功後將舊資料庫改名加上 `.bak`。
+
+  - `~/.gemini/antigravity-cli/antigravity_cli_token_insights.db`
+  - `~/.copilot/copilot_cli_token_insights.db`
+  - `~/.codex/codex_cli_token_insights.db`
 
 重新開啟看板，比對同一工具、日期和用量，確認明細可讀再停用舊服務的自動啟動。若不一致，先停止寫入並保留新舊資料庫和原始日誌，從備份副本核對差異。不要直接覆蓋現有資料。
 
@@ -334,28 +339,36 @@ pricing:
 
 **關閉面板、停止看板與背景服務後，先備份資料庫及同名的 `-wal`、`-shm`（若有）。** `sources` 和 `reset` 會先初始化資料庫，可能重建索引。`--dry-run` 只回滾重置交易，初始化仍會寫入。
 
-在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。保留和看板相同的來源環境變數，若使用外部設定檔或相對路徑，請另核對 `sources` 列出的根目錄。
+先保留和看板相同的來源環境變數。依[設定檔搜尋順序](#config-file)找出看板實際使用的 `config.yaml`。若 `additional_sources` 含相對路徑，先另存一份私人副本，按**原設定檔所在目錄**將副本中的相對路徑改為絕對路徑，避免搬到暫存目錄後指向其他來源。
+
+在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。若使用其他位置的設定檔或上述私人副本，將 `cfg` 改為該檔案的完整路徑。沒有設定檔時，範例會建立空設定，避免載入其他位置的檔案。
 
 ```bash
 (
   set -eu
   umask 077
   src="$HOME/.token-usage-insights"
+  cfg="$src/config.yaml"
   db=token_usage_insights.db
   test -s "$src/$db"
   copy="$(mktemp -d)"
   printf '診斷副本存放在 %s\n' "$copy"
   cp "$src/$db" "$copy/"
-  for f in "$db-wal" "$db-shm" config.yaml; do
+  for f in "$db-wal" "$db-shm"; do
     if [ -f "$src/$f" ]; then cp "$src/$f" "$copy/"; fi
   done
+  if [ -f "$cfg" ]; then
+    cp "$cfg" "$copy/config.yaml"
+  else
+    printf '{}\n' > "$copy/config.yaml"
+  fi
   export INSIGHTS_DIR="$copy"
   ./token-usage-insights sources --agent codex --verbose
   ./token-usage-insights reset --agent codex --mode cache --dry-run
 )
 ```
 
-`INSIGHTS_DIR` 的設定只在括號內有效。要換工具或測試其他模式，請修改括號內最後兩行，再執行整段。Windows 請另開 PowerShell，將上述檔案複製到新的私人資料夾，將 `$env:INSIGHTS_DIR` 設為該副本的完整路徑，核對資料庫檔案後再執行最後兩行（改用 `.\token-usage-insights.exe`）。完成後關閉該視窗。副本也含有私人資料，請妥善保管。
+`INSIGHTS_DIR` 的設定只在括號內有效。要換工具或測試其他模式，請修改括號內最後兩行，再執行整段。Windows 請另開 PowerShell，將資料庫與相關檔案複製到新的私人資料夾。把實際設定檔或已調整路徑的副本存成該資料夾的 `config.yaml`（無設定時內容填 `{}`）。將 `$env:INSIGHTS_DIR` 設為該副本的完整路徑，核對資料庫檔案後再執行最後兩行（改用 `.\token-usage-insights.exe`）。完成後關閉該視窗。副本也含有私人資料，請妥善保管。
 
 檢查舊路徑時，先在副本執行 `sources --agent antigravity --verbose`。在同一個副本環境，用 `reset --agent antigravity --mode rows --source-dir "<舊目錄絕對路徑>" --dry-run` 核對影響。若用量列和來源登錄都刪除 0 筆，請看最後的提示。未登錄且沒有痕跡時會警告並傳回結束碼 1，請再次核對路徑。已登錄但沒有符合的列時，預演仍可成功。
 
@@ -370,7 +383,7 @@ pricing:
 ### 更換資料來源資料夾路徑
 
 - Claude Code、Codex、Cursor、VS Code Copilot 的明細若仍指向舊位置，先用 `cache` 檢查。
-- Antigravity、Copilot App 與部分 Copilot 逐筆紀錄以來源路徑區分。新舊路徑並存可能重算，先用 `sources --verbose` 找舊路徑，再按舊來源範圍預演 `rows`。
+- Antigravity、Copilot App 與部分 Copilot 逐筆紀錄以來源路徑區分。新舊路徑並存可能重算，先在副本用 `sources --verbose` 找舊路徑，再按舊來源範圍預演 `rows`。
 - Grok、Pi、OMP、Muse、MiniMax Code 換路徑後若持續回報唯一鍵衝突，確認新來源完整後再針對該工具預演 `rows`。
 
 ### 連不上 `localhost:3003`
