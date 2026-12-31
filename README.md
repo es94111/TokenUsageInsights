@@ -31,11 +31,11 @@
 
 ### 2. 確認版本並啟動
 
-**升級前先確認舊看板使用的資料目錄。** 在舊看板的 `/api/version` 查 `data_dir`。若已停機或舊版未提供此欄位，核對原啟動命令與服務的 `INSIGHTS_DIR`、[預設位置](#本地資料同步方式)和[舊資料位置](#舊資料遷移)。關閉面板、停止舊看板與[背景服務](#管理服務)，備份實際使用的 `token_usage_insights.db` 與現有的 `-wal`、`-shm` 檔案。
+**升級前先確認舊看板使用的資料目錄。** 在舊看板的 `/api/version` 查 `data_dir`。若已停機或舊版未提供此欄位，核對原啟動命令與服務的 `INSIGHTS_DIR`、[預設位置](#本地資料同步方式)和[舊資料位置](#舊資料遷移)。先記下原程序的工作目錄、服務環境變數和[生效的設定檔](#config-file)。`data_dir` 和來源環境變數若是相對路徑，請以**原程序的工作目錄**換算絕對路徑。關閉面板、停止舊看板與[背景服務](#管理服務)，備份實際使用的 `token_usage_insights.db` 與現有的 `-wal`、`-shm` 檔案。
 
-新版請沿用原本的資料目錄與來源設定。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
+若原本使用自訂設定，請沿用原工作目錄和服務環境，以新版執行檔的絕對路徑啟動，或在原服務中更新程式。啟動後再核對 `/api/version` 的 `data_dir` 和預期的絕對路徑是否指向同一處。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
 
-在解壓後含有執行檔的目錄開啟終端機。前兩行不會啟動服務或交換資料。版本應符合下載的標籤，`sync usage` 應列出 `auto`、`publish` 和 `pull`。
+首次使用或沿用預設值時，在解壓後含有執行檔的目錄開啟終端機。前兩行不會啟動服務或交換資料。版本應符合下載的標籤，`sync usage` 應列出 `auto`、`publish` 和 `pull`。
 
 macOS、Linux 或 WSL
 
@@ -294,14 +294,14 @@ pricing:
 | --- | --- | --- |
 | Linux，已提供使用者層級 systemd | `./install.sh --service` | `systemctl --user status token-usage-insights.service` |
 | macOS，launchd | `./install.sh --service` | `launchctl print "gui/$(id -u)/com.tokenusageinsights"` |
-| Windows PowerShell | `.\install.ps1 -Service` | `Get-ScheduledTask -TaskName "TokenUsageInsights_$env:USERNAME"`。若安裝時改用[啟動捷徑](#管理服務)，請到 `shell:startup` 查捷徑目標，並核對 `/api/version`。 |
+| Windows PowerShell | `.\install.ps1 -Service` | `Get-ScheduledTask -TaskName "TokenUsageInsights_$env:USERNAME"`。若安裝時改用[啟動捷徑](#管理服務)，請到 `shell:startup` 查捷徑的 `-InstallDir` 參數及起始位置，並核對 `/api/version`。 |
 
 ### 管理服務
 
 - **Linux** 用 `journalctl --user -u token-usage-insights.service -n 50` 查紀錄。暫停用 `systemctl --user stop token-usage-insights.service`，重啟用 `systemctl --user restart token-usage-insights.service`。要一併停用登入啟動，用 `systemctl --user disable --now token-usage-insights.service`。
 - **macOS** 記錄在 `~/Library/Logs/`。重啟用 `launchctl kickstart -k "gui/$(id -u)/com.tokenusageinsights"`。要在本次登入期間卸載服務，用 `launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tokenusageinsights.plist"`。要停用下次登入啟動，在卸載後將這份 plist 移到私人備份目錄。需要時再執行服務安裝命令。
 - **Windows 排程** 在工作排程器核對帳號與安裝路徑，結束對應工作。若不希望下次登入自動啟動，另選「停用」。舊排程可能叫 `TokenUsageInsights`。
-- **Windows 啟動捷徑** 按 Win+R 輸入 `shell:startup`，核對 `token-usage-insights.lnk` 的目標後將捷徑移出啟動資料夾。這只影響下次登入。要停止現有程序，先儲存其他工作再登出、登入，或在工作管理員的「詳細資料」依命令列核對安裝路徑，先結束對應的 `run-service.ps1` 執行程序，再結束該目錄下仍在執行的看板。
+- **Windows 啟動捷徑** 按 Win+R 輸入 `shell:startup`，查看 `token-usage-insights.lnk` 的內容。目標程式為 `powershell.exe`，請用 `-File`、`-InstallDir` 參數與起始位置核對安裝目錄，再將這份捷徑移出啟動資料夾。這只影響下次登入。要停止現有程序，先儲存其他工作再登出、登入，或在工作管理員的「詳細資料」依命令列核對安裝路徑，先結束對應的 `run-service.ps1` 執行程序，再結束該目錄下仍在執行的看板。
 
 維護前先確認該看板程序已結束，原來的埠已停止回應。Windows 的記錄在安裝位置的 `logs\`。
 
@@ -309,7 +309,7 @@ pricing:
 
 先關閉面板、停止舊服務並備份以下存在的檔案和對應的 `-wal`、`-shm`。
 
-- **舊版統一資料庫**。當目標目錄沒有 `token_usage_insights.db`，開啟資料庫的命令會嘗試將 `~/.gemini/antigravity-cli/token_usage_insights.db` 搬到新位置。Windows 會先查 `%USERPROFILE%\.token-usage-insights\token_usage_insights.db`。只指定空白的 `INSIGHTS_DIR` 仍可能搬動舊檔，測試請用[隔離驗收](#隔離驗收)。
+- **舊版統一資料庫**。當目標目錄沒有 `token_usage_insights.db`，開啟資料庫的命令會嘗試將 `~/.gemini/antigravity-cli/token_usage_insights.db` 搬到新位置。Windows 會先查 `%USERPROFILE%\.token-usage-insights\token_usage_insights.db`。這個搬移只處理主檔。若停機後仍有 `-wal`，請暫停遷移，將主檔與配套檔案一起複製到私人目錄，用 SQLite 在副本上核對最新紀錄並建立一致的備份。確認備份可還原且已包含最新交易後，再以這份完整資料建立新庫。不要單獨搬走主檔或刪掉 [WAL](https://www.sqlite.org/wal.html)。即使指定空白的 `INSIGHTS_DIR` 仍可能觸發搬移，測試請用[隔離驗收](#隔離驗收)。
 - **各工具的獨立資料庫**。新看板第一次掃描會嘗試匯入下列檔案，成功後將舊資料庫改名加上 `.bak`。
 
   - `~/.gemini/antigravity-cli/antigravity_cli_token_insights.db`
@@ -339,9 +339,9 @@ pricing:
 
 **關閉面板、停止看板與背景服務後，先備份資料庫及同名的 `-wal`、`-shm`（若有）。** `sources` 和 `reset` 會先初始化資料庫，可能重建索引。`--dry-run` 只回滾重置交易，初始化仍會寫入。
 
-先保留和看板相同的來源環境變數。依[設定檔搜尋順序](#config-file)找出看板實際使用的 `config.yaml`。若 `additional_sources` 含相對路徑，先另存一份私人副本，按**原設定檔所在目錄**將副本中的相對路徑改為絕對路徑，避免搬到暫存目錄後指向其他來源。
+用原看板的工作目錄解析 `data_dir` 和來源環境變數中的相對路徑，在診斷用終端機將來源變數設定為對應的絕對路徑。依[設定檔搜尋順序](#config-file)找出看板實際使用的 `config.yaml`，最後一個搜尋位置是原看板的工作目錄。若 `additional_sources` 含相對路徑，先另存一份私人副本，按**原設定檔所在目錄**將副本中的相對路徑改為絕對路徑，避免搬到暫存目錄後指向其他來源。
 
-在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。若使用其他位置的設定檔或上述私人副本，將 `cfg` 改為該檔案的完整路徑。沒有設定檔時，範例會建立空設定，避免載入其他位置的檔案。
+在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。若使用其他位置的設定檔或上述私人副本，將 `cfg` 改為該檔案的完整路徑。只有確認沒有設定檔時才將該行改成 `cfg=""`，讓副本使用空設定並避免載入其他位置的檔案。
 
 ```bash
 (
@@ -350,14 +350,18 @@ pricing:
   src="$HOME/.token-usage-insights"
   cfg="$src/config.yaml"
   db=token_usage_insights.db
-  test -s "$src/$db"
+  test -s "$src/$db" || { echo "找不到原資料庫或檔案為空" >&2; exit 1; }
+  if [ -n "$cfg" ] && [ ! -f "$cfg" ]; then
+    echo "找不到指定的設定檔，請核對 cfg" >&2
+    exit 1
+  fi
   copy="$(mktemp -d)"
   printf '診斷副本存放在 %s\n' "$copy"
   cp "$src/$db" "$copy/"
   for f in "$db-wal" "$db-shm"; do
     if [ -f "$src/$f" ]; then cp "$src/$f" "$copy/"; fi
   done
-  if [ -f "$cfg" ]; then
+  if [ -n "$cfg" ]; then
     cp "$cfg" "$copy/config.yaml"
   else
     printf '{}\n' > "$copy/config.yaml"
