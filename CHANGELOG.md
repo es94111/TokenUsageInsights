@@ -4,10 +4,16 @@
 
 ## [未發行]
 
+## [1.15.0] - 2026-12-31
+
+多台 Mac 可以透過自己的 S3 儲存空間自動同步用量，並新增 macOS 原生桌面面板。
+
+更新後第一次啟動會重新整理搜尋索引，過去的用量與費用不會改變。
+
 ### 新增
 
 - 原生桌面面板「Token 戰情室.app」：日報、月報、年報、自訂區間、對話內容、全域搜尋、費用標準、匯入匯出、立即同步與設定教學。外觀和網頁看板相同，不開任何連接埠，可以和看板同時使用。
-- 面板支援 Apple 晶片與 macOS 15 以上，已簽章並通過 Apple 公證，請下載 `Token-Panel-v1.14.2-macos-arm64.zip`（附在 v1.14.2 的 Release）。背景收集與自動更新仍由看板負責，Windows 與 Linux 尚未提供。
+- 面板支援 Apple 晶片與 macOS 15 以上，已簽章並通過 Apple 公證，請下載 Release 附的 `Token-Panel-v1.15.0-macos-arm64.zip`。背景收集與自動更新仍由看板負責，Windows 與 Linux 尚未提供。
 - 多台電腦可以透過自己的 S3 相容儲存空間同步，直接在 macOS 面板設定、測試與同步。內容先加密再上傳，金鑰只放在鑰匙圈。每台電腦的看板都要更新到這個版本。
 
 ### 修正
@@ -1509,7 +1515,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.2...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.0...HEAD
+[1.15.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.2...v1.15.0
 [1.14.2]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.1...v1.14.2
 [1.14.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.0...v1.14.1
 [1.14.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.13.1...v1.14.0
