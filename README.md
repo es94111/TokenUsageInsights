@@ -2,11 +2,11 @@
 
 在自己的電腦上查看 AI 程式開發工具用了多少 Token、費用集中在哪個模型或專案，並沿著會話時間軸回看提示詞、回覆與工具輸出。看板直接讀取本機日誌和 SQLite，無須提供 AI 供應商金鑰。費用是估算值，實際扣款以供應商帳單為準。
 
-**[下載最新正式版](https://github.com/es94111/TokenUsageInsights/releases/latest)** · [多台電腦同步](#多台電腦同步sync) · [疑難排查](#疑難排查) · [開發與測試](#開發指令) · [私人安全通報](https://github.com/es94111/TokenUsageInsights/security/advisories/new) · [更新紀錄](CHANGELOG.md)
+**[下載最新正式版](https://github.com/es94111/TokenUsageInsights/releases/latest)** · [多台電腦同步](#多台電腦同步sync) · [疑難排查](#疑難排查) · [開發與測試](#開發指令) · [私人安全通報](https://github.com/es94111/TokenUsageInsights/security/advisories/new) · [更新紀錄](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md)
 
 > 這是 `es94111/TokenUsageInsights`，提供共用資料夾同步和 macOS 原生面板。`npx token-usage-insights` 取得的是上游套件，沒有本版的 `sync` 指令。其他語言的說明也可能沿用上游安裝方式。若從下載包閱讀，請到 [GitHub 專案](https://github.com/es94111/TokenUsageInsights) 查看完整文件。
 >
-> 繁體中文 · [简体中文](README.zh-CN.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
+> 繁體中文 · [简体中文](https://github.com/es94111/TokenUsageInsights/blob/main/README.zh-CN.md) · [English](https://github.com/es94111/TokenUsageInsights/blob/main/README.en.md) · [日本語](https://github.com/es94111/TokenUsageInsights/blob/main/README.ja.md) · [한국어](https://github.com/es94111/TokenUsageInsights/blob/main/README.ko.md)
 
 ## 最短上手路徑
 
@@ -31,7 +31,7 @@
 
 ### 2. 確認版本並啟動
 
-若原本用 `npx` 或背景服務執行看板，請先停止舊程序，避免兩個版本同時讀寫資料或占用同一個埠。升級前先備份[資料目錄](#本地資料同步方式)中的 SQLite 檔案。從舊版升至 [v1.15.2](CHANGELOG.md#1152---2026-12-31) 時，首次收集會清除重複的 Copilot 用量，總數可能下降。
+**升級前先關閉面板、停止舊看板與[背景服務](#管理服務)。** 備份[資料目錄](#本地資料同步方式)中的 `token_usage_insights.db`，連同現有的 `-wal`、`-shm` 檔案一起保存。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
 
 在解壓後含有執行檔的目錄開啟終端機。前兩行不會啟動服務或交換資料。版本應符合下載的標籤，`sync usage` 應列出 `auto`、`publish` 和 `pull`。
 
@@ -57,7 +57,7 @@ Windows PowerShell
 
 選擇曾在這台電腦使用的工具和有紀錄的日期，點一筆會話查看明細。看到空白報表時，先查[資料來源](#資料來源)和[看板沒有資料](#看板沒有資料)。沒有使用過的工具可以留空。完成後回終端機按 `Ctrl+C` 停止看板。
 
-**預設只監聽 `127.0.0.1`，看板沒有登入機制。** 請勿把連接埠公開給其他電腦。程式更新和價格檔會分別連到 GitHub。要跨機使用，先了解[哪些資料可能離開電腦](SECURITY.md#哪些資料可能離開電腦)。
+**預設只監聽 `127.0.0.1`，看板沒有登入機制。** 請勿把連接埠公開給其他電腦。程式更新和價格檔會分別連到 GitHub。要跨機使用，先了解[哪些資料可能離開電腦](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#哪些資料可能離開電腦)。
 
 ## 支援功能
 
@@ -68,13 +68,15 @@ Windows PowerShell
 | 還原一次工作 | 在原電腦打開會話時間軸。可見內容取決於原始日誌，可能包含子代理、推理文字、工具參數、結束碼與輸出。 |
 | 在多台電腦看同一份統計 | 選[自動同步](#多台電腦同步sync)。只搬一次用量可用 [JSON 匯入與匯出](#匯入--匯出跨機器彙整)。 |
 | 登入後自動收集 | 確定前景看板可用，再[安裝常駐服務](#常駐服務)。 |
-| 回報問題或參與開發 | 先[診斷資料來源](#疑難排查)。安全問題走[私人通報](SECURITY.md)，改程式請先看 [AGENTS.md](AGENTS.md)。 |
+| 回報問題或參與開發 | 先[診斷資料來源](#疑難排查)。安全問題走[私人通報](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md)，改程式請先看 [AGENTS.md](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md)。 |
 
 ### 原生桌面面板（macOS）
 
-Apple 晶片、macOS 15 以上可另下載 `Token-Panel-<tag>-macos-arm64.zip` 和同名 `.sha256`，核對後解壓並將 App 移到「應用程式」。面板和看板可同時開啟。面板不開連接埠，直接讀本機資料庫，支援報表、對話、搜尋、匯入匯出和 [S3 設定](#用-s3-同步macos-面板)。
+Apple 晶片、macOS 15 以上可從[發行清單](https://github.com/es94111/TokenUsageInsights/releases)找最近附有面板的版本，例如 [v1.15.2](https://github.com/es94111/TokenUsageInsights/releases/tag/v1.15.2)。面板另行簽章及公證，可能比看板晚發布。下載同一版的 `Token-Panel-<tag>-macos-arm64.zip` 和同名的 `.zip.sha256` 校驗檔，在只放這兩個檔案的目錄執行 `shasum -a 256 -c Token-Panel-*.zip.sha256`。確認檔名正確且結果為 `OK`，再解壓並將 App 移到「應用程式」。
 
-背景收集、自動同步、價格與看板程式更新由看板負責。面板要另行下載新版。首次使用請先讓看板完成一次收集。詳見[原生面板說明](desktop/README.md)。
+面板和看板可同時開啟。面板不開連接埠，直接讀本機資料庫，支援報表、對話、搜尋、匯入匯出和 [S3 設定](#用-s3-同步macos-面板)。
+
+背景收集、自動同步、價格與看板程式更新由看板負責。面板要另行下載新版。首次使用請先讓看板完成一次收集。詳見[原生面板說明](https://github.com/es94111/TokenUsageInsights/blob/main/desktop/README.md)。
 
 ## 資料來源
 
@@ -151,7 +153,7 @@ fi
 | [S3](#用-s3-同步macos-面板) | 多台 Mac 使用自己的 S3 相容儲存空間 | 60 分鐘／5 分鐘 |
 | [匯出與匯入](#匯入--匯出跨機器彙整) | 一次性搬移或篩選特定日期、工具 | 手動操作 |
 
-快照包含時間、工具、模型、Token、費用欄位、會話 ID 和標題。**標題可能含第一句提示詞的前 100 字。** 其餘對話、工作目錄、逐字稿路徑與手動匯入的用量不隨快照傳送。共用資料夾中的檔案可被有權限的人讀取，請先確認成員。
+快照包含時間、工具、模型、Token、費用欄位與會話 ID。共用資料夾會傳送標題，S3 預設也會傳送。**標題可能含第一句提示詞的前 100 字。** 其餘對話、工作目錄、逐字稿路徑與手動匯入的用量不隨快照傳送。共用資料夾中的檔案可被有權限的人讀取，請先確認成員。
 
 ### 用共用資料夾同步
 
@@ -173,7 +175,7 @@ fi
 | 第二台 | `./token-usage-insights sync pull --dir "$HOME/Shared/TokenUsage"` | 已讀入第一台的用量。 |
 | 第二台 | `./token-usage-insights sync devices` | 清單列出兩台電腦。在側欄選第一台，核對一筆已知日期與工具的 Token 總數。 |
 
-要停用共用資料夾自動同步，執行 `./token-usage-insights sync auto --off`。已讀入的用量會保留。
+`./token-usage-insights sync auto --off` 會清除共用資料夾的自動同步設定。若這台電腦已設定 S3，也會暫停 S3 同步。已讀入的用量會保留。
 
 交換檔放在共用資料夾的 `token-usage-insights/v1/devices/` 下。未下載完成時會沿用上次資料。若程式因筆數大幅減少而拒絕發布，先查是否換錯資料目錄或尚未收集完畢。確認減少符合預期後，才考慮手動發布的 `--force` 選項。
 
@@ -182,16 +184,16 @@ fi
 ### 用 S3 同步（macOS 面板）
 
 1. 每台 Mac 更新看板和面板。在面板「更多」選擇「多台電腦同步（S3）」。使用專用的 bucket 與存取憑證，所需權限為 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:DeleteObject`。
-2. 在第一台輸入端點、bucket、資料夾前綴和存取資料，選「產生新的同步金鑰」，存入密碼管理器，再按「儲存並同步」。**切換到 S3 會清除共用資料夾設定。**
-3. 在其他 Mac 設定相同位置和同一把同步金鑰。確認同步成功時間和電腦清單。若從 v1.15.0 升級後只有手動同步成功，按[升級說明](CHANGELOG.md#1151---2026-12-31)重新確認鑰匙圈存取。
+2. 在第一台輸入端點、bucket、資料夾前綴和存取資料，選「產生新的同步金鑰」，存入密碼管理器。若不想上傳標題，請先取消勾選「同步對話標題」。確認選項後按「儲存並同步」。**切換到 S3 會清除共用資料夾設定。**
+3. 在其他 Mac 設定相同位置和同一把同步金鑰。每台都要先核對標題選項，再儲存並同步。確認同步成功時間和電腦清單。若從 v1.15.0 升級後只有手動同步成功，按[升級說明](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1151---2026-12-31)重新確認鑰匙圈存取。
 
 內容上傳前會加密。連線設定在 `sync.json`，存取憑證和同步金鑰在 macOS 登入鑰匙圈。要停用或切回共用資料夾，在面板中斷 S3 連線，再另行設定資料夾。
 
-遺失同步金鑰時，可在仍有設定的 Mac 選「顯示同步金鑰」。若全部遺失，舊的 S3 內容無法還原。保留各台本機資料，在每台中斷連線，再由第一台使用新前綴與新同步金鑰重建。若懷疑金鑰外洩，先依[外洩處置](SECURITY.md#資料外洩處置)處理。
+遺失同步金鑰時，可在仍有設定的 Mac 選「顯示同步金鑰」。若全部遺失，舊的 S3 內容無法還原。保留各台本機資料，在每台中斷連線，再由第一台使用新前綴與新同步金鑰重建。若懷疑金鑰外洩，先依[外洩處置](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#資料外洩處置)處理。
 
 ## 匯入 / 匯出（跨機器彙整）
 
-在看板切到單一工具，選擇日期後使用匯出或匯入功能。網頁匯入上限為 200 MB。CLI 使用看板已收錄的資料，執行前先完成本機同步。下列是三種獨立操作，請選需要的一行。請使用尚未存在的輸出檔名，將匯出檔安全移到目的端後再執行匯入。
+在看板切到單一工具，選擇日期後使用匯出或匯入功能。網頁匯入上限為 200 MB。CLI 使用看板已收錄的資料，也會初始化資料庫。執行前請完成本機收集、關閉面板並停止看板和背景服務。下列是三種獨立操作，請選需要的一行。請使用尚未存在的輸出檔名，將匯出檔安全移到目的端後再執行匯入。
 
 ```bash
 ./token-usage-insights export --agent codex --date 2026-09 --out codex-2026-09.json
@@ -202,7 +204,7 @@ fi
 - `export` 接受日、月或年。`export-all` 包含本機原生及匯入用量，沒有 `--out` 時輸出到終端機。跨機同步收到的遠端列另存。**JSON 只用來搬移用量**，完整備份還要保存資料庫、原始日誌、設定和匯入歷程。
 - 完整檔的 `exports` 陣列依工具與日期分組。`import` 依 `assistant` 辨識工具，舊檔缺欄位或需要篩選時可加 `--agent`。重複紀錄依工具與 `import_source_id` 去重。若中途失敗，先前成功的批次會保留，修正後可重試並比對總數。
 - `export-all --out` 也接受 Azure Blob HTTPS SAS 網址。容器網址會自動命名，指定 Blob 可能覆寫同名物件。上傳須有建立和寫入權限。**成功輸出的匯入命令可能帶有存取權限**，請勿貼到聊天、版本庫或 CI 日誌。
-- `import --url` 與 `--file` 擇一。網址須指向可讀的 HTTPS 檔案，下載上限 200 MB，不跟隨重新導向。要隔離檢視其他人的用量，可用 [Docker 操作說明](docker/README.md) 建立獨立資料磁碟區。
+- `import --url` 與 `--file` 擇一。網址須指向可讀的 HTTPS 檔案，下載上限 200 MB，不跟隨重新導向。要隔離檢視其他人的用量，可用 [Docker 操作說明](https://github.com/es94111/TokenUsageInsights/blob/main/docker/README.md) 建立獨立資料磁碟區。
 
 ## 環境變數
 
@@ -278,9 +280,9 @@ pricing:
 
 也可從原始碼根目錄執行 [get.sh](scripts/get.sh) 或 [get.ps1](scripts/get.ps1) 自動下載並安裝。先檢視腳本，若需要逐檔核對雜湊，請採用[手動下載](#1-下載與核對)。
 
-- macOS／Linux 需要 Bash、`curl` 與 `tar`。執行 `bash scripts/get.sh`，可用 `TOKEN_USAGE_INSIGHTS_VERSION` 指定 Release 標籤，預設為最新正式版。`TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 和 `TOKEN_USAGE_INSIGHTS_BIN_DIR` 分別控制安裝目錄與命令位置。
+- macOS／Linux 需要 Bash、`curl` 與 `tar`。執行 `bash scripts/get.sh`，可用 `TOKEN_USAGE_INSIGHTS_VERSION` 指定 Release 標籤，例如 `TOKEN_USAGE_INSIGHTS_VERSION=v1.15.3 bash scripts/get.sh`。預設為最新正式版。`TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 和 `TOKEN_USAGE_INSIGHTS_BIN_DIR` 分別控制安裝目錄與命令位置。
 - Windows 執行 `.\scripts\get.ps1`，可用 `-Version`、`-InstallDir`、`-BinDir` 和 `-Port` 指定版本、位置與連接埠。
-- 已安裝版可在啟動命令後加 `update --check` 查詢，確認後用 `update` 更新。指定版本用 `update --target-version` 加完整標籤。請只對固定安裝版執行原地更新。從原始碼執行時重新建置即可。
+- 已安裝版可在啟動命令後加 `update --check` 查詢，確認後用 `update` 更新。指定版本可用 `update --target-version v1.15.3`。請只對固定安裝版執行原地更新。從原始碼執行時重新建置即可。
 
 ## 常駐服務
 
@@ -294,9 +296,12 @@ pricing:
 
 ### 管理服務
 
-- **Linux** 用 `journalctl --user -u token-usage-insights.service -n 50` 查紀錄。暫停用 `systemctl --user stop token-usage-insights.service`，重啟用 `systemctl --user restart token-usage-insights.service`。
-- **macOS** 記錄在 `~/Library/Logs/`。重啟用 `launchctl kickstart -k "gui/$(id -u)/com.tokenusageinsights"`。要在本次登入期間卸載服務，用 `launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tokenusageinsights.plist"`。可重新執行服務安裝命令載入。
-- **Windows** 在工作排程器中確認使用者名稱與安裝路徑，再結束或啟動對應工作。若採用啟動資料夾捷徑或舊排程，先核對 `token-usage-insights.lnk` 或 `TokenUsageInsights` 的目標。記錄在安裝位置的 `logs\`。維護前確認該埠已停止回應。
+- **Linux** 用 `journalctl --user -u token-usage-insights.service -n 50` 查紀錄。暫停用 `systemctl --user stop token-usage-insights.service`，重啟用 `systemctl --user restart token-usage-insights.service`。要一併停用登入啟動，用 `systemctl --user disable --now token-usage-insights.service`。
+- **macOS** 記錄在 `~/Library/Logs/`。重啟用 `launchctl kickstart -k "gui/$(id -u)/com.tokenusageinsights"`。要在本次登入期間卸載服務，用 `launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tokenusageinsights.plist"`。要停用下次登入啟動，在卸載後將這份 plist 移到私人備份目錄。需要時再執行服務安裝命令。
+- **Windows 排程** 在工作排程器核對帳號與安裝路徑，結束對應工作。若不希望下次登入自動啟動，另選「停用」。舊排程可能叫 `TokenUsageInsights`。
+- **Windows 啟動捷徑** 按 Win+R 輸入 `shell:startup`，核對 `token-usage-insights.lnk` 的目標後將捷徑移出啟動資料夾。這只影響下次登入。要停止現有程序，先儲存其他工作再登出、登入，或在工作管理員的「詳細資料」依命令列核對安裝路徑，先結束對應的 `run-service.ps1` 執行程序，再結束該目錄下仍在執行的看板。
+
+維護前先確認該看板程序已結束，原來的埠已停止回應。Windows 的記錄在安裝位置的 `logs\`。
 
 ## 舊資料遷移
 
@@ -314,11 +319,7 @@ pricing:
 
 1. 開啟 `http://localhost:3003/api/version`。`version` 應與執行檔一致，`data_dir` 應是預期的資料目錄。`initial_sync_completed` 變成 `true` 才代表第一次收集完成。一直是 `false` 時查看啟動紀錄，先排除設定檔和讀取權限問題。
 2. 依 UTC 日期查詢，確認選擇正確的工具與電腦，清除工作目錄篩選。只有某個工具空白時，先對照[資料來源](#資料來源)。日誌沒有對應日期的用量時，重新整理也不會產生紀錄。
-3. 在與看板相同的資料環境用 `sources` 查根目錄。它會開啟並初始化資料庫，列出來源狀態，不會要求重置資料。附上 `--verbose` 可顯示未設定的舊路徑，切勿公開原始輸出。
-
-```bash
-./token-usage-insights sources --agent codex --verbose
-```
+3. 先記下 `data_dir`，再關閉面板、停止看板和[背景服務](#管理服務)。用[下方的副本範例](#在副本診斷)執行 `sources` 查根目錄。`--verbose` 可顯示未設定的舊路徑，切勿公開原始輸出。
 
 | 看到的結果 | 下一步 |
 | --- | --- |
@@ -329,12 +330,34 @@ pricing:
 
 ### 來源診斷與快取重置（`sources` / `reset`）
 
-**先關閉面板、停止看板與背景服務，備份資料庫及同名的 `-wal`、`-shm`（若有）。** 在副本用 `--dry-run` 預演，先確認工具與影響筆數。第二行的路徑要換成 `sources` 實際列出的舊目錄。如果沒有對應紀錄，指令會提示找不到來源。
+#### 在副本診斷
+
+**關閉面板、停止看板與背景服務後，先備份資料庫及同名的 `-wal`、`-shm`（若有）。** `sources` 和 `reset` 會先初始化資料庫，可能重建索引。`--dry-run` 只回滾重置交易，初始化仍會寫入。
+
+在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。保留和看板相同的來源環境變數，若使用外部設定檔或相對路徑，請另核對 `sources` 列出的根目錄。
 
 ```bash
-./token-usage-insights reset --agent claude --mode cache --dry-run
-./token-usage-insights reset --agent antigravity --mode rows --source-dir "$HOME/old-antigravity" --dry-run
+(
+  set -eu
+  umask 077
+  src="$HOME/.token-usage-insights"
+  db=token_usage_insights.db
+  test -s "$src/$db"
+  copy="$(mktemp -d)"
+  printf '診斷副本存放在 %s\n' "$copy"
+  cp "$src/$db" "$copy/"
+  for f in "$db-wal" "$db-shm" config.yaml; do
+    if [ -f "$src/$f" ]; then cp "$src/$f" "$copy/"; fi
+  done
+  export INSIGHTS_DIR="$copy"
+  ./token-usage-insights sources --agent codex --verbose
+  ./token-usage-insights reset --agent codex --mode cache --dry-run
+)
 ```
+
+`INSIGHTS_DIR` 的設定只在括號內有效。要換工具或測試其他模式，請修改括號內最後兩行，再執行整段。Windows 請另開 PowerShell，將上述檔案複製到新的私人資料夾，將 `$env:INSIGHTS_DIR` 設為該副本的完整路徑，核對資料庫檔案後再執行最後兩行（改用 `.\token-usage-insights.exe`）。完成後關閉該視窗。副本也含有私人資料，請妥善保管。
+
+檢查舊路徑時，先在副本執行 `sources --agent antigravity --verbose`。在同一個副本環境，用 `reset --agent antigravity --mode rows --source-dir "<舊目錄絕對路徑>" --dry-run` 核對影響。若用量列和來源登錄都刪除 0 筆，請看最後的提示。未登錄且沒有痕跡時會警告並傳回結束碼 1，請再次核對路徑。已登錄但沒有符合的列時，預演仍可成功。
 
 | 模式 | 實際執行時的影響 |
 | --- | --- |
@@ -342,7 +365,7 @@ pricing:
 | `rows` | 刪除範圍內本機收集的用量，保留匯入資料。只有此模式可搭配 `--source-dir`。 |
 | `all` | 連同指定範圍的匯入列與匯入批次一起刪除。原始日誌無法重建這些匯入批次。 |
 
-實際執行時移除 `--dry-run`，`rows` 和 `all` 還須明確加上 `--yes`。預設會重掃來源並重建搜尋索引。若沒有可還原備份或無法確認範圍，請先停在預演。完成後再比對 `sources`、用量總數及明細。
+先在副本確認預期結果。只有確定要改動目標資料庫、已核對 `INSIGHTS_DIR` 並具備可還原備份時，才移除 `--dry-run`。`rows` 和 `all` 還須明確加上 `--yes`。預設會重掃來源並重建搜尋索引。完成後再比對 `sources`、用量總數及明細。
 
 ### 更換資料來源資料夾路徑
 
@@ -356,7 +379,7 @@ pricing:
 
 ## 開發指令
 
-從原始碼建置需要 Git、Rust stable、Cargo 與平台的 C/C++ 編譯工具。macOS 用 Xcode Command Line Tools，Windows 用 Rust MSVC 和 Visual Studio Build Tools 的 C++ 工作負載。網頁及包裝測試用 Node.js 24 與 npm。面板使用[獨立工具鏈](desktop/rust-toolchain.toml)。
+從原始碼建置需要 Git、Rust stable、Cargo 與平台的 C/C++ 編譯工具。macOS 用 Xcode Command Line Tools，Windows 用 Rust MSVC 和 Visual Studio Build Tools 的 C++ 工作負載。網頁及包裝測試用 Node.js 24 與 npm。面板使用[獨立工具鏈](https://github.com/es94111/TokenUsageInsights/blob/main/desktop/rust-toolchain.toml)。
 
 ```bash
 git clone https://github.com/es94111/TokenUsageInsights.git
@@ -365,7 +388,7 @@ cargo build --locked
 ./target/debug/token-usage-insights sync --help
 ```
 
-Windows 的可執行檔為 `.\target\debug\token-usage-insights.exe`。需要最佳化版本時用 `cargo build --release --locked`，執行檔會在 `target/release/`。各類改動的測試與交付條件見 [AGENTS.md](AGENTS.md)。
+Windows 的可執行檔為 `.\target\debug\token-usage-insights.exe`。需要最佳化版本時用 `cargo build --release --locked`，執行檔會在 `target/release/`。各類改動的測試與交付條件見 [AGENTS.md](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md)。
 
 ### 隔離驗收
 
@@ -396,18 +419,18 @@ curl -fsS http://127.0.0.1:39103/api/version
 curl -fsS http://127.0.0.1:39103/api/codex/usage/2026-09-11
 ```
 
-也可以開啟[範例日報](http://localhost:39103/?agent=codex&tab=daily&date=2026-09-11)核對畫面，應看到 `/demo`、1 個會話與當日累積 42 Token。範例只有用量事件，開啟會話時沒有對話訊息。回到第一個終端機按 `Ctrl+C`，測試資料留在暫存目錄。Windows 的多來源隔離範例見 [tests/device_sync.rs](tests/device_sync.rs)。
+也可以開啟[範例日報](http://localhost:39103/?agent=codex&tab=daily&date=2026-09-11)核對畫面，應看到 `/demo`、1 個會話與當日累積 42 Token。範例只有用量事件，開啟會話時沒有對話訊息。回到第一個終端機按 `Ctrl+C`，測試資料留在暫存目錄。Windows 的多來源隔離範例見 [tests/device_sync.rs](https://github.com/es94111/TokenUsageInsights/blob/main/tests/device_sync.rs)。
 
 ### CI 驗證
 
-[CI and Release](.github/workflows/release.yml) 對送往 `main` 的 PR 與主線推送檢查格式、Clippy、前端、版本與發行說明，並在四個平台建置、安裝及驗證價格 API 和 SQLite。只有 `docs/`、`tasks/`、`public/` 下的變更可略過此流程，根目錄 Markdown 仍會觸發。原生面板另行測試與包裝。
+[CI and Release](https://github.com/es94111/TokenUsageInsights/blob/main/.github/workflows/release.yml) 對送往 `main` 的 PR 與主線推送檢查格式、Clippy、前端、版本與發行說明，並在四個平台建置、安裝及驗證價格 API 和 SQLite。只有 `docs/`、`tasks/`、`public/` 下的變更可略過此流程，根目錄 Markdown 仍會觸發。原生面板另行測試與包裝。
 
 ### 維護者發行
 
-新版本合併進 `main` 且檢查通過後，工作流程會用該次驗證過的壓縮檔建立標籤、`SHA256SUMS` 與 GitHub Release。已發行的版本只做檢查。本專案不發布到 npm。完整步驟見[發版驗收](AGENTS.md#僅在獲授權發版時)。
+新版本合併進 `main` 且檢查通過後，工作流程會用該次驗證過的壓縮檔建立標籤、`SHA256SUMS` 與 GitHub Release。已發行的版本只做檢查。本專案不發布到 npm。完整步驟見[發版驗收](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md#僅在獲授權發版時)。
 
 ## 畫面展示
 
-![Codex 每日用量看板](screenshots/codex-daily-2026-07-07-desktop-chrome.png)
+![Codex 每日用量看板](https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/screenshots/codex-daily-2026-07-07-desktop-chrome.png)
 
 [MIT 授權](LICENSE)

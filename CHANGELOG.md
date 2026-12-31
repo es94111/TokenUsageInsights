@@ -4,6 +4,18 @@
 
 ## [未發行]
 
+## [1.15.3] - 2026-12-31
+
+新版文件說明如何確認下載的是支援跨機同步的看板，並用 42 Token 的範例驗證收集結果。
+
+從 v1.15.2 升級無須遷移資料或調整設定。本次只更新文件與版本資訊，看板、CLI 和原生面板的功能維持不變。
+
+### 文件與安全通報
+
+- [繁體中文使用說明](https://github.com/es94111/TokenUsageInsights/blob/v1.15.3/README.md) 列出四個平台的下載檔與校驗方式，說明共用資料夾和 S3 的同步範圍，以及如何在資料庫副本預演重置。
+- [開發指引](https://github.com/es94111/TokenUsageInsights/blob/v1.15.3/AGENTS.md) 依任務列出程式入口、測試命令和通過條件，分開驗證網頁看板與 macOS 面板。
+- 已啟用 [GitHub 私人漏洞通報](https://github.com/es94111/TokenUsageInsights/security/advisories/new)。請依[安全政策](https://github.com/es94111/TokenUsageInsights/blob/v1.15.3/SECURITY.md)移除私人資料及憑證再通報。
+
 ## [1.15.2] - 2026-12-31
 
 修正同一段 GitHub Copilot 對話被算兩次的問題。
@@ -1536,7 +1548,8 @@
 - 修正行動版側邊欄遮擋、黑畫面、標題擠壓、圖表導覽索引與年度版面問題。
 - 修正並補齊多個 Gemini、Claude、GPT 與 GPT-OSS 模型的定價規則。
 
-[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.2...HEAD
+[未發行]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.3...HEAD
+[1.15.3]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.2...v1.15.3
 [1.15.2]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.1...v1.15.2
 [1.15.1]: https://github.com/es94111/TokenUsageInsights/compare/v1.15.0...v1.15.1
 [1.15.0]: https://github.com/es94111/TokenUsageInsights/compare/v1.14.2...v1.15.0

@@ -126,7 +126,7 @@ Windows는 기본적으로 다음 네이티브 경로를 사용합니다.
 ### 네이티브 데스크톱 패널(macOS)
 
 - 브라우저도 포트도 사용하지 않는 데스크톱 앱입니다. 보고서, 대화, 검색, 가져오기와 내보내기는 웹 대시보드와 같으며 동시에 사용할 수 있습니다
-- [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest)에서 `Token-Panel-<tag>-macos-arm64.zip`를 내려받아 압축을 풀고 '응용 프로그램'으로 옮긴 뒤 엽니다
+- [Releases](https://github.com/es94111/TokenUsageInsights/releases)에서 `Token-Panel-<tag>-macos-arm64.zip`를 내려받아 압축을 풀고 '응용 프로그램'으로 옮긴 뒤 엽니다
 - Apple Silicon과 macOS 15 이상이 필요합니다. Windows와 Linux는 아직 제공하지 않습니다
 - 백그라운드 수집과 자동 업데이트는 계속 대시보드가 담당합니다. 패널의 새 버전은 다시 내려받아야 합니다
 
@@ -905,14 +905,14 @@ token-usage-insights update --check
 # 최신 버전으로 자동 업데이트 (--force, --target-version 지원)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.15.2
+token-usage-insights update --target-version v1.15.3
 ```
 
 환경 변수로 버전과 설치 경로를 제어할 수 있습니다(모두 선택 사항).
 
 | 변수 | 대상 플랫폼 | 설명 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.15.2`); 기본값은 `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 설치할 Release tag(예: `v1.15.3`); 기본값은 `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh`에 전달할 설치 디렉터리 |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh`에 전달할 실행 파일 링크 디렉터리 |
 
