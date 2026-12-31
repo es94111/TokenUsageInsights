@@ -5480,6 +5480,75 @@ fn delete_stale_copilot_app_rows(
     Ok(deleted)
 }
 
+/// 同一段對話曾經被 CLI 收集器收過，又屬於 App 時，用量會算兩次。App 的那一份涵蓋得到
+/// 才刪掉 CLI 的，否則先留著並提醒，不可以讓用量變少。手動匯入的列不動。
+///
+/// `app_key` 與 `cli_key` 是同一個資料夾，兩個收集器記下的寫法可能不同。
+fn remove_copilot_cli_copies_of_app_sessions(
+    conn: &mut Connection,
+    app_key: &str,
+    cli_key: &str,
+    app_session_ids: &HashSet<String>,
+) -> Result<(), String> {
+    let failed = |e: rusqlite::Error| format!("清除重複的 Copilot CLI 用量失敗: {e}");
+    let tx = conn.transaction().map_err(failed)?;
+    let totals: Vec<(String, i64, i64)> = tx
+        .prepare(
+            "SELECT COALESCE(parent_session_id, session_id),
+                    SUM(CASE WHEN source_kind = ?1 THEN COALESCE(delta_total, 0) ELSE 0 END),
+                    SUM(CASE WHEN source_kind = ?2 THEN COALESCE(delta_total, 0) ELSE 0 END)
+             FROM usage_entries
+             WHERE assistant_type = 'copilot' AND import_batch_id IS NULL
+               AND ((source_kind = ?1 AND source_dir_key = ?3)
+                    OR (source_kind = ?2 AND source_dir_key = ?4
+                        AND import_source_id LIKE 'copilot-cli-agents:%'))
+             GROUP BY 1 HAVING COUNT(DISTINCT source_kind) = 2",
+        )
+        .and_then(|mut stmt| {
+            stmt.query_map(
+                params![
+                    COPILOT_APP_SOURCE_KIND,
+                    COPILOT_CLI_SOURCE_KIND,
+                    app_key,
+                    cli_key
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect()
+        })
+        .map_err(failed)?;
+    let mut deleted = 0;
+    for (sid, app, cli) in totals {
+        if !app_session_ids.contains(&sid) {
+            continue;
+        }
+        if app < cli {
+            eprintln!("⚠️ Copilot 對話 {sid} 的 App 用量比 CLI 少，先保留兩份");
+            continue;
+        }
+        deleted += tx
+            .execute(
+                "DELETE FROM usage_entries
+                 WHERE assistant_type = 'copilot' AND source_kind = ?1 AND source_dir_key = ?2
+                   AND import_batch_id IS NULL AND import_source_id LIKE 'copilot-cli-agents:%'
+                   AND ((session_id = ?3 AND parent_session_id IS NULL) OR parent_session_id = ?3)",
+                params![COPILOT_CLI_SOURCE_KIND, cli_key, sid],
+            )
+            .map_err(failed)?;
+        // 以後真的改回 CLI 時，要能重新收集。
+        tx.execute(
+            "DELETE FROM sync_state WHERE filename = ?",
+            [format!("copilot-cli-transcript:{cli_key}:{sid}")],
+        )
+        .map_err(failed)?;
+    }
+    tx.commit().map_err(failed)?;
+    if deleted > 0 {
+        println!("✅ 清除重複的 Copilot CLI 用量：{deleted} 筆");
+    }
+    Ok(())
+}
+
 fn cleanup_stale_copilot_app_rows(
     conn: &mut Connection,
     source_key: &str,
@@ -5691,7 +5760,14 @@ fn sync_copilot_cli_agent_usage_logs_with_cancel(
             |r| r.get(0),
         )
         .map_err(|e| e.to_string())?;
-    let registry = load_copilot_app_session_registry(&root.join("data.db"))?;
+    let mut registry = load_copilot_app_session_registry(&root.join("data.db"))?;
+    // `data.db` 可能暫時不見或正在重建。已經收成 App 的對話仍然是 App，不可以再收一次；
+    // 真的取消登記時，App 收集器會先刪掉那些列。
+    // App 收集器記下的路徑在 Windows 會多出 `\\?\`，同一個資料夾有兩種寫法。
+    let app_root = (copilot_dir.canonicalize()).unwrap_or_else(|_| copilot_dir.to_path_buf());
+    let app_key = encode_hex(app_root.as_os_str().as_encoded_bytes());
+    registry.extend(query_copilot_app_session_ids(conn, &app_key)?);
+    remove_copilot_cli_copies_of_app_sessions(conn, &app_key, &source_key, &registry)?;
     let store_path = root.join("session-store.db");
     let store = if store_path.exists() {
         let c = Connection::open_with_flags(
@@ -23247,6 +23323,133 @@ mod tests {
         f.sync();
         assert_eq!(f.rows("app").len(), 1);
         drop(registry);
+    }
+
+    /// 對話先被當成 CLI 收進來，之後 `data.db` 才登記為 App：用量只能算一次。
+    #[test]
+    fn app_registration_after_cli_import_counts_usage_once() {
+        let mut f = AppReviewFixture::new(&["other"]);
+        f.write(
+            "late",
+            &[
+                cli_usage_fixture(1, "2026-07-23T12:00:00Z"),
+                cli_usage_fixture(2, "2026-07-23T12:01:00Z"),
+            ],
+        );
+        f.sync();
+        sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+        let totals = |f: &AppReviewFixture| -> Vec<(String, i64, i64)> {
+            f.conn
+                .prepare(
+                    "SELECT source_kind, COUNT(*), SUM(delta_total) FROM usage_entries
+                     WHERE session_id='late' GROUP BY 1 ORDER BY 1",
+                )
+                .unwrap()
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let before = totals(&f);
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].0, "copilot-cli");
+        Connection::open(f.root.join("data.db"))
+            .unwrap()
+            .execute("INSERT INTO sessions (id) VALUES ('late')", [])
+            .unwrap();
+        for _ in 0..2 {
+            f.sync();
+            sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+            let after = totals(&f);
+            assert_eq!(
+                after,
+                vec![("copilot-app".to_string(), before[0].1, before[0].2)]
+            );
+        }
+    }
+
+    /// `data.db` 暫時不見時，已經收成 App 的對話不可以再被當成 CLI。
+    #[test]
+    fn a_missing_registry_does_not_import_app_sessions_again() {
+        let mut f = AppReviewFixture::new(&["app"]);
+        f.write("app", &[cli_usage_fixture(1, "2026-07-23T12:00:00Z")]);
+        f.sync();
+        let before = f.rows("app");
+        assert_eq!(before.len(), 1);
+        let (registry, away) = (f.root.join("data.db"), f.root.join("away.db"));
+        fs::rename(&registry, &away).unwrap();
+        f.sync();
+        sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+        assert_eq!(f.rows("app"), before);
+        fs::rename(&away, &registry).unwrap();
+        f.sync();
+        sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+        assert_eq!(f.rows("app"), before);
+    }
+
+    /// App 的那一份比較少時不能刪掉 CLI 的，否則用量會不見。
+    #[test]
+    fn a_larger_cli_copy_is_kept() {
+        let mut f = AppReviewFixture::new(&["app"]);
+        f.write("app", &[cli_usage_fixture(1, "2026-07-23T12:00:00Z")]);
+        f.sync();
+        f.conn
+            .execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                    source_kind, source_dir_key, usage_identity, import_source_id, delta_total)
+                 SELECT assistant_type, timestamp, date, session_id, turn_no, 'copilot-cli',
+                    ?1, 'copy', 'copilot-cli-agents:k:app:call:x', delta_total + 1
+                 FROM usage_entries WHERE session_id = 'app'",
+                [encode_hex(
+                    crate::config::absolute_root(&f.root)
+                        .as_os_str()
+                        .as_encoded_bytes(),
+                )],
+            )
+            .unwrap();
+        sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+        assert_eq!(f.rows("app").len(), 2);
+        f.conn
+            .execute(
+                "UPDATE usage_entries SET delta_total = delta_total - 1
+                 WHERE source_kind = 'copilot-cli'",
+                [],
+            )
+            .unwrap();
+        sync_copilot_cli_agent_usage_logs_from(&mut f.conn, &f.root).unwrap();
+        assert_eq!(f.rows("app").len(), 1);
+    }
+
+    /// 兩個收集器記下的資料夾寫法不同（Windows），以及別的資料夾的同名對話。
+    #[test]
+    fn copies_are_matched_across_both_spellings_of_the_folder() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        for (kind, key) in [
+            ("copilot-app", "app-key"),
+            ("copilot-cli", "cli-key"),
+            ("copilot-cli", "other-folder"),
+        ] {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id, turn_no,
+                    source_kind, source_dir_key, usage_identity, import_source_id, delta_total)
+                 VALUES ('copilot', '2026-07-23T12:00:00Z', '2026-07-23', 'a', 1, ?1, ?2, ?2,
+                    CASE ?1 WHEN 'copilot-app' THEN 'copilot-app:' ELSE 'copilot-cli-agents:' END
+                    || ?2 || ':a:call:1', 7)",
+                [kind, key],
+            )
+            .unwrap();
+        }
+        let app = HashSet::from(["a".to_string()]);
+        remove_copilot_cli_copies_of_app_sessions(&mut conn, "app-key", "cli-key", &app).unwrap();
+        let left: Vec<String> = conn
+            .prepare("SELECT source_dir_key FROM usage_entries ORDER BY 1")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(left, ["app-key", "other-folder"]);
     }
 
     #[test]
