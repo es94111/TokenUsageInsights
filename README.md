@@ -1,206 +1,119 @@
-# Token 戰情室
+# Token 戰情室 · TokenUsageInsights
 
-**Token 戰情室是本機優先的 AI Coding Agent Token 使用量與會話還原看板。** 它會讀取本機上的 Google Antigravity CLI 與 Antigravity App、GitHub Copilot CLI、GitHub Copilot App、GitHub Copilot Chat（VS Code）、Codex Desktop、Codex CLI、Claude Code、Cursor、Grok Build、Pi Coding Agent、OMP 與 Muse Code 記錄，集中呈現每日、月度、年度的 Token 消耗、快取使用、推理 Token、估算費用、模型分佈、專案目錄分佈與完整 Session 時間軸。
+在自己的電腦上查看 AI 程式開發工具用了多少 Token、費用集中在哪個模型或專案，並沿著會話時間軸回看提示詞、回覆與工具輸出。看板直接讀取本機日誌和 SQLite，無須提供 AI 供應商金鑰。費用是估算值，實際扣款以供應商帳單為準。
 
-本專案不會替你呼叫 AI 供應商 API 查詢資料；核心資料來源是本機日誌、Status Line 收集檔與本機 SQLite。
+**[下載最新正式版](https://github.com/es94111/TokenUsageInsights/releases/latest)** · [多台電腦同步](#多台電腦同步sync) · [疑難排查](#疑難排查) · [開發與測試](#開發指令) · [私人安全通報](https://github.com/es94111/TokenUsageInsights/security/advisories/new) · [更新紀錄](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md)
 
-> 系統環境：支援 Windows 10/11 原生 PowerShell、macOS、Linux 與 WSL。
-
-語言： [繁體中文](README.md) · [简体中文](README.zh-CN.md) · [English](README.en.md) · [日本語](README.ja.md) · [한국어](README.ko.md)
-
-* * *
+> 這是 `es94111/TokenUsageInsights`，提供共用資料夾同步和 macOS 原生面板。`npx token-usage-insights` 取得的是上游套件，沒有本版的 `sync` 指令。其他語言的說明也可能沿用上游安裝方式。若從下載包閱讀，請到 [GitHub 專案](https://github.com/es94111/TokenUsageInsights) 查看完整文件。
+>
+> 繁體中文 · [简体中文](https://github.com/es94111/TokenUsageInsights/blob/main/README.zh-CN.md) · [English](https://github.com/es94111/TokenUsageInsights/blob/main/README.en.md) · [日本語](https://github.com/es94111/TokenUsageInsights/blob/main/README.ja.md) · [한국어](https://github.com/es94111/TokenUsageInsights/blob/main/README.ko.md)
 
 ## 最短上手路徑
 
-### 1. 一行啟動或安裝看板
+第一次使用，先在自己的電腦上執行解壓後的看板。這條路徑不需要 Node.js、Rust 或背景服務。啟動會建立本機資料庫並掃描現有紀錄。用過舊版看板請先看[舊資料遷移](#舊資料遷移)。只想用假資料測試，請跳到[隔離驗收](#隔離驗收)。
 
-> 這是加入多台電腦同步的個人版本。`npx token-usage-insights` 安裝的是上游版本，沒有 `sync` 功能。下列安裝腳本會從 `es94111/TokenUsageInsights` 的 GitHub Releases 下載。
+### 1. 下載與核對
 
-已安裝 Node.js 18.18 或更新版本時，可直接執行，不會建立全域 npm 命令：
+從 [GitHub Releases](https://github.com/es94111/TokenUsageInsights/releases/latest) 的 Assets 下載同一版的 `SHA256SUMS` 和一個檔名以 `token-usage-insights-` 開頭的壓縮檔。依檔名結尾選擇平台。
+
+| 電腦 | 看板與 CLI 壓縮檔結尾 |
+| --- | --- |
+| macOS，Apple 晶片 | `aarch64-apple-darwin.tar.gz` |
+| macOS，Intel | `x86_64-apple-darwin.tar.gz` |
+| Linux 或 WSL，x86-64 | `x86_64-unknown-linux-gnu.tar.gz` |
+| Windows 10／11，x64 | `x86_64-pc-windows-msvc.zip` |
+
+在只放這次下載檔案的資料夾執行對應指令。比對輸出的 SHA-256 與 `SHA256SUMS` 內**同一檔名**的值。若不一致，停止安裝並重新確認來源。核對後解壓整個資料夾，保留執行檔旁的 `static/`、`shell/` 和 `scripts/`。
+
+- macOS 用 `shasum -a 256 token-usage-insights-*.tar.gz`。
+- Linux 或 WSL 用 `sha256sum token-usage-insights-*.tar.gz`。
+- Windows PowerShell 用 `Get-FileHash -Algorithm SHA256 .\token-usage-insights-*.zip`。
+
+### 2. 確認版本並啟動
+
+**升級前先確認舊看板使用的資料目錄。** 在舊看板的 `/api/version` 查 `data_dir`。若已停機或舊版未提供此欄位，核對原啟動命令與服務的 `INSIGHTS_DIR`、[預設位置](#本地資料同步方式)和[舊資料位置](#舊資料遷移)。先記下原程序的工作目錄、服務環境變數和[生效的設定檔](#config-file)。`data_dir` 和來源環境變數若是相對路徑，請以**原程序的工作目錄**換算絕對路徑。關閉面板、停止舊看板與[背景服務](#管理服務)，備份實際使用的 `token_usage_insights.db` 與現有的 `-wal`、`-shm` 檔案。
+
+若原本使用自訂設定，請沿用原工作目錄和服務環境，以新版執行檔的絕對路徑啟動，或在原服務中更新程式。啟動後再核對 `/api/version` 的 `data_dir` 和預期的絕對路徑是否指向同一處。從 [v1.15.2](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1152---2026-12-31) 之前的版本升級時，首次收集會清除重複的 Copilot 用量，總數可能下降。
+
+首次使用或沿用預設值時，在解壓後含有執行檔的目錄開啟終端機。前兩行不會啟動服務或交換資料。版本應符合下載的標籤，`sync usage` 應列出 `auto`、`publish` 和 `pull`。
+
+macOS、Linux 或 WSL
 
 ```bash
-npx --yes token-usage-insights
+./token-usage-insights --version
+./token-usage-insights sync --help
+./token-usage-insights
 ```
 
-若要安裝成固定的系統命令，可使用下列安裝腳本。
-
-Linux / macOS：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash && "$HOME/.local/bin/token-usage-insights"
-```
-
-Windows PowerShell：
+Windows PowerShell
 
 ```powershell
-irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 | iex; & "$HOME\bin\token-usage-insights.cmd"
+.\token-usage-insights.exe --version
+.\token-usage-insights.exe sync --help
+.\token-usage-insights.exe
 ```
 
-`npx` 與安裝腳本都會下載目前平台的已編譯版本，不需要 Rust、Cargo、WSL 或手動解壓縮。指令執行後，看板會在本機執行。從互動式終端機手動啟動時，程式會在連接埠監聽成功後，自動使用作業系統的預設瀏覽器開啟看板；以 systemd、launchd 或 Windows 背景 runner 執行服務時不會開啟瀏覽器。
+### 3. 查看第一筆用量
 
-非互動模式下可手動開啟：
+終端機印出 `Token 戰情室 v… is running on: http://localhost:3003` 後，互動式終端機通常會開啟瀏覽器。也可以手動開啟 [本機看板](http://localhost:3003)。若改過連接埠，請使用終端機顯示的網址。從上游切換過來時，開啟同一網址的 `/api/version`，比對 `version` 與剛才的 `--version`，確認現在提供服務的版本。
 
-```text
-http://localhost:3003
-```
+選擇曾在這台電腦使用的工具和有紀錄的日期，點一筆會話查看明細。看到空白報表時，先查[資料來源](#資料來源)和[看板沒有資料](#看板沒有資料)。沒有使用過的工具可以留空。完成後回終端機按 `Ctrl+C` 停止看板。
 
-### 2. 依你使用的工具決定是否需要設定
-
-| 工具 | 是否需要額外設定 | 預設資料來源 | 說明 |
-| --- | --- | --- | --- |
-| Google Antigravity CLI | 不需要 | `~/.gemini/antigravity-cli/brain/` 與 `conversations/` | 直接讀取原生會話 Token 與模型資訊；相容舊版 `usage/` 收集檔 |
-| Google Antigravity App | 不需要 | `~/.gemini/antigravity/brain/` 與 `conversations/` | 直接讀取桌面 App 的原生會話；與 CLI 合併顯示並以「CLI」／「App」標示來源 |
-| GitHub Copilot CLI | 需要 | `~/.copilot/usage/usage-YYYY-MM-DD.jsonl` | 透過 `statusline-token.sh` 或 Windows `statusline-token.ps1` 收集 Token 資料 |
-| GitHub Copilot App | 不需要 | `~/.copilot/data.db`、`~/.copilot/session-store.db` | 看板直接讀取 Copilot 桌面應用程式的本機 SQLite |
-| GitHub Copilot Chat（VS Code） | 不需要 | VS Code `workspaceStorage/chatSessions` | 看板直接掃描 VS Code Stable 與 Insiders 的本機聊天 Session |
-| Codex Desktop / CLI | 不需要 | `~/.codex/sessions`、`~/.codex/archived_sessions` | 看板會直接掃描 Codex 作用中與已封存的本機 Session 記錄 |
-| Claude Code | 不需要 | `~/.claude/projects` | 看板會直接掃描 Claude Code 本機專案 Session 記錄 |
-| Cursor | 不需要 | `~/.cursor/projects` | 看板會直接掃描 Cursor 本機 transcript，並唯讀取得可歸因的模型資訊 |
-| Grok Build | 不需要 | `~/.grok/sessions` | 看板會直接掃描 Grok Build 自動保存的 `updates.jsonl` Session stream |
-| Pi Coding Agent | 不需要 | `~/.pi/agent/sessions` | 看板會直接掃描 Pi Coding Agent 自動保存的本機 Session JSONL 檔案 |
-| OMP | 不需要 | `~/.omp/agent/sessions` | 看板會直接掃描 OMP 自動保存的本機 Session JSONL 檔案 |
-| Muse Code | 不需要 | `~/.local/share/muse/sessions` | 看板會直接掃描 Muse Code 自動保存的本機 Session JSONL 檔案 |
-| MiniMax Code | 不需要 | `~/.minimax/v2/sessions` | 看板會直接掃描 MiniMax Code 自動保存的本機 Session JSONL 檔案，並唯讀取得工作目錄與 Session 名稱 |
-
-**只使用 Copilot App、VS Code Copilot、Codex Desktop、Codex CLI、Claude Code、Cursor、Grok Build、Pi Coding Agent、OMP、Muse Code 或 MiniMax Code 時，執行一行安裝指令並開啟看板即可。**
-
-### Windows 原生使用
-
-Windows 的一行安裝會建立 `%USERPROFILE%\bin\token-usage-insights.cmd` 啟動檔；不需要 Rust MSVC toolchain、Visual Studio Build Tools、WSL、Git Bash 或 `jq`。
-
-Windows 預設使用下列原生路徑：
-
-| 用途 | Windows 預設路徑 |
-| --- | --- |
-| SQLite | `%LOCALAPPDATA%\TokenUsageInsights\token_usage_insights.db` |
-| Antigravity CLI | `%USERPROFILE%\.gemini\antigravity-cli` |
-| Antigravity App | `%USERPROFILE%\.gemini\antigravity` |
-| Copilot | `%USERPROFILE%\.copilot` |
-| Codex | `%USERPROFILE%\.codex` |
-| Claude Code | `%USERPROFILE%\.claude` |
-| Cursor | `%USERPROFILE%\.cursor` |
-| Grok Build | `%USERPROFILE%\.grok` |
-| Pi Coding Agent | `%USERPROFILE%\.pi` |
-| OMP | `%USERPROFILE%\.omp` |
-| Muse Code | `%USERPROFILE%\.local\share\muse` |
-
-看板內的設定指南會在 Windows 顯示 PowerShell 複製、設定與診斷命令。PowerShell collector 使用 .NET JSON 與檔案 API，不依賴 Bash、`jq`、`sed` 或 `awk`。
-
-磁碟機代號、含空白或非 ASCII 字元的路徑，以及 UNC 路徑都會交由原生路徑 API 處理。SQLite 資料庫仍建議放在本機磁碟，以避免網路分享的 locking 語意差異。
-
-* * *
+**預設只監聽 `127.0.0.1`，看板沒有登入機制。** 請勿把連接埠公開給其他電腦。程式更新和價格檔會分別連到 GitHub。要跨機使用，先了解[哪些資料可能離開電腦](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#哪些資料可能離開電腦)。
 
 ## 支援功能
 
-### 資料分析
-
-- 每日、月度、年度 Token 統計
-- 「全部 Agent」合併檢視：彙總整台電腦所有 Coding Agent 的 Token 用量與估算費用，並列出各 Agent 佔比與依 Agent 堆疊的每日／每月趨勢
-- 輸入、輸出、快取讀取、快取寫入、推理 Token 分拆
-- 依用量發生當時的官方公告價計算費用，價格每天自動更新
-- Session 數、請求次數與 API 耗時統計
-- 模型使用量排名
-- Cursor 可由本機 `state.vscdb` 的 `agentKv` 記錄歸因至具體模型；無法唯一比對時保留為 `Unknown Model`
-- 專案工作目錄統計
-- 可排序的 Session 清單
-- 自動讀取 GitHub Copilot App（桌面應用）`~/.copilot/data.db` 與 `session-store.db`
-
-### Session 還原
-
-- 右側抽屜式 Session 時間軸
-- 使用者提示詞、助理回覆、推理內容與工具呼叫步驟
-- 工具呼叫參數、退出碼、stdout、stderr
-- Codex subagent 相關欄位，如 parent session、agent nickname、agent role
-- Markdown 回覆渲染與內容清理
-
-### 介面操作
-
-- 九種 Coding Agent 徽章切換
-- 每日、月度、年度視圖
-- 日期、月份、年份快速切換
-- 5 秒、10 秒、30 秒即時自動刷新
-- 手動同步本機日誌到 SQLite
-- 深色與淺色主題
-- 正體中文、簡體中文、英文、日文與韓文介面切換
-- 模型費用表檢視
+| 想做的事 | 操作 |
+| --- | --- |
+| 比較各工具的用量 | 選「全部 Agent」或單一工具，再切換日、月、年、自訂區間。檢查輸入、輸出、快取、推理、請求次數與費用。 |
+| 找出費用來源 | 依模型、工作目錄或會話查看明細。找不到適用價格時會標示「未計價」，詳見[自訂模型價格](#自訂模型價格)。 |
+| 還原一次工作 | 在原電腦打開會話時間軸。可見內容取決於原始日誌，可能包含子代理、推理文字、工具參數、結束碼與輸出。 |
+| 在多台電腦看同一份統計 | 選[自動同步](#多台電腦同步sync)。只搬一次用量可用 [JSON 匯入與匯出](#匯入--匯出跨機器彙整)。 |
+| 登入後自動收集 | 確定前景看板可用，再[安裝常駐服務](#常駐服務)。 |
+| 回報問題或參與開發 | 先[診斷資料來源](#疑難排查)。安全問題走[私人通報](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md)，改程式請先看 [AGENTS.md](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md)。 |
 
 ### 原生桌面面板（macOS）
 
-- 不開瀏覽器也不開連接埠的桌面程式，報表、對話、搜尋與匯入匯出和網頁看板相同，可以同時使用
-- 從 [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest) 下載 `Token-Panel-<tag>-macos-arm64.zip`，解壓縮後移到「應用程式」再開啟
-- 需要 Apple 晶片與 macOS 15 以上；Windows 與 Linux 尚未提供
-- 背景收集與自動更新仍由看板負責；面板有新版本時要重新下載
+Apple 晶片、macOS 15 以上可從[發行清單](https://github.com/es94111/TokenUsageInsights/releases)找最近附有面板的版本，例如 [v1.15.2](https://github.com/es94111/TokenUsageInsights/releases/tag/v1.15.2)。面板另行簽章及公證，可能比看板晚發布。下載同一版的 `Token-Panel-<tag>-macos-arm64.zip` 和同名的 `.zip.sha256` 校驗檔，在只放這兩個檔案的目錄執行 `shasum -a 256 -c Token-Panel-*.zip.sha256`。確認檔名正確且結果為 `OK`，再解壓並將 App 移到「應用程式」。
 
-* * *
+面板和看板可同時開啟。面板不開連接埠，直接讀本機資料庫，支援報表、對話、搜尋、匯入匯出和 [S3 設定](#用-s3-同步macos-面板)。
 
-## 網址參數（深層連結）
+背景收集、自動同步、價格與看板程式更新由看板負責。面板要另行下載新版。首次使用請先讓看板完成一次收集。詳見[原生面板說明](https://github.com/es94111/TokenUsageInsights/blob/main/desktop/README.md)。
 
-看板支援以網址查詢參數（Query String）直接開啟指定狀態的畫面，方便加入書籤、分享連結，或從其他工具跳轉過來。在看板上切換 Agent、視圖、日期、工作目錄或圖表類型時，網址也會自動更新為目前的狀態。
+## 資料來源
 
-| 參數 | 適用視圖 | 可用值 | 說明 |
-| --- | --- | --- | --- |
-| `agent` | 全部 | `all`、`antigravity`、`copilot`、`codex`、`claude`、`cursor`、`grok`、`pi`、`omp`、`muse` | 指定要顯示的 Coding Agent；`all` 會合併本機所有 Agent 的資料（不提供匯入／匯出）。另支援 `claude-code`、`grok-build`、`pi-coding-agent`、`oh-my-pi`、`muse-code` 等別名寫法 |
-| `tab` | 全部 | `daily`、`monthly`、`yearly` | 指定以日（每日）、月（月度）或年（年度）視圖顯示 |
-| `date` | 全部 | `daily`：`YYYY-MM-DD`；`monthly`：`YYYY-MM`；`yearly`：`YYYY` | 指定要顯示的日期、月份或年份，格式會依 `tab` 自動對應 |
-| `dir` | `daily` | 完整路徑、`~` 開頭的家目錄路徑，或唯一的路徑尾碼（如 `TokenUsageInsights`） | 指定每日視圖的工作目錄篩選。Windows 路徑不分大小寫；找不到符合目錄時會顯示全部 |
-| `chart` | `daily` | `kline`、`trend` | 指定每日視圖的圖表類型：K 線圖或趨勢圖 |
+除了 Copilot CLI 的 Status Line 收集器，其餘工具可直接讀取已有的本機紀錄。下表的 `~` 代表使用者家目錄，Windows 對應 `%USERPROFILE%`。路徑不同時用[環境變數](#環境變數)指定主要來源，若有多份資料則用[額外來源](#additional-sources)。
 
-範例（`http://localhost:3003` 為預設網址，請依實際 `HOST`/`PORT` 調整）：
+| 工具 | 預設讀取位置 | 如何解讀 |
+| --- | --- | --- |
+| Google Antigravity CLI／App | `~/.gemini/antigravity-cli/`、`~/.gemini/antigravity/` | 兩者都保留 `brain/` 與 `conversations/`。CLI 和 App 分開標記，同 ID 仍可分辨。相容舊 `usage/`。 |
+| [GitHub Copilot CLI](#github-copilot-cli-設定) | `~/.copilot/usage/usage-YYYY-MM-DD.jsonl` | 先完成 Status Line 設定，確認新紀錄寫入。 |
+| GitHub Copilot App | `~/.copilot/data.db`、`~/.copilot/session-store.db` | App、CLI、VS Code 合併顯示，會話列標示來源。App 用量不足以取代 CLI 時會保留兩份供核對。 |
+| GitHub Copilot Chat | VS Code Stable／Insiders 的 `User/workspaceStorage/` | 讀取 `chatSessions`。有對應 `GitHub.copilot-chat/debug-logs` 時可還原快取用量。缺少欄位時可能顯示 0。 |
+| Codex Desktop／CLI | `~/.codex/sessions/`、`~/.codex/archived_sessions/` | 包含封存會話。額度來自最近一次本機紀錄，舊格式可能無法分辨來源。 |
+| Claude Code | `~/.claude/projects/` | 依各專案的本機會話讀取。 |
+| Cursor | `~/.cursor/projects/` | Token 由文字估算，另唯讀查詢 `state.vscdb`。無法唯一辨識模型時顯示 `Unknown Model`。 |
+| Grok Build | `~/.grok/sessions/` | 讀 `updates.jsonl`。優先使用供應商回報，僅有上下文快照時標示 `Context`。 |
+| Pi Coding Agent／OMP | `~/.pi/agent/sessions/`、`~/.omp/agent/sessions/` | 使用 `usage.cost`。回報 0 時改依當時價格估算，辨識 `/fork` 和 `/clone` 複製的紀錄。 |
+| Muse Code | `~/.local/share/muse/sessions/` | 從各日期與會話下的 `session.jsonl` 還原用量與時間軸。 |
+| MiniMax Code | `~/.minimax/v2/sessions/` | 合併 `messages.jsonl` 與 `snapshots/*.jsonl`，依 `message_id` 去重。唯讀查詢 `sqlite/runtime-state.sqlite` 補充標題與路徑。 |
 
-```text
-http://localhost:3003/?agent=copilot&tab=monthly&date=2026-08
-http://localhost:3003/?agent=codex&tab=yearly&date=2026
-http://localhost:3003/?agent=all&tab=monthly&date=2026-09
-http://localhost:3003/?agent=claude&tab=daily&date=2026-08-09&chart=trend
-http://localhost:3003/?agent=copilot&tab=daily&date=2026-08-09&dir=~/projects/TokenUsageInsights
-```
+VS Code 預設在 macOS 的 `~/Library/Application Support/`、Linux 的 `~/.config/` 或 Windows 的 `%APPDATA%` 下找 `Code` 與 `Code - Insiders`。使用自訂位置時，`VSCODE_USER_DATA_DIR` 指向含 `User/workspaceStorage` 的目錄，會與平台預設來源一起掃描。
 
-> 路徑含有 `~`、空白或非 ASCII 字元時請先進行 URL 編碼（`~` 可編碼為 `%7E`）。未提供的參數會沿用前次瀏覽的狀態（Cookie / localStorage）。
+### GitHub Copilot CLI 設定
 
-* * *
+在看板選 Copilot 並開啟設定教學。Windows 請採用教學產生的 PowerShell 命令，保留路徑與編碼方式，無須 Bash 或 `jq`。macOS 或 Linux 可依下列步驟手動設定。
 
-## Google Antigravity 資料來源
-
-**Antigravity CLI 與桌面 App 都不需要設定 Status Line、Hook 或安裝額外收集腳本。** 使用任一版本進行對話後，看板會直接讀取原生記錄：
-
-```text
-~/.gemini/antigravity-cli/brain/<session-id>/.system_generated/logs/transcript_full.jsonl
-~/.gemini/antigravity-cli/conversations/<session-id>.db
-~/.gemini/antigravity/brain/<session-id>/.system_generated/logs/transcript_full.jsonl
-~/.gemini/antigravity/conversations/<session-id>.db
-```
-
-CLI 與 App 的用量會歸在同一個 **Antigravity** Agent 之下，並在會話列表以「CLI」與「App」標示來源；同一 `session_id` 若同時存在於兩邊，會各自保留為獨立會話，不會被合併或重複計算。
-
-看板會讀取每次回應的輸入、快取讀取與輸出 Token，並從對應會話資料庫取得模型資訊以估算費用。費用是依模型費率換算的估算值，不等於 Antigravity 實際扣款；模型或價格無法辨識時，無法可靠估算費用，也不代表免費。
-
-Windows 預設資料目錄為 `%USERPROFILE%\.gemini\antigravity-cli`（CLI）與 `%USERPROFILE%\.gemini\antigravity`（App）；可使用 `ANTIGRAVITY_DIR`、`ANTIGRAVITY_APP_DIR` 或額外資料來源設定指定其他位置。複製歷史資料時，請一併保留 `brain/` 與 `conversations/`。
-
-舊版 Status Line 產生的 `usage/usage-YYYY-MM-DD.jsonl` 仍受支援，不需要刪除既有記錄或設定。
-
-* * *
-
-## GitHub Copilot CLI 設定
-
-Copilot CLI 需要把本專案的 Status Line 腳本接到 `settings.json`。腳本會把 Token 資料寫入：
-
-```text
-~/.copilot/usage/usage-YYYY-MM-DD.jsonl
-```
-
-### 1. 安裝收集腳本
-
-完成一行安裝後，執行：
+先用 `command -v jq` 確認可找到 `jq`。在解壓目錄執行以下命令安裝收集器。若已有同名檔案，先比對內容，保留自訂腳本。
 
 ```bash
-mkdir -p ~/.copilot && cp ~/.local/share/token-usage-insights/shell/copilot/statusline-token.sh ~/.copilot/statusline-token.sh && chmod +x ~/.copilot/statusline-token.sh
+mkdir -p "$HOME/.copilot"
+if [ ! -e "$HOME/.copilot/statusline-token.sh" ]; then
+  install -m 755 shell/copilot/statusline-token.sh "$HOME/.copilot/statusline-token.sh"
+fi
 ```
 
-若使用自訂安裝位置，請將指令中的 `~/.local/share/token-usage-insights` 替換為 `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 指定的位置。
-
-### 2. 設定 `~/.copilot/settings.json`
-
-若檔案不存在，可以建立以下內容。若檔案已存在，請只合併 `statusLine` 區塊，不要覆蓋原本設定。
+在 `~/.copilot/settings.json` 合併下方的 `statusLine` 物件，將範例路徑換成實際絕對路徑。保留其他設定。若已有狀態列命令，先確認如何共用。
 
 ```json
 {
@@ -212,1063 +125,329 @@ mkdir -p ~/.copilot && cp ~/.local/share/token-usage-insights/shell/copilot/stat
 }
 ```
 
-請將 `/ABSOLUTE/HOME` 替換成 `echo $HOME` 顯示的實際家目錄路徑。
-
-### 3. 驗證
-
-```bash
-echo '{}' | ~/.copilot/statusline-token.sh
-jq . ~/.copilot/settings.json
-```
-
-完成後重新進入 Copilot CLI Session，狀態列會開始輸出並累積 Token 資料。
-
-* * *
-
-## GitHub Copilot App（桌面應用）
-
-**Copilot App（Tauri 桌面應用）不需任何設定。** 看板會自動讀取本機 `~/.copilot/data.db` 與 `~/.copilot/session-store.db`，將 App session 的 token 使用量與 CLI / VS Code 合併顯示在 Copilot 頁面；Session 清單以 `App` 標示來源，與 `CLI`、`VS Code` 區分。
-
-- 看板會在每次背景同步（每 5 秒）檢查這兩個 SQLite 並以 `(created_at, id)` 複合游標做增量同步，避免同一時間戳的多筆 event 重複 upsert，同一個 `(session_id, turn_index)` 不會重複寫入。
-- App 的 `assistant_usage_events` 是 per-API-call 顆粒度；看板會依 Session、Turn、Agent 與模型聚合，保留同一回合的多模型歸因，再以 per-turn 統計供時間軸使用。
-- Session 標題取自 `data.db.sessions.title`。
-
-若 App 與 CLI 分家、或使用非預設目錄，可指定環境變數：
-
-```bash
-COPILOT_APP_DIR="/path/to/copilot-app-data" token-usage-insights
-```
-
-`COPILOT_APP_DIR` 會優先於 `COPILOT_DIR`，未設定時 fallback 到 `~/.copilot`。
-
-* * *
-
-## GitHub Copilot Chat（VS Code）設定
-
-**VS Code Copilot Chat 不需要安裝 Status Line、Hook 或額外收集腳本**。看板會直接讀取本機 `workspaceStorage` 內的聊天 Session，並與 Copilot CLI 合併顯示；Session 清單會以 `VS Code` 或 `CLI` 標示來源。
-
-支援 VS Code Stable 與 Insiders：
-
-| 平台 | Stable | Insiders |
-| --- | --- | --- |
-| Windows | `%APPDATA%\Code\User\workspaceStorage` | `%APPDATA%\Code - Insiders\User\workspaceStorage` |
-| macOS | `~/Library/Application Support/Code/User/workspaceStorage` | `~/Library/Application Support/Code - Insiders/User/workspaceStorage` |
-| Linux | `~/.config/Code/User/workspaceStorage` | `~/.config/Code - Insiders/User/workspaceStorage` |
-
-使用方式：
-
-1. 以 VS Code 使用 GitHub Copilot Chat 產生至少一個聊天 Session。
-2. 啟動看板或按右上角同步按鈕。
-3. 在 Copilot 頁面查看合併後的統計與 Session 時間軸。
-
-看板會完整回填現有 `chatSessions` 檔案，也會在檔案大小或修改時間變更時重新同步；沒有 Token 欄位的聊天 Session 仍會顯示，但 Token 數為 0。資料只讀取本機聊天檔案，不包含雲端 Session、Remote SSH 主機或 `state.vscdb`。
-
-**快取讀取 Token 來源**：VS Code 的 `chatSessions` 檔案只記錄每個請求最後一次模型呼叫的 `promptTokens` 與累計的 `completionTokens`，並不記錄 Prompt Cache 的快取讀取數。看板會另外讀取 Copilot Chat 擴充功能在同一個工作區目錄下寫入的除錯記錄 `GitHub.copilot-chat/debug-logs/<sessionId>/main.jsonl`，把該回合所有模型呼叫的 `inputTokens`、`outputTokens` 與 `cachedTokens` 加總後，拆成非快取輸入、快取讀取與輸出 Token，成本估算也會依快取讀取費率計價。此除錯記錄由 VS Code 設定 `github.copilot.chat.agentDebugLog.fileLogging.enabled` 控制（部分使用者已由實驗功能開啟），且預設只保留最近 50 個 Session 的記錄；沒有除錯記錄的 Session 會回退使用 VS Code 內建的 Token 欄位，快取讀取會顯示為 0。
-
-若 VS Code 使用 `--user-data-dir` 或 Portable Mode，可指定看板自訂的資料根目錄：
-
-macOS / Linux：
-
-```bash
-VSCODE_USER_DATA_DIR="/path/to/vscode-user-data" token-usage-insights
-```
-
-Windows PowerShell：
-
-```powershell
-$env:VSCODE_USER_DATA_DIR = "C:\path\to\vscode-user-data"; & "$HOME\bin\token-usage-insights.cmd"
-```
-
-`VSCODE_USER_DATA_DIR` 應指向包含 `User/workspaceStorage` 的 VS Code 使用者資料目錄。Portable Mode 若環境變數指向 `data` 目錄，請改用 `VSCODE_PORTABLE_DATA_DIR`；看板會同時檢查 `data/user-data/User/workspaceStorage` 與 `data/User/workspaceStorage`。
-
-* * *
-
-## Codex 設定
-
-**Codex Desktop 與 Codex CLI 都不需要安裝 Hook、Status Line 或額外收集腳本。**
-
-看板會直接掃描：
-
-```text
-~/.codex/sessions
-~/.codex/archived_sessions
-```
-
-使用方式：
-
-1. 先正常使用 Codex Desktop 或 Codex CLI 產生至少一個 Session。
-2. 啟動本專案。
-3. 在左側選擇 Codex。
-4. 按右上角同步按鈕，或等待背景同步。
-
-注意事項：
-
-- Codex 的身分憑證仍由 Codex 自身管理。
-- 看板只讀取本機 Session 記錄並做分析。
-- 每個 Session 會依 transcript 的 `originator` 顯示 `Desktop` 或 `CLI` 來源標記；無法判定的舊格式會維持未分類。
-- API 額度資訊若有顯示，來源是最後一次本機 Session 日誌，不是即時線上查詢。
-
-* * *
-
-## Claude Code 設定
-
-**Claude Code 不需要安裝 Hook、Status Line 或額外收集腳本。**
-
-看板會直接掃描：
-
-```text
-~/.claude/projects
-```
-
-使用方式：
-
-1. 先正常使用 Claude Code 產生至少一個專案 Session。
-2. 啟動本專案。
-3. 在左側選擇 Claude Code。
-4. 按右上角同步按鈕，或等待背景同步。
-
-注意事項：
-
-- Claude Code 的身份憑證仍由 Claude Code 自身管理。
-- 看板只讀取本地專案 Session 記錄並做分析。
-- 若 `~/.claude/projects` 不存在，Claude Code 頁面會顯示無資料。
-
-* * *
-
-## Cursor 設定
-
-**Cursor 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.cursor/projects
-```
-
-Cursor 會將對話與 Agent transcript 保存於專案目錄下。看板也會唯讀掃描平台預設的 `Cursor/User/globalStorage/state.vscdb`，以其中的 `agentKv` 記錄歸因實際模型；無法唯一比對時會保留為 `Unknown Model`。
-
-使用方式：
-
-1. 先在 Cursor 中產生至少一個對話或 Agent Session。
-2. 啟動或重新整理本專案看板。
-3. 在左側選擇 Cursor。
-4. 按右上角同步按鈕，或等待背景同步。
-
-Cursor 本機資料不包含精確 Token 或官方帳務明細，因此 Token 依文字內容估算；只有在有官方公告價格時才會計算費用，結果不等同官方帳單。非預設資料位置可使用 `CURSOR_DIR` 與 `CURSOR_STATE_DB` 指定。
-
-* * *
-
-## Grok Build 設定
-
-**Grok Build 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.grok/sessions
-```
-
-這裡採用 Grok Build 內建保存的 Session stream；不讀取舊規格中的
-`~/.Grok/build/usage/usage-YYYY-MM-DD.jsonl`，也不需要在
-`~/.Grok/build/settings.json` 設定 `statusLine`。
-
-使用方式：
-
-1. 先正常使用 Grok Build 產生至少一個 Session。
-2. 啟動本專案。
-3. 在左側選擇 Grok Build。
-4. 按右上角同步按鈕，或等待背景同步。
-
-Grok Build Session 可能只提供 context token snapshot，也可能包含 provider usage 與成本。看板會優先使用 provider usage/cost；只有 context snapshot 時，費用會依當時的 xAI API 官方價格估算，並在 Session 清單標示 `Context`，不代表 SuperGrok 或其他訂閱方案的週配額。
-
-* * *
-
-## Pi Coding Agent 設定
-
-**Pi Coding Agent 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.pi/agent/sessions
-```
-
-Pi Coding Agent 會把 Session 以樹狀目錄結構自動保存為本機 JSONL 檔案；看板會直接讀取這些 Session 記錄。
-
-使用方式：
-
-1. 先正常使用 Pi Coding Agent 產生至少一個 Session。
-2. 啟動或重新整理本專案看板。
-3. 在左側選擇 Pi Coding Agent。
-4. 按右上角同步按鈕，或等待背景同步。
-
-Pi Coding Agent 會記錄每次呼叫的 token 數，費用以 Session 記錄的 `usage.cost` 為準；回報為 `0` 代表它不知道價格，改以呼叫當時的官方價格計算。`/fork` 與 `/clone` 照抄到新 Session 的紀錄不會重複計算。
-
-* * *
-
-## OMP 設定
-
-**OMP 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.omp/agent/sessions
-```
-
-OMP 是 Pi Coding Agent 的開源分支（<https://github.com/can1357/oh-my-pi>），會以完全相同的 JSONL 格式保存 Session。看板會直接讀取這些本機 Session 記錄。
-
-使用方式：
-
-1. 先正常使用 OMP 產生至少一個 Session。
-2. 啟動或重新整理本專案看板。
-3. 在左側選擇 OMP。
-4. 按右上角同步按鈕，或等待背景同步。
-
-OMP 會記錄每次呼叫的 token 數，費用以 Session 記錄的 `usage.cost` 為準；回報為 `0` 代表它不知道價格，改以呼叫當時的官方價格計算。`/fork` 與 `/clone` 照抄到新 Session 的紀錄不會重複計算。
-
-* * *
-
-## Muse Code 設定
-
-**Muse Code 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.local/share/muse/sessions
-```
-
-Muse Code 會將 Session 依日期與 Session ID 分層保存為 `session.jsonl`。看板會解析其中的模型完成事件，分拆輸入、快取讀取、輸出與推理 Token，並還原使用者提示詞、工具步驟與 Agent 回覆時間軸。
-
-使用方式：
-
-1. 先正常使用 Muse Code 產生至少一個 Session。
-2. 啟動或重新整理本專案看板。
-3. 在左側選擇 Muse Code。
-4. 按右上角同步按鈕，或等待背景同步。
-
-Muse Code 的費用會依 Session 回報的模型與當時的官方價格計算。若資料不在預設位置，可設定 `MUSE_DIR` 指向包含 `sessions` 的 Muse Code 資料目錄。
-
-* * *
-
-## MiniMax Code 設定
-
-**MiniMax Code 不需要安裝 Hook、Status Line 或額外收集腳本。** 看板會直接掃描：
-
-```text
-~/.minimax/v2/sessions
-```
-
-MiniMax Code 會將每個 Session 依年份、月份與日期分層保存，並在 Session 目錄中寫入 `messages.jsonl` 與 `snapshots/*.jsonl`。看板會合併這兩個來源、依 `message_id` 去重後，以單一時間軸還原每個 Session 的提示詞、工具步驟與 Agent 回覆。
-
-使用方式：
-
-1. 先正常使用 MiniMax Code 產生至少一個 Session。
-2. 啟動或重新整理本專案看板。
-3. 在左側選擇 MiniMax Code。
-4. 按右上角同步按鈕，或等待背景同步。
-
-MiniMax Code 的本地日誌不提供費用欄位，因此本看板會依 Session 回報的 Token 數量，以當時的官方公告價估算費用。工作目錄與 Session 名稱會以唯讀方式讀取 MiniMax Code 執行期的 `runtime-state.sqlite` 取得，本專案不會寫入或修改該資料庫。若資料不在預設位置，可設定 `MCODE_DIR` 指向包含 `sessions` 的 MiniMax Code 資料目錄。
-
-* * *
+用 `jq empty ~/.copilot/settings.json` 檢查 JSON 語法。重新進入 Copilot CLI，下次使用後確認 `usage/` 產生當日紀錄，再回看板檢查來源。
 
 ## 本地資料同步方式
 
-啟動服務時，後端會初始化本機 SQLite 並立即同步一次資料。服務啟動後，也會每 5 秒背景同步一次。
+看板啟動時初始化 `token_usage_insights.db`，立即收集一次，再每 5 秒增量讀取本機日誌。按「立即同步」會重新讀取來源設定並掃描本機。網頁重新整理、本機收集和跨機同步各有獨立的執行間隔。
 
-SQLite 預設位置：
+資料庫預設在 macOS／Linux 的 `~/.token-usage-insights/` 或 Windows 的 `%LOCALAPPDATA%\TokenUsageInsights\`。請放在本機磁碟。原始對話仍須從來源檔案讀取，請分開保存。
 
-```text
-~/.token-usage-insights/token_usage_insights.db
+### 網址參數（深層連結）
+
+可以把目前報表存成書籤。例如 `http://localhost:3003/?agent=codex&tab=monthly&date=2026-09`。分享前先移除私人路徑和裝置識別資料。接收者打開 `localhost` 時，看到的是自己電腦上的看板。
+
+| 參數 | 用途 |
+| --- | --- |
+| `agent` | `all`、`antigravity`、`copilot`、`codex`、`claude`、`cursor`、`grok`、`pi`、`omp`、`muse`、`mcode`。 |
+| `tab`、`date` | `daily` 用 `YYYY-MM-DD`，`monthly` 用 `YYYY-MM`，`yearly` 用 `YYYY`。 |
+| `tab=range` | 搭配 `start` 和 `end`，格式均為 `YYYY-MM-DD`。 |
+| `dir`、`chart` | 日報可用完整工作路徑、`~` 開頭的路徑或唯一尾碼篩選，路徑請用 URL 編碼。圖表可選 `kline` 或 `trend`。 |
+| `device` | 篩選電腦。已設定跨機同步時，請從看板選取電腦後複製網址。單機查詢請省略此參數，以免無效的篩選條件讓日期跳回今天。 |
+
+## 多台電腦同步（`sync`）
+
+每台電腦都要有自己的看板、資料庫和 `device.json`。請先完成本機收集，確認看板已顯示用量。**不要共用 SQLite 或複製裝置 ID。** 自動同步需要看板持續執行，關閉網頁不會停止背景服務。
+
+| 方式 | 適用情境 | 看板自動送出／讀取間隔 |
+| --- | --- | --- |
+| 共用資料夾 | 可在各台電腦存取同一個私人資料夾，包含跨作業系統使用 | 30 分鐘／5 分鐘 |
+| [S3](#用-s3-同步macos-面板) | 多台 Mac 使用自己的 S3 相容儲存空間 | 60 分鐘／5 分鐘 |
+| [匯出與匯入](#匯入--匯出跨機器彙整) | 一次性搬移或篩選特定日期、工具 | 手動操作 |
+
+快照包含時間、工具、模型、Token、費用欄位與會話 ID。共用資料夾會傳送標題，S3 預設也會傳送。**標題可能含第一句提示詞的前 100 字。** 其餘對話、工作目錄、逐字稿路徑與手動匯入的用量不隨快照傳送。共用資料夾中的檔案可被有權限的人讀取，請先確認成員與[分享範圍](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#哪些資料可能離開電腦)。
+
+### 用共用資料夾同步
+
+以下 CLI 範例沿用解壓目錄的 `./token-usage-insights`。Windows 請改成 `.\token-usage-insights.exe`。若已[安裝到固定位置](#安裝選項與手動安裝)，可換成該執行檔的完整路徑。
+
+**在各台電腦開啟同步。** 先確認共用資料夾已存在、可讀寫且已下載到本機。將 `筆電` 換成各台不同的名稱，把範例路徑換成該機的實際路徑。
+
+```bash
+./token-usage-insights sync rename "筆電"
+./token-usage-insights sync auto --dir "$HOME/Shared/TokenUsage"
+./token-usage-insights sync auto
 ```
 
-前端右上角的同步按鈕會呼叫：
+**驗證兩台電腦已交換用量。** 確認最後一行顯示的同步路徑。想立即驗證時，按順序執行下列命令。
 
-```text
-GET /api/:assistant/sync
-```
+| 位置 | 命令 | 成功訊號 |
+| --- | --- | --- |
+| 第一台 | `./token-usage-insights sync publish --dir "$HOME/Shared/TokenUsage"` | 已寫入共用資料夾。等檔案下載到第二台再繼續。 |
+| 第二台 | `./token-usage-insights sync pull --dir "$HOME/Shared/TokenUsage"` | 已讀入第一台的用量。 |
+| 第二台 | `./token-usage-insights sync devices` | 清單列出兩台電腦。在側欄選第一台，核對一筆已知日期與工具的 Token 總數。 |
 
-這會觸發一次完整的本機日誌增量同步。
+`./token-usage-insights sync auto --off` 會清除共用資料夾的自動同步設定。若這台電腦已設定 S3，也會暫停 S3 同步。已讀入的用量會保留。
+
+交換檔放在共用資料夾的 `token-usage-insights/v1/devices/` 下。未下載完成時會沿用上次資料。若程式因筆數大幅減少而拒絕發布，先查是否換錯資料目錄或尚未收集完畢。確認減少符合預期後，才考慮手動發布的 `--force` 選項。
+
+相同會話的相同紀錄只算一次，優先歸到本機，否則歸到較早加入的電腦。若先前手動匯入過同一段對話，跨機合併報表優先採用同步的版本。明細在來源電腦查看。各台依自己的價格設定算費用，估算金額可能不同。
+
+### 用 S3 同步（macOS 面板）
+
+1. 每台 Mac 更新看板和面板。在面板「更多」選擇「多台電腦同步（S3）」。使用專用的 bucket 與存取憑證，所需權限為 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject`、`s3:DeleteObject`。
+2. 在第一台輸入端點、bucket、資料夾前綴和存取資料，選「產生新的同步金鑰」，存入密碼管理器。若不想上傳標題，請先取消勾選「同步對話標題」。確認選項後按「儲存並同步」。**切換到 S3 會清除共用資料夾設定。**
+3. 在其他 Mac 設定相同位置和同一把同步金鑰。每台都要先核對標題選項，再儲存並同步。確認同步成功時間和電腦清單。若從 v1.15.0 升級後只有手動同步成功，按[升級說明](https://github.com/es94111/TokenUsageInsights/blob/main/CHANGELOG.md#1151---2026-12-31)重新確認鑰匙圈存取。
+
+內容上傳前會加密。連線設定在 `sync.json`，存取憑證和同步金鑰在 macOS 登入鑰匙圈。要停用或切回共用資料夾，在面板中斷 S3 連線，再另行設定資料夾。
+
+遺失同步金鑰時，可在仍有設定的 Mac 選「顯示同步金鑰」。若全部遺失，舊的 S3 內容無法還原。保留各台本機資料，在每台中斷連線，再由第一台使用新前綴與新同步金鑰重建。若懷疑金鑰外洩，先依[外洩處置](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#資料外洩處置)處理。
 
 ## 匯入 / 匯出（跨機器彙整）
 
-**一般使用請直接使用看板右上角的匯出與匯入按鈕。** 安裝版只需要瀏覽器即可完成跨機器資料彙整，並支援最大 200 MB 的匯入檔案。
-
-看板與 CLI 自 v0.9.0 起整合為同一個 `token-usage-insights` 執行檔。不帶參數會啟動看板；使用 `export`、`export-all`、`import` 子命令可直接操作使用量資料。主命令與各子命令均支援 `--help`、`-h`；較舊的安裝版本需更新或從原始碼建置。
-
-`--agent` 會指定助理（`antigravity` / `copilot` / `codex` / `claude` / `cursor` / `grok` / `pi` / `omp` / `muse` / `mcode`）。
-
-### 從原始碼使用 CLI
-
-先建置一次：
+在看板切到單一工具，選擇日期後使用匯出或匯入功能。網頁匯入上限為 200 MB。CLI 使用看板已收錄的資料，也會初始化資料庫。執行前請完成本機收集、關閉面板並停止看板和背景服務。下列是三種獨立操作，請選需要的一行。請使用尚未存在的輸出檔名，將匯出檔安全移到目的端後再執行匯入。
 
 ```bash
-cargo build --release --bin token-usage-insights
+./token-usage-insights export --agent codex --date 2026-09 --out codex-2026-09.json
+./token-usage-insights export-all --out all-usage.json
+./token-usage-insights import --file all-usage.json
 ```
 
-```bash
-# 匯出日、月或年資料（輸出 JSON，含匯入唯一 id）
-./target/release/token-usage-insights export --agent codex --date 2026-07 --out monthly-codex-2026-07.json
-```
-
-```bash
-# 一次匯出所有 Agent、所有日期的使用量記錄
-./target/release/token-usage-insights export-all --out all-usage.json
-
-# 直接上傳到 Azure Blob Storage 容器（SAS URL），檔名自動產生
-./target/release/token-usage-insights export-all --out 'https://<account>.blob.core.windows.net/<container>?<SAS>'
-
-# 自動判斷 Agent，匯入完整匯出檔的全部 Agent 與日期
-./target/release/token-usage-insights import --file all-usage.json
-
-# 在另一台電腦直接從網址匯入（貼上 export-all 上傳後印出的命令即可）
-./target/release/token-usage-insights import --url 'https://<account>.blob.core.windows.net/<container>/<檔名>.json?<SAS>'
-```
-
-`export-all` 不需指定 Agent 或日期；省略 `--out` 時輸出 JSON 到 stdout。匯出涵蓋 SQLite 已收錄的所有使用量記錄，包含原生與匯入資料，保留既有匯出格式的完整欄位及 `import_source_id`。執行前請透過看板完成來源日誌同步；此命令不會自行掃描來源日誌，也不是包含原始對話檔、設定與匯入批次歷程的資料庫備份。
-
-`--out` 為 `https://` 開頭的 SAS URL 時，`export-all` 會以 `PUT` 上傳到 Azure Blob Storage，不寫入本機檔案：
-
-- 容器 SAS（`sr=c`）不需指定檔名，預設檔名為 `yyyy-MM-dd_HH-mm-ss_<電腦名稱>.json`（本機時間，例如 `2026-10-28_19-03-07_WILL-PC.json`）；電腦名稱中的空白、`/` 等特殊字元會轉為 `-`。Blob SAS（`sr=b`）則直接寫入該 SAS 指定的 Blob。
-- SAS 至少需具備 create 與 write 權限（`sp` 含 `c`、`w`），且必須使用 HTTPS；上傳成功回應 HTTP 201。同名 Blob 已存在時會被覆寫，SAS 無寫入權限時則回報 403。
-- 上傳成功後會印出不含 SAS 的 Blob 位址，以及可直接複製到另一台電腦執行的匯入命令（網址已含 SAS）。這串命令等同密碼，會留在終端機捲動記錄與 CI 日誌中，請妥善保管；錯誤訊息不會顯示 SAS 簽章。若 SAS 不含讀取權限（`sp` 無 `r`），會額外警告另一台電腦無法匯入。Shell 中請以單引號包住整段 URL，避免 `&` 被解讀為背景執行。
-- 匯出內容包含 `cwd`、`transcript_path`、`session_name` 等路徑與名稱欄位，請確認目標容器的存取權限與 SAS 有效期限。
-
-`import --url` 會以 HTTPS `GET` 下載後匯入，與 `--file` 擇一使用：
-
-- 網址必須是 HTTPS 且指向單一檔案；Azure Blob 網址需含具備讀取權限（`sp` 含 `r`）的 SAS，公開 Blob 則不需要。容器 SAS（`sr=c`）可用於容器內的 Blob，所以匯出時印出的網址可直接使用。
-- 下載內容上限為 200 MB，不跟隨重新導向；下載失敗時顯示 HTTP 狀態與 Azure 錯誤代碼（例如 `BlobNotFound`），不會顯示 SAS。
-- 匯入批次的來源檔名記錄為 Blob 檔名（不含 query string）；其餘行為與 `--file` 相同，重複匯入同一個網址會自動去重。
-
-完整匯出檔包含 `version`、`exported_at` 與 `exports` 陣列；每個元素都是原有格式的單一 Agent、單日匯出，依 Agent 與日期排序。空資料庫會輸出空的 `exports` 陣列。`import --file` 自動依檔案中的 `assistant` 匯入所有 Agent；單一 Agent 檔案也可自動辨識。只有需要篩選特定 Agent，或舊檔缺少 `assistant` 時，才需要指定 `--agent`。缺少或不支援的 Agent 會在寫入前回報錯誤。
-
-各 Agent 的全部日期合併為一個匯入批次，輸出 JSON 陣列列出各 Agent 與匯入結果。若中途資料庫寫入失敗，先前成功的 Agent 批次會保留；重新匯入會自動去重。
-
-```bash
-# 匯入檔案中的所有資料；每筆資料依 timestamp 決定日期
-./target/release/token-usage-insights import --file monthly-codex-2026-07.json
-```
-
-```bash
-# 取得 CLI usage 說明
-./target/release/token-usage-insights --help
-./target/release/token-usage-insights update --help
-./target/release/token-usage-insights export --help
-./target/release/token-usage-insights export-all --help
-./target/release/token-usage-insights import --help
-./target/release/token-usage-insights sources --help
-./target/release/token-usage-insights reset --help
-./target/release/token-usage-insights sync --help
-
-# 檢查是否有新版本（注意：開發與原始碼目錄受安全防護限制僅支援 --check；直接執行更新會回報安全保護拒絕並退出，正式原地更新請於安裝後使用 token-usage-insights update）
-./target/release/token-usage-insights update --check
-```
-
-資料格式使用和前端一致，內含欄位：
-
-- `version`
-- `assistant`
-- `date`
-- `exported_at`
-- `records`（每筆會有 `import_source_id`）
-
-`import_source_id` 會與 `assistant_type` 一起做唯一鍵，重複匯入同一筆會被判為重複並自動跳過，不會重複寫入資料庫。
-
-### 多台電腦同步（`sync`）
-
-每台電腦把自己的用量寫到同一個共用資料夾（例如雲端硬碟），再讀取其他電腦的檔案。讀取後，看板側欄會出現「電腦」篩選、各台小計，每個 Session 也會標示來自哪一台。
-
-```bash
-# 每台電腦各執行一次：取一個看得懂的名稱，並開啟自動同步
-token-usage-insights sync rename "實驗室 Windows"
-token-usage-insights sync auto --dir "<共用資料夾>"
-
-# 查看目前設定，或關閉自動同步
-token-usage-insights sync auto
-token-usage-insights sync auto --off
-
-# 不想等下一次自動同步時，也可以手動送出與讀取
-token-usage-insights sync publish --dir "<共用資料夾>"
-token-usage-insights sync pull --dir "<共用資料夾>"
-
-# 列出所有電腦
-token-usage-insights sync devices
-```
-
-自動同步在看板執行時運作，每 30 分鐘送出一次，每 5 分鐘讀取其他電腦，開啟或關閉都不必重新啟動看板。側欄會顯示最近一次成功的時間，失敗時顯示原因並自動重試。超過 3 天沒有更新的電腦會標示最後發布時間。
-
-看板沒有執行時不會同步。要在登入後自動執行看板，請用 `--service`（Windows 為 `-Service`）安裝背景服務。
-
-- **會送出**：時間、Agent、模型、Token 數、費用、Session ID 與標題。多數 Agent 以第一句提示詞的前 100 字當標題，這段文字會出現在共用資料夾。
-- **不送出**：其餘對話內容、工作目錄、檔案路徑，以及從其他檔案匯入的用量。
-- **不要把 `token_usage_insights.db` 放進雲端硬碟**。交換用的檔案在 `<共用資料夾>/token-usage-insights/v1/devices/<電腦 ID>/`，每台電腦只會寫自己的目錄。
-- **檔案還沒下載完**：沿用上次的資料，下次 `pull` 再更新。檔案不見不會被當成刪除。
-- **同一段對話被複製到兩台**：合併成一段計算，完全相同的紀錄只算一次。正在看的這台有這段對話就算在這台，否則算在較早加入的電腦。
-- **資料突然變少**：任何月份的筆數少於上次一半，且合計少掉 20 筆以上時會停止發布，避免洗掉其他電腦上的歷史。確認無誤再加上 `--force`。
-- 電腦 ID 存在資料目錄的 `device.json`。不要把這個檔案複製到另一台電腦。
-- 其他電腦的對話內容只能在原本那台查看。看板的匯出按鈕只包含這台電腦的資料。
-- 費用由正在看的這台電腦計算。各台的價格設定不同時，同一筆用量顯示的金額可能不同。
-
-#### 用 S3 同步（macOS 面板）
-
-不想用雲端硬碟時，可以改用自己的 S3 相容儲存空間，例如 MEGA S4、AWS S3、Cloudflare R2。在原生面板的「更多」選單開啟「多台電腦同步（S3）」：
-
-1. 第一台電腦填入端點、bucket 與金鑰，按「產生新的同步金鑰」並存進密碼管理器，再按「儲存並同步」。
-2. 其他電腦填相同的端點、bucket 與資料夾前綴，貼上同一把同步金鑰。
-
-看板執行時，每 60 分鐘送出一次，每 5 分鐘讀取其他電腦，不需要開著面板。每台電腦的看板都要更新到支援 S3 的版本。
-
-- **內容先加密再上傳**（XChaCha20-Poly1305）。儲存商看得到電腦數量、檔案大小與時間，看不到標題、模型、日期與電腦名稱。
-- **金鑰只放在 macOS 的登入鑰匙圈**，不寫進設定檔。看板要在背景讀取，所以同一位使用者的其他程式也讀得到。
-- **同步金鑰要收好**。忘記時，可以在還設定著的電腦按「顯示同步金鑰」。全部遺失就無法還原 S3 上的內容，但每台電腦自己的用量都還在：先在每台電腦按「中斷連線」，第一台產生新的金鑰並換一個資料夾前綴，其他電腦再填相同的前綴與金鑰。
-- **權限**：請用專用的 bucket 與金鑰，只需要 `s3:ListBucket`、`s3:GetObject`、`s3:PutObject` 與 `s3:DeleteObject`。
-- 設定 S3 之後會改用 S3，並清除共用資料夾的設定。中斷 S3 不會自動改回共用資料夾。目前只有 macOS 可以設定。
-
-### 來源診斷與快取重置（`sources` / `reset`）
-
-`sources` 是唯讀診斷指令，列出每個 Agent 實際讀到的來源根目錄、筆數、session 數，以及該目錄是否還存在、是否仍在目前的設定中：
-
-```bash
-./target/release/token-usage-insights sources
-./target/release/token-usage-insights sources --agent claude --verbose
-```
-
-```text
-Agent        Source             Root                                           Rows  Sessions  Exists  Configured Registered
-claude       legacy             /Users/will/.claude                               2         2  yes     yes        no
-claude       legacy             /Volumes/SSD/old-claude                          64         4  no      no         no
-
-未設定路徑（逐字稿不在任何已設定根目錄下，仍會計入用量）：
-  claude       2 個目錄 / 3 筆列（加上 --verbose 列出）
-```
-
-- `Configured` 為 `no` 代表該路徑已不在 `config.yaml` 或平台預設位置中，列仍存在但不會再更新。
-- `Registered` 為 `yes` 代表該目錄來自 `usage_source_directories`（Antigravity 與 Copilot App 會登錄來源目錄）。
-- 剛換到的新路徑即使還沒有任何資料，也會以 `Rows 0` 列出，用來確認新路徑已被讀到。
-
-`reset` 重置本機快取，依模式決定刪除範圍，重置後預設重新掃描來源並重建搜尋索引：
-
-| 模式 | 刪除範圍 | 需要 `--yes` |
-| --- | --- | --- |
-| `--mode cache`（預設） | 只清逐字稿同步游標，**不刪任何列** | 否 |
-| `--mode rows` | 刪除本機收集的列，保留匯入資料與匯入批次 | 是 |
-| `--mode all` | 連匯入的列與匯入批次一起刪除 | 是 |
-
-```bash
-# 更換資料來源路徑後，重新讀取逐字稿並修復舊會話明細（不刪資料）
-./target/release/token-usage-insights reset --agent claude --mode cache
-
-# 先試跑，確認會刪幾筆
-./target/release/token-usage-insights reset --all-agents --mode rows --dry-run
-
-# 精準清除某個舊來源目錄的殘留列
-./target/release/token-usage-insights reset --agent antigravity --mode rows --source-dir ~/.gemini/antigravity --yes
-```
-
-- `cache` 模式會保留 hook 游標（`usage-YYYY-MM-DD.jsonl`）。若只清游標卻保留列，重讀舊 hook 檔會把已拆分成逐筆的每日聚合再寫回來，變成重複計算，因此 hook 游標只在 `rows` / `all` 模式一起清。
-- 任何模式都會保留 `migration:%` 一次性遷移閘門，不會誤觸資料修復遷移。
-- `--source-dir` 只能搭配 `--mode rows`；若該目錄沒有對應的已登錄來源，必須同時指定 `--agent`。
-- `--source-dir` 指定的路徑若在資料庫中完全沒有痕跡（未登錄、也沒有任何殘留列），會以離開碼 `1` 結束並提示可能原因，不會安靜地甚麼都不做；已登錄但沒有殘留列的目錄則視為已完成並維持成功，因此同一道命令可重複執行。
-- 看板服務仍在執行時預設拒絕重置，需先停止服務或加上 `--force`（看板會短暫顯示不完整資料）。
-- 執行 `rows` / `all` 前建議先備份 `token_usage_insights.db`（含 `-wal`、`-shm`）。
-
-### 以 Docker 容器分開檢視不同人的資料
-
-若要檢視他人匯出的資料、又不想和本機資料混在一起，可以使用 [`docker/`](docker/README.md) 資料夾提供的最小化容器與管理腳本。每個名稱各有獨立的容器、資料磁碟區與本機埠號，一行命令即可建立容器、匯入檔案或 SAS URL 並開啟瀏覽器：
-
-```bash
-docker/tui-docker.sh up alice ~/Downloads/alice-usage.json
-docker/tui-docker.sh up bob 'https://<account>.blob.core.windows.net/<container>/<檔名>.json?<SAS>'
-```
-
-* * *
+- `export` 接受日、月或年。`export-all` 包含本機原生及匯入用量，沒有 `--out` 時輸出到終端機。跨機同步收到的遠端列另存。**JSON 只用來搬移用量**，完整備份還要保存資料庫、原始日誌、設定和匯入歷程。
+- 完整檔的 `exports` 陣列依工具與日期分組。`import` 依 `assistant` 辨識工具，舊檔缺欄位或需要篩選時可加 `--agent`。重複紀錄依工具與 `import_source_id` 去重。若中途失敗，先前成功的批次會保留，修正後可重試並比對總數。
+- `export-all --out` 也接受 Azure Blob HTTPS SAS 網址。容器網址會自動命名，指定 Blob 可能覆寫同名物件。上傳須有建立和寫入權限。**成功輸出的匯入命令可能帶有存取權限**，請勿貼到聊天、版本庫或 CI 日誌。
+- `import --url` 與 `--file` 擇一。網址須指向可讀的 HTTPS 檔案，下載上限 200 MB，不跟隨重新導向。要隔離檢視其他人的用量，可用 [Docker 操作說明](https://github.com/es94111/TokenUsageInsights/blob/main/docker/README.md) 建立獨立資料磁碟區。
 
 ## 環境變數
 
-環境變數指定的路徑會被視為權威設定，不必預先建立；`INSIGHTS_DIR` 會在啟動時自動建立。支援原生絕對/相對路徑，以及開頭為 `~`、`$HOME`、`%USERPROFILE%`、`%LOCALAPPDATA%` 或 `%APPDATA%` 的常見寫法。
+路徑可用絕對路徑或 `~`、`$HOME`、`%USERPROFILE%`、`%LOCALAPPDATA%`、`%APPDATA%` 前綴。對正在執行的服務更改環境變數後，要讓服務以新環境重新啟動。
 
-| 變數 | 預設值 | 用途 |
-| --- | --- | --- |
-| `HOST` | `127.0.0.1` | 看板服務綁定的本機位址，例如 `127.0.0.1` 或 `::1`。其他位址會自動改成 `127.0.0.1` |
-| `PORT` | `3003` | 看板服務埠號 |
-| `INSIGHTS_DIR` | Windows: `%LOCALAPPDATA%\TokenUsageInsights`; 其他平台: `~/.token-usage-insights` | SQLite 資料庫目錄 |
-| `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` | `true` | 是否在啟動時自動檢查更新（設為 `0`、`false`、`no` 或 `off` 可停用） |
-| `TOKEN_USAGE_INSIGHTS_UPDATE_INTERVAL_HOURS` | `24` | 自動檢查更新的間隔週期（小時，有效範圍 1 至 87600） |
-| `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | 自動偵測 | 自訂安裝目錄，作為更新目標與環境辨識依據 |
-| `ANTIGRAVITY_DIR` | `~/.gemini/antigravity-cli` | Antigravity CLI 資料目錄 |
-| `ANTIGRAVITY_APP_DIR` | `~/.gemini/antigravity` | Antigravity App（桌面應用）資料目錄 |
-| `COPILOT_DIR` | `~/.copilot` | Copilot CLI 資料目錄 |
-| `COPILOT_APP_DIR` | 同 `COPILOT_DIR` | Copilot App（桌面應用）資料目錄，應包含 `data.db` 與 `session-store.db` |
-| `VSCODE_USER_DATA_DIR` | 依平台自動偵測 | VS Code 使用者資料目錄，應包含 `User/workspaceStorage` |
-| `VSCODE_PORTABLE_DATA_DIR` | 未設定 | VS Code Portable Mode 的 `data` 目錄 |
-| `CODEX_DIR` | `~/.codex` | Codex Desktop 與 Codex CLI 共用資料目錄 |
-| `CLAUDE_DIR` | `~/.claude` | Claude Code 資料目錄 |
-| `CURSOR_DIR` | `~/.cursor` | Cursor 資料目錄 |
-| `CURSOR_STATE_DB` | 依平台自動偵測 | Cursor `User/globalStorage/state.vscdb` 路徑，用於唯讀取得 `agentKv` 模型資訊 |
-| `GROK_DIR` | `~/.grok` | Grok Build 資料目錄 |
-| `PI_DIR` | `~/.pi` | Pi Coding Agent 資料目錄 |
-| `OMP_DIR` | `~/.omp` | OMP 資料目錄 |
-| `MUSE_DIR` | `~/.local/share/muse` | Muse Code 資料目錄，應包含 `sessions` |
-| `MCODE_DIR` | `~/.minimax/v2` | MiniMax Code 資料目錄，應包含 `sessions` |
-| `MCODE_STATE_DB` | `~/.minimax/v2/sqlite/runtime-state.sqlite` | MiniMax Code 執行期資料庫（唯讀），提供工作目錄與 Session 名稱 |
+| 用途 | 變數與預設行為 |
+| --- | --- |
+| 看板 | `HOST` 預設 `127.0.0.1`，`PORT` 預設 `3003`。一般模式下，非本機位址會退回 `127.0.0.1`。`TOKEN_USAGE_INSIGHTS_SERVICE=1` 可避免自動開啟瀏覽器。 |
+| 資料庫與設定 | `INSIGHTS_DIR` 指定[資料目錄](#本地資料同步方式)，缺少時會建立。它不會改變各工具的來源位置。 |
+| 更新 | `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE` 預設啟用，設 `0` 可停用程式自動更新。`TOKEN_USAGE_INSIGHTS_UPDATE_INTERVAL_HOURS` 預設 24，有效範圍 1 到 87600 小時。 |
+| Antigravity／Copilot | `ANTIGRAVITY_DIR`、`ANTIGRAVITY_APP_DIR`、`COPILOT_DIR`、`COPILOT_APP_DIR`。未指定 App 路徑時 Copilot App 沿用 `COPILOT_DIR`。 |
+| VS Code | `VSCODE_USER_DATA_DIR`、`VSCODE_PORTABLE_DATA_DIR`。Portable 位置指向 `data` 目錄。 |
+| 工具根目錄 | `CODEX_DIR`、`CLAUDE_DIR`、`CURSOR_DIR`、`GROK_DIR`、`PI_DIR`、`OMP_DIR`、`MUSE_DIR`、`MCODE_DIR`。指定工具根目錄，例如 `CODEX_DIR` 下應有 `sessions/`。 |
+| 模型及會話中繼資料 | `CURSOR_STATE_DB`、`MCODE_STATE_DB` 分別指定 `state.vscdb` 和 `runtime-state.sqlite` 檔案。 |
 
 <a id="config-file"></a>
 
 ### 設定檔 (config.yaml)
 
-除了環境變數與命令列旗標（如 `--no-auto-update`）之外，亦可在資料目錄中的 `config.yaml`（預設為 `~/.token-usage-insights/config.yaml`，Windows 為 `%LOCALAPPDATA%\TokenUsageInsights\config.yaml`；若設定 `INSIGHTS_DIR` 環境變數則優先讀取該目錄下的 `config.yaml`，且支援預設路徑作為備援）中設定更新行為與額外資料來源：
+程式依序查找 `INSIGHTS_DIR`、平台預設資料目錄、目前工作目錄下的 `config.yaml`，只採用第一份存在的檔案。建議放在資料目錄，避免因啟動位置改變而讀到不同設定。更新選項依命令列、環境變數、設定檔、預設值的順序決定。下列各段可合併在同一份 YAML。
 
 ```yaml
-# ~/.token-usage-insights/config.yaml
-auto_update: true          # 是否在服務啟動時自動檢查並更新（可透過 --no-auto-update 或環境變數覆寫）
-update_check_interval: 1   # 自動檢查更新的間隔週期（天）
+auto_update: true
+update_check_interval: 1  # 單位為天
 ```
-
-自動更新從 `es94111/TokenUsageInsights` 的 GitHub Releases 取得，不會下載上游 `doggy8088/TokenUsageInsights` 的版本。
-
-更新設定的優先順序：命令列旗標（如 `--no-auto-update`） > 環境變數（如 `TOKEN_USAGE_INSIGHTS_AUTO_UPDATE`） > `config.yaml` 設定檔 > 預設值。
 
 <a id="additional-sources"></a>
 
-#### 額外資料來源：多個工具目錄與跨電腦集中分析
+### 額外資料來源
 
-在同一份 `config.yaml` 加入 `additional_sources`，即可為每種工具指定任意多個**資料根目錄**。例如本機有兩個不同的 `CODEX_HOME`，或將其他電腦的工具資料夾透過雲端硬碟同步到本機：
+`additional_sources` 在主要來源之外追加根目錄。以 Codex 為例，指定包含 `sessions/` 和 `archived_sessions/` 的上層目錄。相對路徑以設定檔所在位置為準，Windows 路徑可用 YAML 單引號包住。
 
 ```yaml
 additional_sources:
   codex:
     - '~/work-codex'
-    - '~/Cloud Drive/laptop/.codex'
-    - '~/Cloud Drive/desktop/.codex'
   claude:
-    - '~/Cloud Drive/laptop/.claude'
-  copilot:
-    - '~/Cloud Drive/laptop/.copilot'
-  cursor:
-    - '~/Cloud Drive/laptop/.cursor'
-  antigravity:
-    - '~/Cloud Drive/laptop/antigravity-cli'
-  grok:
-    - '~/Cloud Drive/laptop/.grok'
-  pi:
-    - '~/Cloud Drive/laptop/.pi'
-  omp:
-    - '~/Cloud Drive/laptop/.omp'
-  muse:
-    - '~/Cloud Drive/laptop/muse'
-  mcode:
-    - '~/Cloud Drive/laptop/.minimax/v2'
+    - '~/archive/claude'
   vscode:
-    - '~/Cloud Drive/laptop/Code'
-  copilot_app:
-    - '~/Cloud Drive/desktop/.copilot'
+    - '~/archive/Code'
 ```
 
-| 設定鍵 | 根目錄內預期的資料 |
-| --- | --- |
-| `codex` | `sessions/` 與 `archived_sessions/`；填 `CODEX_HOME` 根目錄即可，兩個子目錄都會自動掃描 |
-| `claude`、`cursor` | `projects/` |
-| `copilot` | `usage/`、`session-state/`、`session-store.db`；同目錄有 Copilot App 資料時也會一併匯入 |
-| `copilot_app` | `data.db`、`session-store.db`、`session-state/`；適用於另外存放的 Copilot App 目錄 |
-| `antigravity` | `brain/` 與 `conversations/` 原生會話記錄；亦支援舊版 `usage/` |
-| `grok`、`muse` | `sessions/` |
-| `pi`、`omp` | `agent/sessions/` |
-| `mcode` | `sessions/` 與選用的 `sqlite/runtime-state.sqlite`，即 `.minimax/v2` 根目錄 |
-| `vscode` | `User/workspaceStorage/`，即 VS Code 使用者資料根目錄 |
+其他可用鍵為 `antigravity`、`antigravity_app`、`copilot`、`copilot_app`、`cursor`、`grok`、`pi`、`omp`、`muse`、`mcode`。Pi 和 OMP 的根目錄下應有 `agent/sessions/`。`copilot` 也會檢查同一位置的 App 資料，分開存放時再指定 `copilot_app`。
 
-- **額外來源是追加設定**：未設定時維持原有行為，預設 `~/.codex` 等目錄仍會掃描。既有 `CODEX_DIR` 等環境變數仍可覆寫主要來源，`additional_sources` 會追加在主要來源之後，不會被環境變數蓋掉。
-- **啟動時確認載入結果**：服務啟動的日誌會在「服務綁定位址」之後列出實際讀取的 `config.yaml` 路徑與每個額外來源，例如 `codex：/Users/you/.codex-dora`；目前找不到的路徑標示「（目前不存在）」，重複而未生效的路徑標示「（與其他來源重複，已略過）」。未設定額外來源時不會輸出這段訊息。
-- **不用重新啟動**：程式啟動、背景增量同步與右上角「立即同步」都會重新讀取設定。存檔後按「立即同步」，即可掃描新增目錄。
-- **路徑格式**：支援絕對路徑、`~`、`$HOME`、`%USERPROFILE%`、`%LOCALAPPDATA%` 與 `%APPDATA%` 前綴；相對路徑以實際讀取的 `config.yaml` 所在目錄為準。Windows 路徑建議使用 YAML 單引號，例如 `'D:\Cloud Drive\laptop\.codex'`。可省略不需要的工具，或填 `[]`。
-- **雲端同步方式**：保留各電腦的獨立工具目錄與原有子目錄結構，待雲端硬碟下載成可讀取的本機檔案後，再加入集中電腦的設定。看板只讀取來源，不會代為同步雲端資料；不需共用看板的 `token_usage_insights.db`。
-- **重複與離線來源**：同一路徑或指向同一目錄的符號連結只掃描一次。Codex 相同 rollout 的副本會去重；不同工具保留各自既有的 Session 身分規則。不存在的目錄會略過，下次同步會再嘗試。移除設定不會刪除已匯入用量，但對話明細仍需要可存取的來源檔案。
-- **額外中繼資料**：Cursor 額外目錄可放入該電腦的 `state.vscdb`（原本位於 `User/globalStorage/`）以補充模型資訊；MiniMax Code 會讀取額外根目錄內的 `sqlite/runtime-state.sqlite`。主要來源仍沿用 `CURSOR_STATE_DB` 與 `MCODE_STATE_DB` 設定。
-- **設定檔選擇**：依序使用 `INSIGHTS_DIR` 的設定檔、平台預設資料目錄的設定檔、目前工作目錄的 `config.yaml`，只讀取第一份存在的檔案。若路徑清單或 YAML 格式錯誤，「立即同步」會顯示錯誤，不會默默切換成其他設定檔。
-
+存檔後按「立即同步」，在看板核對新來源的用量。需要查來源路徑時，請停止寫入並[在副本診斷](#在副本診斷)。相同實體目錄會去重。暫時離線的目錄會略過，移除設定後已收錄的用量仍在，原始會話可能無法打開。若解析失敗，先查縮排與路徑，程式不會自動改讀下一份設定。
 
 <a id="custom-model-pricing"></a>
 
-#### 自訂模型價格
+### 自訂模型價格
 
-費用使用「用量發生當時」的官方公告價，之後的特價或漲價不會改到更早的費用。價格檔由本專案的 GitHub Actions 每天對照官方頁面後發布，看板每天下載一次；無法連線時繼續使用原本的價格。下載的是完整檔案，不會透露你使用了哪些模型。
-
-找不到官方價格的模型會標示為「未計價」，不會套用名稱相近的模型，也不會當成免費。可在同一份 `config.yaml` 的 `pricing.models` 指定單價，或聲明「等同某個既有模型」：
+工具回報有效的非零費用時優先採用。否則先查自訂價格，再按用量發生當時的官方價格估算。官方價格檔每天獨立檢查，連線失敗時沿用既有價格。沒有適用價格時顯示「未計價」，請勿當成免費。
 
 ```yaml
 pricing:
   models:
-    qwen3-coder-local:
+    local-demo:
       input: 0.20
       cache_input: 0.02
       output: 0.80
-    # 等同既有模型的價格：依用量時間使用該模型的官方價格
-    duotify-dev: gpt-5.5
+    local-alias: local-demo
 ```
 
-- **單價單位**：`input`、`cache_input`、`output` 皆為「每 1M tokens 的美金價格」。`input` 與 `output` 必填，可填 `0` 表示免費。
-- **名稱比對忽略大小寫與符號**：`duotify-dev`、`Duotify Dev`、`duotify-dev:1017`、`duotify-dev-high`、`duotify-dev · low` 都會命中同一條設定。名稱必須完整，自訂 `gpt-5` 不會影響 `gpt-5.5` 或 `gpt-5-mini`。
-- **自訂價格優先於官方價格**：固定單價適用於該模型的所有時間。
-- **別名要寫完整的模型名稱**：例如 `gpt-5.5`，或加上付費平台 `github-copilot/mai-code-2`。可在「費用標準」畫面搜尋。
-- **設定錯誤只警告不中斷**：格式錯誤或缺欄位的項目會略過並在日誌以 `⚠️` 提示，其餘有效項目照常生效。
-- **檔名固定為 `config.yaml`**：`config.yml` 不會被讀取。
-- **不用重新啟動**：存檔後重新整理頁面即可，歷史資料也會套用新的自訂價格。
-- **優先順序**：工具回報的實際費用（`reported_cost_usd`）優先。回報為 `0` 代表工具不知道價格，仍會以上述方式計價。
-
-
-> **看板沒有登入機制，只接受這台電腦的連線，同一區網的其他裝置連不進來。舊版設定的 `HOST=0.0.0.0` 會自動改成 `127.0.0.1`。要查看其他電腦的用量，請使用[多台電腦同步](#多台電腦同步sync)。**
-
-範例：
-
-```bash
-INSIGHTS_DIR="/tmp/token-usage-insights" PORT="3010" "$HOME/.local/bin/token-usage-insights"
-```
-
-Windows PowerShell 範例：
-
-```powershell
-$env:INSIGHTS_DIR = 'D:\Token Usage Insights\資料庫'; $env:CODEX_DIR = "$env:USERPROFILE\.codex"; $env:PORT = '3010'; & "$HOME\bin\token-usage-insights.cmd"
-```
-
-* * *
-
-## 常駐服務
-
-### Linux：一行安裝並啟用 systemd 使用者服務
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
-```
-
-這會下載安裝版並立即啟用 `token-usage-insights.service`，不需要自行建置或修改 systemd 檔案。
-
-### macOS：一行安裝並啟用 launchd LaunchAgent
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
-```
-
-這會將 `com.tokenusageinsights.plist` 安裝到 `~/Library/LaunchAgents/` 並立即載入；標準輸出與錯誤日誌位於 `~/Library/Logs/`。
-
-### Windows：一行安裝並啟用背景常駐服務（工作排程器）
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1))) -Service
-```
-
-這會透過 Windows 工作排程器（Task Scheduler）註冊專屬於目前使用者的 `TokenUsageInsights_<username>` 背景工作並立即啟動；使用者每次登入時均會自動於背景執行，標準輸出與錯誤日誌位於安裝目錄下的 `logs\`（預設為 `%LOCALAPPDATA%\TokenUsageInsights\logs\`）。
-
-### 管理服務
-
-Linux 可使用：
-
-```bash
-systemctl --user status token-usage-insights.service
-journalctl --user -u token-usage-insights.service -n 50 -f
-systemctl --user restart token-usage-insights.service
-systemctl --user stop token-usage-insights.service
-```
-
-macOS 可使用：
-
-```bash
-launchctl print gui/$(id -u)/com.tokenusageinsights
-launchctl kickstart -k gui/$(id -u)/com.tokenusageinsights
-launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/com.tokenusageinsights.plist
-```
-
-Windows PowerShell 可使用：
-
-```powershell
-# 解析安裝目錄（預設為 %LOCALAPPDATA%\TokenUsageInsights，或由已註冊排程/捷徑動態解析）
-$TaskName = if ($env:USERNAME) { "TokenUsageInsights_$env:USERNAME" } else { "TokenUsageInsights" }
-$InstallDir = $null
-$Task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if (-not $Task) {
-    $Task = Get-ScheduledTask -TaskName "TokenUsageInsights" -ErrorAction SilentlyContinue
-    if ($Task) {
-        $TaskName = "TokenUsageInsights"
-    }
-}
-if ($Task -and $Task.Actions) {
-    foreach ($Action in @($Task.Actions)) {
-        if ($Action.Arguments -match '(?i)-InstallDir(?:\s+|:)(?:"([^"]+)"|(\S+))') {
-            $DetectedInstallDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-            $InstallDir = [Environment]::ExpandEnvironmentVariables($DetectedInstallDir)
-            break
-        } elseif ($Action.WorkingDirectory) {
-            $InstallDir = $Action.WorkingDirectory
-            break
-        }
-    }
-}
-$StartupShortcut = Join-Path ([Environment]::GetFolderPath('Startup')) "token-usage-insights.lnk"
-if (!(Test-Path $StartupShortcut)) {
-    $StartupShortcut = Join-Path $env:APPDATA "Microsoft\Windows\Start Menu\Programs\Startup\token-usage-insights.lnk"
-}
-if (-not $InstallDir -and (Test-Path $StartupShortcut)) {
-    $WshShell = New-Object -ComObject WScript.Shell
-    $Shortcut = $WshShell.CreateShortcut($StartupShortcut)
-    if ($Shortcut.Arguments -match '(?i)-InstallDir(?:\s+|:)(?:"([^"]+)"|(\S+))') {
-        $DetectedInstallDir = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
-        $InstallDir = [Environment]::ExpandEnvironmentVariables($DetectedInstallDir)
-    } elseif ($Shortcut.WorkingDirectory) {
-        $InstallDir = $Shortcut.WorkingDirectory
-    }
-}
-if (-not $InstallDir) {
-    $InstallDir = Join-Path $env:LOCALAPPDATA "TokenUsageInsights"
-}
-$TargetExe = "$InstallDir\token-usage-insights.exe".ToLowerInvariant().Replace('/', '\')
-$EscapedDir = [regex]::Escape($InstallDir)
-
-# 檢視服務狀態（工作排程器或背景行程）
-Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    ($_.CommandLine -like "*run-service.ps1*" -and $_.CommandLine -match "(?i)[\s`"'\\]$EscapedDir([\\`"'\s]|$)") -or
-    ($_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant().Replace('/', '\') -eq $TargetExe))
-} | Select-Object ProcessId, Name, CommandLine
-
-# 檢視即時日誌
-Get-Content (Join-Path $InstallDir "logs\token-usage-insights.out.log") -Tail 50 -Wait
-
-# 重啟服務（僅限此安裝目錄，自動相容工作排程器與啟動資料夾模式）
-Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    ($_.CommandLine -like "*run-service.ps1*" -and $_.CommandLine -match "(?i)[\s`"'\\]$EscapedDir([\\`"'\s]|$)") -or
-    ($_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant().Replace('/', '\') -eq $TargetExe))
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
-    Start-ScheduledTask -TaskName $TaskName
-} elseif (Test-Path $StartupShortcut) {
-    Start-Process $StartupShortcut
-}
-
-# 停止服務（僅限此安裝目錄）
-Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    ($_.CommandLine -like "*run-service.ps1*" -and $_.CommandLine -match "(?i)[\s`"'\\]$EscapedDir([\\`"'\s]|$)") -or
-    ($_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant().Replace('/', '\') -eq $TargetExe))
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-
-# 解除安裝常駐服務
-Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
-Unregister-ScheduledTask -TaskName "TokenUsageInsights" -Confirm:$false -ErrorAction SilentlyContinue
-if (Test-Path $StartupShortcut) {
-    Remove-Item $StartupShortcut -Force -ErrorAction SilentlyContinue
-}
-Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
-    ($_.CommandLine -like "*run-service.ps1*" -and $_.CommandLine -match "(?i)[\s`"'\\]$EscapedDir([\\`"'\s]|$)") -or
-    ($_.ExecutablePath -and ($_.ExecutablePath.ToLowerInvariant().Replace('/', '\') -eq $TargetExe))
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
-```
-
-* * *
+以上是示例單價，以每百萬 Token 的美元計。`input` 與 `output` 必填，可填 0。固定單價會套用到該模型的歷史估算，別名也可指向「費用標準」裡的完整官方名稱，以保留分期計價。重新整理報表確認生效。個別設定有誤時先查看警告。
 
 ## 安裝選項與手動安裝
 
-GitHub Release 提供 Linux、macOS 與 Windows 的已編譯可執行檔，安裝與執行都不需要 Rust 或 Cargo。
+若想保留固定啟動命令，先停止前景看板。在已核對的解壓目錄選一種方式執行。安裝程式會更新指定位置的程式和靜態資源，請使用專屬目錄。
 
-### 使用 npx 直接執行
-
-電腦已有 Node.js 18.18 或更新版本時，執行以下命令即可下載目前版本並啟動看板：
-
-```bash
-npx --yes token-usage-insights
-```
-
-`npx` 不會建立全域命令；每次都可使用相同命令啟動。若需要固定的 `token-usage-insights` 系統命令、自訂安裝目錄，或安裝 Linux systemd 服務，請改用下一節的安裝腳本。
-
-### 一行安裝的選用參數
-
-`scripts/get.sh`（Linux / macOS）與 `scripts/get.ps1`（Windows）會自動判斷平台與 CPU 架構、從最新（或指定）Release 下載對應壓縮包、解壓後呼叫套件內的 `install.sh` / `install.ps1`，全程不需要手動下載或解壓：
-
-Linux / macOS：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash
-```
-
-Linux（systemd user service）或 macOS（launchd LaunchAgent）如需同時安裝並啟用常駐服務：
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.sh | bash -s -- --service
-```
-
-Windows PowerShell：
-
-```powershell
-irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 | iex
-```
-
-Windows PowerShell 如需同時安裝並啟用常駐服務：
-
-```powershell
-& ([scriptblock]::Create((irm https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1))) -Service
-```
-
-安裝完成後即可執行（Linux/macOS 需確認 `bin_dir` 已加入 `PATH`；Windows 會建立 `.cmd` shim）：
-
-```bash
-# 啟動看板服務
-token-usage-insights
-
-# 檢查是否有新版本
-token-usage-insights update --check
-
-# 原地自我更新至最新版本（亦支援 --force 強制覆蓋、--target-version 指定版本）
-token-usage-insights update
-token-usage-insights update --force
-token-usage-insights update --target-version v1.15.2
-```
-
-環境變數可控制版本與安裝路徑（皆為選用）：
-
-| 變數 | 適用平台 | 說明 |
+| 平台 | 安裝 | 預設啟動命令 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | 指定要安裝的 Release tag，例如 `v1.15.2`。預設 `latest` |
-| `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | 安裝目錄，會轉交給 `install.sh` |
-| `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | 執行檔連結目錄，會轉交給 `install.sh` |
+| macOS、Linux、WSL | `./install.sh` | `"$HOME/.local/bin/token-usage-insights"` |
+| Windows PowerShell | `.\install.ps1` | `& "$HOME\bin\token-usage-insights.cmd"` |
 
-Windows 若要自訂安裝位置、bin 目錄與埠號，需先下載腳本再帶參數執行（`iex` 管線不支援傳參數）：
+也可從原始碼根目錄執行 [get.sh](scripts/get.sh) 或 [get.ps1](scripts/get.ps1) 自動下載並安裝。先檢視腳本，若需要逐檔核對雜湊，請採用[手動下載](#1-下載與核對)。
 
-```powershell
-Invoke-WebRequest -Uri https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/scripts/get.ps1 -OutFile get.ps1
-.\get.ps1 -InstallDir 'D:\Apps\Token Usage Insights' -Port 3010
-```
+- macOS／Linux 需要 Bash、`curl` 與 `tar`。執行 `bash scripts/get.sh`，可用 `TOKEN_USAGE_INSIGHTS_VERSION` 指定 Release 標籤，例如 `TOKEN_USAGE_INSIGHTS_VERSION=v1.15.3 bash scripts/get.sh`。預設為最新正式版。`TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 和 `TOKEN_USAGE_INSIGHTS_BIN_DIR` 分別控制安裝目錄與命令位置。
+- Windows 執行 `.\scripts\get.ps1`，可用 `-Version`、`-InstallDir`、`-BinDir` 和 `-Port` 指定版本、位置與連接埠。
+- 已安裝版可在啟動命令後加 `update --check` 查詢，確認後用 `update` 更新。指定版本可用 `update --target-version v1.15.3`。請只對固定安裝版執行原地更新。從原始碼執行時重新建置即可。
 
-### 手動下載安裝
+## 常駐服務
 
-若不想直接執行遠端腳本，也可以手動下載對應平台壓縮包並執行套件內建的安裝腳本。每個 Release 壓縮包都包含：
+要在登入後自動收集，在解壓目錄選用下表的服務安裝命令。安裝後會啟動背景服務，請勿再同時手動啟動同一個看板。開啟 `http://localhost:3003/api/version` 確認版本與資料目錄，再開啟看板。
 
-- 單一平台可執行檔
-- `static/` 前端資產
-- `pricing.csv` 舊版模型費用表（舊版的更新程式需要，目前不用於計價）
-- `shell/` 目錄下的 Status Line 與服務腳本
-- `scripts/` 目錄（含 `install.sh`、`install.ps1`、`get.sh`、`get.ps1`、`run-service.ps1`）
-- README、LICENSE 與 VERSION
+| 平台 | 安裝並啟動 | 查詢狀態 |
+| --- | --- | --- |
+| Linux，已提供使用者層級 systemd | `./install.sh --service` | `systemctl --user status token-usage-insights.service` |
+| macOS，launchd | `./install.sh --service` | `launchctl print "gui/$(id -u)/com.tokenusageinsights"` |
+| Windows PowerShell | `.\install.ps1 -Service` | `Get-ScheduledTask -TaskName "TokenUsageInsights_$env:USERNAME"`。若安裝時改用[啟動捷徑](#管理服務)，請到 `shell:startup` 查捷徑的 `-InstallDir` 參數及起始位置，並核對 `/api/version`。 |
 
-Linux 或 macOS：
+### 管理服務
 
-```bash
-tar -xzf token-usage-insights-<tag>-<target>.tar.gz
-cd token-usage-insights-<tag>-<target>
-./install.sh
-```
+- **Linux** 用 `journalctl --user -u token-usage-insights.service -n 50` 查紀錄。暫停用 `systemctl --user stop token-usage-insights.service`，重啟用 `systemctl --user restart token-usage-insights.service`。要一併停用登入啟動，用 `systemctl --user disable --now token-usage-insights.service`。
+- **macOS** 記錄在 `~/Library/Logs/`。重啟用 `launchctl kickstart -k "gui/$(id -u)/com.tokenusageinsights"`。要在本次登入期間卸載服務，用 `launchctl bootout "gui/$(id -u)" "$HOME/Library/LaunchAgents/com.tokenusageinsights.plist"`。要停用下次登入啟動，在卸載後將這份 plist 移到私人備份目錄。需要時再執行服務安裝命令。
+- **Windows 排程** 在工作排程器核對帳號與安裝路徑，結束對應工作。若不希望下次登入自動啟動，另選「停用」。舊排程可能叫 `TokenUsageInsights`。
+- **Windows 啟動捷徑** 按 Win+R 輸入 `shell:startup`，查看 `token-usage-insights.lnk` 的內容。目標程式為 `powershell.exe`，請用 `-File`、`-InstallDir` 參數與起始位置核對安裝目錄，再將這份捷徑移出啟動資料夾。這只影響下次登入。要停止現有程序，先儲存其他工作再登出、登入，或在工作管理員的「詳細資料」依命令列核對安裝路徑，先結束對應的 `run-service.ps1` 執行程序，再結束該目錄下仍在執行的看板。
 
-Linux（systemd user service）或 macOS（launchd LaunchAgent）如需安裝並啟用常駐服務：
-
-```bash
-./install.sh --service
-```
-
-Windows：
-
-```powershell
-Expand-Archive token-usage-insights-<tag>-x86_64-pc-windows-msvc.zip
-cd token-usage-insights-<tag>-x86_64-pc-windows-msvc
-powershell -ExecutionPolicy Bypass -File .\install.ps1
-```
-
-Windows 如需安裝並啟用背景常駐服務：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\install.ps1 -Service
-```
-
-自訂 Windows 安裝位置與埠號：
-
-```powershell
-.\install.ps1 -InstallDir 'D:\Apps\Token Usage Insights' -BinDir "$HOME\bin" -Port 3010
-```
-
-### CI 驗證
-
-`CI and Release` workflow 在 PR 與 `main` 推送時執行相同的驗證，也可以在 Actions 頁面手動觸發。只改 `docs/`、`tasks/` 或 `public/` 時不執行。
-
-- **格式與前端**：`cargo fmt --check`、`cargo clippy` 與 `npm test`，並確認各處版本號一致、`CHANGELOG.md` 有這個版本的內容。
-- **四個平台**：Linux x86_64、Intel macOS、Apple Silicon macOS 與 Windows x86_64。除了 Rust 測試與零警告 release 建置，也會實際執行安裝腳本（`install.sh` / `install.ps1`），再啟動安裝好的程式確認：
-  - 服務會在指定埠號回應 `/api/<assistant>/pricing`
-  - 回應內容確實包含官方價格
-  - 全新的 `INSIGHTS_DIR` 會被建立並產生 SQLite 資料庫
-
-`get.sh` 與 `get.ps1` 也會在每次建置時先做語法檢查（`bash -n` 與 PowerShell AST 剖析），確保推送到 Release 的版本可以正常執行。
-
-### 維護者發行
-
-把新版本合併進 `main` 就會自動發行，不需要手動建立標籤：
-
-1. 更新 `Cargo.toml`、`Cargo.lock`、`package.json` 與 `package-lock.json` 的版本號。
-2. 在 `CHANGELOG.md` 加入 `## [X.Y.Z] - YYYY-MM-DD` 段落與文末的比較連結。用 `bash scripts/release-notes.sh X.Y.Z` 可以預覽 Release 說明。
-3. 開 PR，檢查通過後合併。
-4. Release 建立後，在 Mac 上用自己的 Developer ID 憑證打包面板，再把 zip 加進同一個 Release。做法寫在 `scripts/package-macos.sh` 開頭；GitHub 不保管憑證。
-
-`main` 的檢查全部通過後，workflow 會用同一次執行測過的檔案建立標籤與 Release。版本已經發行過時只做檢查。開啟自動更新的電腦會自行安裝新版本。
-
-合併上游的更新後，也要換一個尚未發行過的版本號，才會產生新的 Release。
-
-個人版本不發布到 npm。
-
-* * *
+維護前先確認該看板程序已結束，原來的埠已停止回應。Windows 的記錄在安裝位置的 `logs\`。
 
 ## 舊資料遷移
 
-若你以前使用過下列獨立專案，啟動本專案時會自動嘗試遷移舊 SQLite 資料：
+先關閉面板、停止舊服務並備份以下存在的檔案和對應的 `-wal`、`-shm`。
 
-- `~/.gemini/antigravity-cli/antigravity_cli_token_insights.db`
-- `~/.copilot/copilot_cli_token_insights.db`
-- `~/.codex/codex_cli_token_insights.db`
+- **舊版統一資料庫**。當目標目錄沒有 `token_usage_insights.db`，開啟資料庫的命令會嘗試將 `~/.gemini/antigravity-cli/token_usage_insights.db` 搬到新位置。Windows 會先查 `%USERPROFILE%\.token-usage-insights\token_usage_insights.db`。這個搬移只處理主檔。若停機後仍有 `-wal`，請暫停遷移，將主檔與配套檔案一起複製到私人目錄，用 SQLite 在副本上核對最新紀錄並建立一致的備份。確認備份可還原且已包含最新交易後，再以這份完整資料建立新庫。不要單獨搬走主檔或刪掉 [WAL](https://www.sqlite.org/wal.html)。即使指定空白的 `INSIGHTS_DIR` 仍可能觸發搬移，測試請用[隔離驗收](#隔離驗收)。
+- **各工具的獨立資料庫**。新看板第一次掃描會嘗試匯入下列檔案，成功後將舊資料庫改名加上 `.bak`。
 
-遷移成功後，舊資料庫會被改名為 `.bak`。
+  - `~/.gemini/antigravity-cli/antigravity_cli_token_insights.db`
+  - `~/.copilot/copilot_cli_token_insights.db`
+  - `~/.codex/codex_cli_token_insights.db`
 
-若你已確認資料遷移完成，可以停用舊服務：
-
-```bash
-systemctl --user stop copilot-cli-token-insights.service
-systemctl --user disable copilot-cli-token-insights.service
-systemctl --user stop antigravity-cli-token-insights.service
-systemctl --user disable antigravity-cli-token-insights.service
-systemctl --user stop codex-cli-token-insights.service
-systemctl --user disable codex-cli-token-insights.service
-
-rm -f ~/.config/systemd/user/copilot-cli-token-insights.service
-rm -f ~/.config/systemd/user/antigravity-cli-token-insights.service
-rm -f ~/.config/systemd/user/codex-cli-token-insights.service
-
-systemctl --user daemon-reload
-systemctl --user reset-failed
-```
-
-* * *
+重新開啟看板，比對同一工具、日期和用量，確認明細可讀再停用舊服務的自動啟動。若不一致，先停止寫入並保留新舊資料庫和原始日誌，從備份副本核對差異。不要直接覆蓋現有資料。
 
 ## 疑難排查
 
 ### 看板沒有資料
 
-依工具檢查資料來源是否存在：
+1. 開啟 `http://localhost:3003/api/version`。`version` 應與執行檔一致，`data_dir` 應是預期的資料目錄。`initial_sync_completed` 變成 `true` 才代表第一次收集完成。一直是 `false` 時查看啟動紀錄，先排除設定檔和讀取權限問題。
+2. 依 UTC 日期查詢，確認選擇正確的工具與電腦，清除工作目錄篩選。只有某個工具空白時，先對照[資料來源](#資料來源)。日誌沒有對應日期的用量時，重新整理也不會產生紀錄。
+3. 先記下 `data_dir`，再關閉面板、停止看板和[背景服務](#管理服務)。用[下方的副本範例](#在副本診斷)執行 `sources` 查根目錄。`--verbose` 可顯示未設定的舊路徑，切勿公開原始輸出。
+
+| 看到的結果 | 下一步 |
+| --- | --- |
+| `Exists=no` | 核對目錄拼法、磁碟掛載與下載狀態。 |
+| `Configured=no` | 這批紀錄的舊路徑已不在設定內，可能仍計入統計。核對是否搬過資料。 |
+| `Rows=0` 或 `Sessions=0` | 確認來源根目錄層級、日誌格式和權限。Copilot CLI 另查狀態列收集器。 |
+| 有筆數但無法開啟明細 | 檢查原始日誌是否還在本機。從其他電腦同步來的紀錄要回來源電腦查看。 |
+
+### 來源診斷與快取重置（`sources` / `reset`）
+
+#### 在副本診斷
+
+**關閉面板、停止看板與背景服務後，先備份資料庫及同名的 `-wal`、`-shm`（若有）。** `sources` 和 `reset` 會先初始化資料庫，可能重建索引。`--dry-run` 只回滾重置交易，初始化仍會寫入。
+
+用原看板的工作目錄解析 `data_dir` 和來源環境變數中的相對路徑，在診斷用終端機將來源變數設定為對應的絕對路徑。依[設定檔搜尋順序](#config-file)找出看板實際使用的 `config.yaml`，最後一個搜尋位置是原看板的工作目錄。若 `additional_sources` 含相對路徑，先另存一份私人副本，按**原設定檔所在目錄**將副本中的相對路徑改為絕對路徑，避免搬到暫存目錄後指向其他來源。
+
+在 macOS 或 Linux 的解壓目錄執行下列 Bash 範例。把 `src` 改為剛才核對的 `data_dir` 絕對路徑。若使用其他位置的設定檔或上述私人副本，將 `cfg` 改為該檔案的完整路徑。只有確認沒有設定檔時才將該行改成 `cfg=""`，讓副本使用空設定並避免載入其他位置的檔案。
 
 ```bash
-ls ~/.gemini/antigravity-cli/brain
-ls ~/.copilot/usage
-ls ~/.copilot/data.db ~/.copilot/session-store.db
-ls ~/.codex/sessions
-ls ~/.codex/archived_sessions
-ls ~/.claude/projects
-ls ~/.cursor/projects
-ls ~/.grok/sessions
-ls ~/.pi/agent/sessions
-ls ~/.omp/agent/sessions
-ls ~/.local/share/muse/sessions
+(
+  set -eu
+  umask 077
+  src="$HOME/.token-usage-insights"
+  cfg="$src/config.yaml"
+  db=token_usage_insights.db
+  test -s "$src/$db" || { echo "找不到原資料庫或檔案為空" >&2; exit 1; }
+  if [ -n "$cfg" ] && [ ! -f "$cfg" ]; then
+    echo "找不到指定的設定檔，請核對 cfg" >&2
+    exit 1
+  fi
+  copy="$(mktemp -d)"
+  printf '診斷副本存放在 %s\n' "$copy"
+  cp "$src/$db" "$copy/"
+  for f in "$db-wal" "$db-shm"; do
+    if [ -f "$src/$f" ]; then cp "$src/$f" "$copy/"; fi
+  done
+  if [ -n "$cfg" ]; then
+    cp "$cfg" "$copy/config.yaml"
+  else
+    printf '{}\n' > "$copy/config.yaml"
+  fi
+  export INSIGHTS_DIR="$copy"
+  ./token-usage-insights sources --agent codex --verbose
+  ./token-usage-insights reset --agent codex --mode cache --dry-run
+)
 ```
 
-Copilot CLI 還需要確認 `settings.json` 已設定 `statusLine`，且腳本具備執行權限。
+`INSIGHTS_DIR` 的設定只在括號內有效。要換工具或測試其他模式，請修改括號內最後兩行，再執行整段。Windows 請另開 PowerShell，將資料庫與相關檔案複製到新的私人資料夾。把實際設定檔或已調整路徑的副本存成該資料夾的 `config.yaml`（無設定時內容填 `{}`）。將 `$env:INSIGHTS_DIR` 設為該副本的完整路徑，核對資料庫檔案後再執行最後兩行（改用 `.\token-usage-insights.exe`）。完成後關閉該視窗。副本也含有私人資料，請妥善保管。
 
-Windows PowerShell 可直接檢查原生資料目錄：
+檢查舊路徑時，先在副本執行 `sources --agent antigravity --verbose`。在同一個副本環境，用 `reset --agent antigravity --mode rows --source-dir "<舊目錄絕對路徑>" --dry-run` 核對影響。若用量列和來源登錄都刪除 0 筆，請看最後的提示。未登錄且沒有痕跡時會警告並傳回結束碼 1，請再次核對路徑。已登錄但沒有符合的列時，預演仍可成功。
 
-```powershell
-Get-ChildItem "$env:USERPROFILE\.gemini\antigravity-cli\brain"
-Get-ChildItem "$env:USERPROFILE\.copilot\usage"
-Get-ChildItem "$env:USERPROFILE\.copilot\data.db", "$env:USERPROFILE\.copilot\session-store.db"
-Get-ChildItem "$env:USERPROFILE\.codex\sessions"
-Get-ChildItem "$env:USERPROFILE\.codex\archived_sessions"
-Get-ChildItem "$env:USERPROFILE\.claude\projects"
-Get-ChildItem "$env:USERPROFILE\.cursor\projects"
-Get-ChildItem "$env:USERPROFILE\.grok\sessions"
-Get-ChildItem "$env:USERPROFILE\.pi\agent\sessions"
-Get-ChildItem "$env:USERPROFILE\.omp\agent\sessions"
-Get-ChildItem "$env:USERPROFILE\.local\share\muse\sessions"
-```
+| 模式 | 實際執行時的影響 |
+| --- | --- |
+| `cache`，預設 | 清除逐字稿同步游標，保留用量列、匯入批次和 hook 游標。適合換路徑後重新讀取。 |
+| `rows` | 刪除範圍內本機收集的用量，保留匯入資料。只有此模式可搭配 `--source-dir`。 |
+| `all` | 連同指定範圍的匯入列與匯入批次一起刪除。原始日誌無法重建這些匯入批次。 |
+
+先在副本確認預期結果。只有確定要改動目標資料庫、已核對 `INSIGHTS_DIR` 並具備可還原備份時，才移除 `--dry-run`。`rows` 和 `all` 還須明確加上 `--yes`。預設會重掃來源並重建搜尋索引。完成後再比對 `sources`、用量總數及明細。
 
 ### 更換資料來源資料夾路徑
 
-換路徑後會不會把過去的用量重複計算，取決於該 Agent 的列身分是否包含資料夾路徑：
-
-| Agent | 換路徑後 | 建議處置 |
-| --- | --- | --- |
-| Claude Code、Codex、Cursor、Copilot Chat（VS Code） | **不會**重複計算。列身分只用 session 或 rollout 檔名，換路徑是覆蓋同一批列。 | 主來源換路徑後舊會話明細可能打不開，用 `reset --agent <name> --mode cache` 重新讀取。 |
-| Antigravity（CLI / App）、Copilot App、Copilot 的逐筆列 | **會**重複計算。這些列的 `source_dir_key` 含資料夾路徑，舊路徑的列不會被新路徑的同步清掉。 | 先以 `sources` 確認舊路徑，再用 `reset --agent <name> --mode rows --source-dir <舊路徑> --yes` 精準清除。 |
-| Grok、Pi、OMP、Muse、MiniMax Code | 不會重複計算，但同步會回報唯一鍵衝突並持續重試。 | 用 `reset --agent <name> --mode rows --yes` 重建。 |
-
-`sources` 會把不再位於任何已設定根目錄下的列列在「未設定路徑」，那正是換路徑後最需要處理的殘留資料。
-
-手動備選：停止服務後直接刪除 `~/.token-usage-insights/token_usage_insights.db`（含 `-wal`、`-shm`）。這會連同**匯入資料**與匯入批次一起消失，而來源端沒有備份，執行前請先用 `export-all` 匯出。
-
-### Status Line 腳本無法執行（Copilot CLI 或選用舊版 Antigravity 收集器）
-
-```bash
-command -v jq
-chmod +x ~/.gemini/antigravity-cli/statusline-token.sh
-chmod +x ~/.copilot/statusline-token.sh
-```
-
-Status Line 腳本依賴 `jq` 解析 CLI 傳入的 JSON。
-
-上述 `jq` 需求只適用於 `.sh` collector。Windows `.ps1` collector 可用下列命令測試，並會原生處理反斜線與含空白路徑：
-
-```powershell
-Write-Output '{}' | powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\.gemini\antigravity-cli\statusline-token.ps1" -Assistant antigravity
-```
-
-Windows 的 `settings.json` 請直接使用看板設定精靈產生的 `command`：路徑改用 `/`、且不要加任何引號，例如：
-
-```json
-"command": "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:/Users/YOUR_NAME/.gemini/antigravity-cli/statusline-token.ps1 -Assistant antigravity"
-```
-
-Antigravity CLI 與 Copilot CLI 會把 `command` 以空白切割後直接執行，不會經過 shell；若用 `\"...\"` 包住路徑或保留 `\\` 反斜線，`powershell.exe -File` 會收到含引號的路徑而找不到腳本。若腳本路徑含空白、`&`、非 ASCII 等任何可能被切割或被 `cmd.exe` 解讀的字元，看板會改產生 `-EncodedCommand <Base64>` 形式（內容為 `& '<path>' -Assistant antigravity` 的 UTF-16LE Base64），對任何宿主都是單一安全的 token。
-
-### 設定檔 JSON 格式錯誤
-
-```bash
-jq . ~/.gemini/antigravity-cli/settings.json
-jq . ~/.copilot/settings.json
-```
-
-若已經有其他設定，請合併 `statusLine` 物件，不要把整個檔案替換成陣列或純字串。
+- Claude Code、Codex、Cursor、VS Code Copilot 的明細若仍指向舊位置，先用 `cache` 檢查。
+- Antigravity、Copilot App 與部分 Copilot 逐筆紀錄以來源路徑區分。新舊路徑並存可能重算，先在副本用 `sources --verbose` 找舊路徑，再按舊來源範圍預演 `rows`。
+- Grok、Pi、OMP、Muse、MiniMax Code 換路徑後若持續回報唯一鍵衝突，確認新來源完整後再針對該工具預演 `rows`。
 
 ### 連不上 `localhost:3003`
 
-```bash
-PORT=3010 "$HOME/.local/bin/token-usage-insights"
-```
-
-若改用其他埠號，請開啟對應網址，例如：
-
-```text
-http://localhost:3010
-```
-
-* * *
+先查終端機實際監聽的位址及是否已有常駐服務。埠號衝突時可用 `PORT=3010 ./token-usage-insights`，Windows PowerShell 先執行 `$env:PORT = '3010'` 再啟動執行檔，開啟 `http://localhost:3010`。測試環境若禁止綁定本機埠，請改在允許回送連線的環境驗證，保留本機綁定設定。
 
 ## 開發指令
 
-本節僅供需要修改或從原始碼建置專案的開發者使用；一般使用請採用前述一行安裝指令。
+從原始碼建置需要 Git、Rust stable、Cargo 與平台的 C/C++ 編譯工具。macOS 用 Xcode Command Line Tools，Windows 用 Rust MSVC 和 Visual Studio Build Tools 的 C++ 工作負載。網頁及包裝測試用 Node.js 24 與 npm。面板使用[獨立工具鏈](https://github.com/es94111/TokenUsageInsights/blob/main/desktop/rust-toolchain.toml)。
 
 ```bash
 git clone https://github.com/es94111/TokenUsageInsights.git
 cd TokenUsageInsights
-cargo fmt
-cargo test
-cargo clippy --all-targets --all-features
-cargo build --release
-./target/release/token-usage-insights
+cargo build --locked
+./target/debug/token-usage-insights sync --help
 ```
 
-安裝腳本的 systemd 單元測試不需要 systemd：它會以 stub 取代 `uname` 與 `systemctl`，在暫存目錄中執行 `scripts/install.sh --service`，再檢查產生的單元內容（含 `WorkingDirectory` 不加引號與規格符轉義）：
+Windows 的可執行檔為 `.\target\debug\token-usage-insights.exe`。需要最佳化版本時用 `cargo build --release --locked`，執行檔會在 `target/release/`。各類改動的測試與交付條件見 [AGENTS.md](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md)。
+
+### 隔離驗收
+
+在 macOS 或 Linux 的儲存庫根目錄，先完成上面的建置，再執行下列命令。這個例子建立一筆 **42 Token** 的假 Codex 紀錄，讓你在沒有真實對話的情況下驗證整條收集流程。請選一個未使用的本機埠，下例用 `39103`。
 
 ```bash
-bash tests/install-systemd.test.sh
+(
+  set -eu
+  exe="$PWD/target/debug/token-usage-insights"
+  demo="$(mktemp -d)"
+  cd "$demo"
+  mkdir -p .codex/sessions
+  cat > .codex/sessions/rollout-2026-09-11T10-00-00-demo.jsonl <<'JSONL'
+{"timestamp":"2026-09-11T10:00:00Z","type":"session_meta","payload":{"id":"demo","originator":"codex_cli_rs","source":"cli","cwd":"/demo"}}
+{"timestamp":"2026-09-11T10:00:02Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":42,"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0,"total_tokens":42}}}}
+JSONL
+  exec env -i PATH="$PATH" HOME="$demo" INSIGHTS_DIR="$demo/db" \
+    TOKEN_USAGE_INSIGHTS_SERVICE=1 PORT=39103 "$exe" --no-auto-update
+)
 ```
 
-* * *
+`env -i` 排除既有來源設定，暫存家目錄和工作目錄避開預設日誌、舊資料庫與 `config.yaml`。`TOKEN_USAGE_INSIGHTS_SERVICE=1` 讓瀏覽器保持關閉。`--no-auto-update` 只停用程式自動更新，價格檔仍會獨立檢查。
 
-## 專案檔案
+等終端機顯示完成增量同步，另開一個終端機執行。第一個回應的 `initial_sync_completed` 應為 `true`，第二個回應的 `summary.total_tokens` 應為 `42`。等過下一輪同步後重查，仍應為 `42`。
 
-```text
-src/                 Rust 後端、API、SQLite 同步、價格與時間軸解析
-static/              前端 HTML、JavaScript、CSS 與圖片資產
-shell/               Bash/PowerShell Status Line collector 與 systemd 服務範本
-scripts/             Linux/macOS、Windows 安裝與 Windows smoke test
-prices/              官方價格檔，每天由 GitHub Actions 核對並發布
-pricing.csv          舊版模型價格表，只為相容舊版的更新程式而保留
+```bash
+curl -fsS http://127.0.0.1:39103/api/version
+curl -fsS http://127.0.0.1:39103/api/codex/usage/2026-09-11
 ```
 
-* * *
+也可以開啟[範例日報](http://localhost:39103/?agent=codex&tab=daily&date=2026-09-11)核對畫面，應看到 `/demo`、1 個會話與當日累積 42 Token。範例只有用量事件，開啟會話時沒有對話訊息。回到第一個終端機按 `Ctrl+C`，測試資料留在暫存目錄。Windows 的多來源隔離範例見 [tests/device_sync.rs](https://github.com/es94111/TokenUsageInsights/blob/main/tests/device_sync.rs)。
+
+### CI 驗證
+
+[CI and Release](https://github.com/es94111/TokenUsageInsights/blob/main/.github/workflows/release.yml) 對送往 `main` 的 PR 與主線推送檢查格式、Clippy、前端、版本與發行說明，並在四個平台建置、安裝及驗證價格 API 和 SQLite。只有 `docs/`、`tasks/`、`public/` 下的變更可略過此流程，根目錄 Markdown 仍會觸發。原生面板另行測試與包裝。
+
+### 維護者發行
+
+新版本合併進 `main` 且檢查通過後，工作流程會用該次驗證過的壓縮檔建立標籤、`SHA256SUMS` 與 GitHub Release。已發行的版本只做檢查。本專案不發布到 npm。完整步驟見[發版驗收](https://github.com/es94111/TokenUsageInsights/blob/main/AGENTS.md#僅在獲授權發版時)。
 
 ## 畫面展示
 
-![Token 戰情室每日看板](screenshots/codex-daily-2026-07-07-desktop-chrome.png)
+![Codex 每日用量看板](https://raw.githubusercontent.com/es94111/TokenUsageInsights/main/screenshots/codex-daily-2026-07-07-desktop-chrome.png)
 
-![Token 戰情室月度看板](screenshots/codex-daily-2026-07-07.png)
-
-![Token 戰情室 Session 時間軸](screenshots/codex-daily-2026-07-07-desktop-chrome.png)
+[MIT 授權](LICENSE)

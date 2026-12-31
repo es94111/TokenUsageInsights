@@ -126,7 +126,7 @@ Windows ではデフォルトで次のネイティブパスを使用します：
 ### ネイティブデスクトップパネル（macOS）
 
 - ブラウザーもポートも使わないデスクトップアプリです。レポート、会話、検索、インポートとエクスポートは Web ダッシュボードと同じで、同時に使えます
-- [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest) から `Token-Panel-<tag>-macos-arm64.zip` をダウンロードし、展開して「アプリケーション」に移動してから開きます
+- [Releases](https://github.com/es94111/TokenUsageInsights/releases) から `Token-Panel-<tag>-macos-arm64.zip` をダウンロードし、展開して「アプリケーション」に移動してから開きます
 - Apple シリコンと macOS 15 以降が必要です。Windows と Linux にはまだ対応していません
 - バックグラウンドの収集と自動更新は引き続きダッシュボードが行います。パネルの新しいバージョンは再度ダウンロードしてください
 
@@ -905,14 +905,14 @@ token-usage-insights update --check
 # 最新バージョンへの自動更新（--force、--target-version にも対応）
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.15.2
+token-usage-insights update --target-version v1.15.3
 ```
 
 環境変数でバージョンとインストール先を指定できます（すべて任意）：
 
 | 変数 | 対応プラットフォーム | 説明 |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.15.2` のようなインストール対象の Release tag。デフォルトは `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | `v1.15.3` のようなインストール対象の Release tag。デフォルトは `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | `install.sh` に渡すインストールディレクトリ |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | `install.sh` に渡す実行ファイルリンクディレクトリ |
 

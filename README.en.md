@@ -126,7 +126,7 @@ Drive letters, paths containing spaces or non-ASCII characters, and UNC paths ar
 ### Native desktop panel (macOS)
 
 - A desktop app that needs no browser and opens no port. Reports, conversations, search, import and export match the web dashboard, and both can run at the same time
-- Download `Token-Panel-<tag>-macos-arm64.zip` from [Releases](https://github.com/es94111/TokenUsageInsights/releases/latest), unzip it, move it to Applications and open it
+- Download `Token-Panel-<tag>-macos-arm64.zip` from [Releases](https://github.com/es94111/TokenUsageInsights/releases), unzip it, move it to Applications and open it
 - Requires Apple silicon and macOS 15 or later; Windows and Linux are not available yet
 - The dashboard still handles background collection and automatic updates; download the panel again when a new version is out
 
@@ -905,14 +905,14 @@ token-usage-insights update --check
 # Self-update to the latest release (also supports --force and --target-version)
 token-usage-insights update
 token-usage-insights update --force
-token-usage-insights update --target-version v1.15.2
+token-usage-insights update --target-version v1.15.3
 ```
 
 Environment variables can control the version and installation paths (all optional):
 
 | Variable | Platforms | Description |
 | --- | --- | --- |
-| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.15.2`; defaults to `latest` |
+| `TOKEN_USAGE_INSIGHTS_VERSION` | Linux / macOS / Windows | Release tag to install, such as `v1.15.3`; defaults to `latest` |
 | `TOKEN_USAGE_INSIGHTS_INSTALL_DIR` | Linux / macOS | Installation directory, passed to `install.sh` |
 | `TOKEN_USAGE_INSIGHTS_BIN_DIR` | Linux / macOS | Executable-link directory, passed to `install.sh` |
 
