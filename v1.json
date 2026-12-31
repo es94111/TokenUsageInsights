@@ -1,4 +1,4 @@
-{"schema":1,"revision":3,"generated_at":"2026-12-30T17:16:41.723Z",
+{"schema":1,"revision":4,"generated_at":"2026-12-31T17:29:17.998Z",
 "aliases": {
 "gpt-reserve": "openai/gpt-5.6-luna",
 "gpt-daybreak-blue": "openai/gpt-daybreak-blue-latest",
@@ -198,6 +198,7 @@
 "ollama-cloud/kimi-k2.7-code": {"periods":[{"rates":[{"input":0.95,"output":4,"cache_read":0.19}],"source":"models.dev 與 官方頁面"}]},
 "ollama-cloud/kimi-k3": {"periods":[{"rates":[{"input":3,"output":15,"cache_read":0.3}],"source":"models.dev 與 官方頁面"}]},
 "ollama-cloud/kimi-k3.1-pro": {"periods":[{"rates":[{"input":2,"output":10,"cache_read":0.2}],"source":"models.dev 與 官方頁面"}]},
+"ollama-cloud/kimi-k3.2-flash": {"periods":[{"uncertain":["2020-01-01T00:00:00Z","2026-12-31T17:29:17.998Z"],"rates":[{"input":0.3,"output":1.2,"cache_read":0.006}],"source":"models.dev 與 官方頁面"}]},
 "ollama-cloud/mimo-v2.6-flash": {"periods":[{"rates":[{"input":0.14,"output":0.28,"cache_read":0.0028}],"source":"models.dev 與 官方頁面"}]},
 "ollama-cloud/mimo-v2.6-pro": {"periods":[{"rates":[{"input":0.435,"output":0.87,"cache_read":0.0036}],"source":"models.dev 與 官方頁面"}]},
 "ollama-cloud/minimax-m3": {"periods":[{"rates":[{"input":0.6,"output":2.4,"cache_read":0.12}],"source":"models.dev 與 官方頁面"}]},
