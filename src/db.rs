@@ -16103,7 +16103,8 @@ mod tests {
     fn codex_fixture(name: &str) -> (PathBuf, PathBuf) {
         let unique = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!("{name}-{}-{unique}", std::process::id()));
-        let day = root.join("sessions/2026/12/09");
+        // 模擬掃描器逐層走訪的原生路徑。SQLite 的文字鍵會區分 Windows 的兩種分隔符。
+        let day = root.join("sessions").join("2026").join("12").join("09");
         fs::create_dir_all(&day).unwrap();
         (root, day)
     }
