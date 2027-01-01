@@ -7,6 +7,7 @@ import {
   createSessionChatSearch,
   filterEntriesBySessionIdentity,
   matchesSessionIdentity,
+  nextAvailableHit,
   nextSessionSearchDisplayState,
   nextSessionSearchRunState,
   nextSessionSearchSearchedFingerprint,
@@ -64,6 +65,17 @@ test('session chat search returns a bounded excerpt around a match beyond the me
   assert.equal(excerpt.before, '…' + '👋'.repeat(47) + ' ');
   assert.equal(excerpt.match, '最後一段');
   assert.equal(excerpt.after, ' ' + '界'.repeat(47) + '…');
+});
+
+test('search skips unavailable segments in both directions and keeps event zero reachable', () => {
+  const hits = [null, 0, null, 5, null].map(item_index => ({ item_index }));
+  assert.equal(nextAvailableHit(hits, -1, 1), 1);
+  assert.equal(nextAvailableHit(hits, 1, 1), 3);
+  assert.equal(nextAvailableHit(hits, 1, -1), 3);
+  assert.equal(nextAvailableHit(hits, 3, 1), 1);
+  assert.equal(nextAvailableHit(hits, -1, -1), 3);
+  assert.equal(nextAvailableHit([{ item_index: null }], -1, 1), -1);
+  assert.equal(nextAvailableHit([], -1, -1), -1);
 });
 
 const mixedTimestampSessions = [

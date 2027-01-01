@@ -1135,27 +1135,6 @@ fn vscode_value_text(value: &serde_json::Value) -> String {
     }
 }
 
-fn codex_text_from_content(content: &serde_json::Value) -> String {
-    if let Some(text) = content.as_str() {
-        return text.to_string();
-    }
-
-    let mut parts = Vec::new();
-    if let Some(items) = content.as_array() {
-        for item in items {
-            match item.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                "input_text" | "output_text" | "text" => {
-                    if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
-                        parts.push(text.to_string());
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    parts.join("\n")
-}
-
 fn codex_tool_arguments(payload: &serde_json::Value) -> serde_json::Value {
     let args = payload
         .get("arguments")
@@ -1175,24 +1154,51 @@ pub fn parse_codex_timeline(
     timeline: &mut Vec<TimelineItem>,
     metadata: &mut HashMap<String, serde_json::Value>,
 ) {
+    let _ = parse_codex_timeline_checked(reader, db_entries, timeline, metadata, false);
+}
+
+/// 回傳是否至少有一筆可讀事件且沒有略過損壞行。部分內容只能證明輪次的下限。
+pub(crate) fn parse_codex_timeline_checked(
+    mut reader: impl BufRead,
+    db_entries: &HashMap<u32, (TokenStats, String)>,
+    timeline: &mut Vec<TimelineItem>,
+    metadata: &mut HashMap<String, serde_json::Value>,
+    compressed: bool,
+) -> std::io::Result<bool> {
+    let mut saw_event = false;
+    let mut skipped_line = false;
     let mut current_model = "GPT-5.3-Codex".to_string();
     let mut current_turn_no = 0u32;
     let mut next_agent_turn_no = 1u32;
     let mut tool_calls_map: HashMap<String, usize> = HashMap::new();
-    let mut seen_user_messages: HashSet<String> = HashSet::new();
+    let mut seen_user_messages = crate::db::CodexPrompts::default();
     let mut seen_agent_messages: HashSet<String> = HashSet::new();
     let mut emitted_turn_tokens: HashSet<u32> = HashSet::new();
     let mut reasoning_effort: Option<String> = None;
 
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(_) => continue,
-        };
-        let event: serde_json::Value = match serde_json::from_str(&line) {
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        // Keep decoding errors distinct from EOF so a truncated frame never
+        // replaces the searchable documents from a complete segment.
+        if reader.read_until(b'\n', &mut bytes)? == 0 {
+            break;
+        }
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let event: serde_json::Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
-            Err(_) => continue,
+            Err(error) if compressed => {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, error));
+            }
+            // Live JSONL can end with a partially written line.
+            Err(_) => {
+                skipped_line = true;
+                continue;
+            }
         };
+        saw_event = true;
 
         let event_type = event.get("type").and_then(|t| t.as_str()).unwrap_or("");
         let timestamp = event
@@ -1280,9 +1286,7 @@ pub fn parse_codex_timeline(
                         .and_then(|message| message.as_str())
                         .unwrap_or("")
                         .to_string();
-                    if !prompt.trim().is_empty()
-                        && seen_user_messages.insert(format!("{}:{}", timestamp, prompt))
-                    {
+                    if seen_user_messages.observe(&timestamp, &prompt) {
                         current_turn_no += 1;
                         next_agent_turn_no = current_turn_no;
                         timeline.push(TimelineItem::UserPrompt {
@@ -1348,13 +1352,13 @@ pub fn parse_codex_timeline(
                     let Some(content) = payload.get("content") else {
                         continue;
                     };
-                    let message = codex_text_from_content(content);
+                    let message = crate::db::codex_content_to_text(content);
                     if message.trim().is_empty() {
                         continue;
                     }
 
                     match role {
-                        "user" if seen_user_messages.insert(format!("{timestamp}:{message}")) => {
+                        "user" if seen_user_messages.observe(&timestamp, &message) => {
                             current_turn_no += 1;
                             next_agent_turn_no = current_turn_no;
                             timeline.push(TimelineItem::UserPrompt {
@@ -1482,6 +1486,7 @@ pub fn parse_codex_timeline(
         "selected_model".to_string(),
         serde_json::Value::String(current_model),
     );
+    Ok(saw_event && !skipped_line)
 }
 
 fn claude_text_from_content(content: &serde_json::Value) -> String {

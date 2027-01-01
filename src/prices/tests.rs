@@ -194,7 +194,7 @@ fn peak_hours_apply_on_weekdays_only() {
 }
 
 #[test]
-fn only_exact_names_and_registered_aliases_are_priced() {
+fn full_names_and_registered_aliases_are_priced() {
     let index = index();
     // 預期：鍵與每百萬輸入 token 的價格；`None` 代表未計價。
     let cases = [
@@ -382,6 +382,79 @@ fn guesses_are_marked_as_estimates() {
         index.price(&merged).unwrap().doubts,
         [Doubt::MergedRequests]
     );
+}
+
+#[test]
+fn gpt_shorthand_preserves_provider_dates_and_context_tiers() {
+    let index = index();
+    let charge = |agent, model, time, prompt: u64| {
+        index.price(&usage(
+            agent,
+            model,
+            time,
+            Tokens {
+                input: prompt - 100_000,
+                cache_read: 100_000,
+                output: 1_000,
+                ..Tokens::default()
+            },
+        ))
+    };
+    for (time, prompt, usd) in [
+        ("2026-08-10T00:00:00Z", 272_000, 0.94),
+        ("2026-08-10T00:00:00Z", 272_001, 1.865_01),
+        ("2026-09-10T00:00:00Z", 272_000, 0.748),
+        ("2026-12-10T00:00:00Z", 272_001, 1.865_01),
+    ] {
+        for name in ["5.6-sol", "openai/5.6-sol", "openai-codex/5.6-sol"] {
+            let found = charge("codex", name, time, prompt).unwrap();
+            assert_eq!(found.key, "openai/gpt-5.6-sol");
+            assert_eq!(found.usd(), usd);
+        }
+    }
+    let date = "2026-12-10T00:00:00Z";
+    for (agent, name, key) in [
+        ("", "5.6-sol", "openai/gpt-5.6-sol"),
+        ("copilot", "5.6-sol", "github-copilot/gpt-5.6-sol"),
+        (
+            "codex",
+            "github-copilot/5.6-sol",
+            "github-copilot/gpt-5.6-sol",
+        ),
+    ] {
+        assert_eq!(charge(agent, name, date, 200_000).unwrap().key, key);
+    }
+    for name in ["google/5.6-sol", "unknown/5.6-sol", "5.6-unknown", "5.6"] {
+        assert_eq!(
+            charge("codex", name, date, 200_000).unwrap_err(),
+            Unpriced::UnknownModel
+        );
+    }
+    let mut book = index.book().clone();
+    book.models.insert(
+        "openai/gpt-5-6-sol".to_string(),
+        book.models["openai/gpt-5.6-sol"].clone(),
+    );
+    let collision = PriceIndex::new(book);
+    assert_eq!(
+        collision
+            .price(&usage("codex", "5.6-sol", date, MILLION_OUTPUT))
+            .unwrap_err(),
+        Unpriced::UnknownModel
+    );
+}
+
+#[test]
+fn gpt_shorthand_matches_full_name_provider_fallback_and_confidence() {
+    let mut book = index().book().clone();
+    book.models.remove("github-copilot/gpt-5.6-sol");
+    let index = PriceIndex::new(book);
+    for agent in ["copilot", "cursor", ""] {
+        let charge =
+            |model| index.price(&usage(agent, model, "2026-09-10T00:00:00Z", MILLION_OUTPUT));
+        assert_eq!(charge("5.6-sol"), charge("gpt-5.6-sol"), "{agent}");
+        assert!(charge("5.6-sol").is_ok(), "{agent}");
+    }
 }
 
 #[test]

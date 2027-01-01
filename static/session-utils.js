@@ -1,5 +1,19 @@
 import { parseUsageTimestamp } from './time-utils.js?v=1';
 
+// 缺段仍可顯示索引摘要，只有時間軸上實際存在的事件能開啟。
+export function canOpenHit(hit) {
+  return Number.isSafeInteger(hit?.item_index) && hit.item_index >= 0;
+}
+
+export function nextAvailableHit(hits, current, step) {
+  let index = current < 0 && step < 0 ? 0 : current;
+  for (let i = 0; i < hits.length; i++) {
+    index = (index + step + hits.length) % hits.length;
+    if (canOpenHit(hits[index])) return index;
+  }
+  return -1;
+}
+
 function getSessionSortValue(session, sortColumn) {
   const value = session?.[sortColumn];
   if (sortColumn === 'timestamp') {

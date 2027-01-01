@@ -238,4 +238,19 @@ async fn custom_prices_and_aliases_drive_daily_cost_estimates() {
         1,
         "runtime warnings must be reported once: {log}"
     );
+
+    server.write_config("pricing:\n  models:\n    duotify-dev: '5.6-sol'\n");
+    let (status, shorthand) =
+        json(&client, format!("{}/api/claude/usage/{DATE}", server.url)).await;
+    assert_eq!(status, 200);
+    // 1M 輸入、1M 輸出，整筆套用 9 月生效的 Sol 長上下文費率。
+    let cost = model_cost(&shorthand, "duotify-dev");
+    assert!((cost - 38.0).abs() < 1e-9, "{shorthand}");
+    server.write_config("pricing:\n  models:\n    duotify-dev: 'openai/gpt-5.6-sol'\n");
+    let (status, explicit) = json(&client, format!("{}/api/claude/usage/{DATE}", server.url)).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        model_cost(&shorthand, "duotify-dev"),
+        model_cost(&explicit, "duotify-dev")
+    );
 }

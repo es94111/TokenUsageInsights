@@ -1,9 +1,9 @@
-use rusqlite::{params, types::Value as SqlValue, Connection};
+use rusqlite::{params, types::Value as SqlValue, Connection, OptionalExtension};
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     time::UNIX_EPOCH,
 };
@@ -12,7 +12,7 @@ use crate::{
     db,
     reporting::group_sessions,
     session_details::{read_transcripts, TurnStats},
-    session_files::{resolve_session_files, SessionFileResolutionContext},
+    session_files::{resolve_session_files, SessionFile, SessionFileResolutionContext},
     timeline::TimelineItem,
 };
 
@@ -38,7 +38,7 @@ pub struct SessionSearchResponse {
 struct SearchableSession {
     session_id: String,
     assistant_type: String,
-    transcripts: Vec<String>,
+    transcripts: Vec<db::SessionTranscript>,
     source_kind: String,
     source_dir_key: Option<String>,
     parent_session_id: Option<String>,
@@ -71,7 +71,12 @@ fn build_searchable_sessions(
         let mut model = None;
         for entry in entries {
             let path = entry.transcript_path.clone();
-            db::add_transcript(&mut transcripts, &identity.assistant_type, path);
+            db::add_transcript(
+                &mut transcripts,
+                &identity.assistant_type,
+                path,
+                entry.turn_no,
+            );
             if entry.agent_nickname.is_some() {
                 agent_nickname = entry.agent_nickname.clone();
             }
@@ -93,17 +98,6 @@ fn build_searchable_sessions(
         }
     })
     .collect()
-}
-
-/// 只看文字時不需要用量。
-fn without_stats<'a>(
-    files: &'a [(Option<&str>, PathBuf)],
-    none: &'a TurnStats,
-) -> Vec<(&'a Path, &'a TurnStats)> {
-    files
-        .iter()
-        .map(|(_, path)| (path.as_path(), none))
-        .collect()
 }
 
 /// 要逐一讀取對話檔案，可能很久。`stop` 回傳 `true` 時不再讀下一個，結果不完整。
@@ -157,7 +151,7 @@ pub(crate) fn search_user_prompts(
             continue;
         }
 
-        let files = match resolve_session_files(
+        let mut files = match resolve_session_files(
             (&session.assistant_type, &session.session_id),
             &session.transcripts,
             &session.source_kind,
@@ -167,29 +161,33 @@ pub(crate) fn search_user_prompts(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(files) if files.iter().any(|(_, path)| path.exists()) => files,
+            Ok(files) if files.iter().any(|file| file.path.is_some()) => files,
             _ => {
                 unavailable_sessions += 1;
                 continue;
             }
         };
+        if session.assistant_type == "codex" {
+            skip_damaged_codex_files(&mut files, conn);
+        }
         let no_stats = TurnStats::new();
-        let (timeline, _) = match read_transcripts(
-            &session.assistant_type,
-            &session.source_kind,
-            &without_stats(&files, &no_stats),
+        let parsed = read_transcripts(
+            (&session.assistant_type, &session.source_kind),
+            &files,
+            |_| &no_stats,
+            &CodexTimelineHistory::default(),
             None,
-            session.agent_nickname.as_deref(),
-            session.model.as_deref(),
-        ) {
-            Ok(result) => result,
-            Err(_) => {
-                unavailable_sessions += 1;
-                continue;
-            }
+            (session.agent_nickname.as_deref(), session.model.as_deref()),
+        );
+        let Ok(parsed) = parsed else {
+            unavailable_sessions += 1;
+            continue;
         };
-
-        if timeline_matches_user_prompt(&timeline, normalized_query) {
+        if parsed.segments.iter().all(|part| part.last_turn.is_none()) {
+            unavailable_sessions += 1;
+            continue;
+        }
+        if timeline_matches_user_prompt(&parsed.items, normalized_query) {
             matches.push(SessionSearchMatch {
                 session_id: session.session_id,
                 assistant_type: session.assistant_type,
@@ -223,6 +221,8 @@ fn index_version(assistant: &str) -> i64 {
     match assistant {
         // 第 2 版：沒有文字的回覆也占一個位置。
         "pi" | "omp" | "grok" | "mcode" => 2,
+        // Codex 缺段時仍能搜尋，並保留每個片段的本地輪次。
+        "codex" => 2,
         _ => 1,
     }
 }
@@ -292,7 +292,7 @@ pub struct GlobalSearchHit {
     pub date: String,
     pub timestamp: String,
     pub turn_no: u32,
-    pub item_index: usize,
+    pub item_index: Option<usize>,
     pub content_kind: String,
     pub tool_name: Option<String>,
     pub snippet: String,
@@ -354,7 +354,7 @@ struct IndexedFileRecord {
     index_version: i64,
 }
 
-fn build_session_key(
+pub(crate) fn build_session_key(
     assistant_type: &str,
     source_kind: &str,
     source_dir_key: Option<&str>,
@@ -408,6 +408,286 @@ fn resolve_doc_timestamp_and_date(
         .unwrap_or(default_date)
         .to_string();
     (date, ts)
+}
+
+const DETACHED_ITEM_INDEX: i64 = -1;
+
+#[derive(Default)]
+pub(crate) struct CodexTimelineHistory {
+    pub(crate) segment_turns: HashMap<String, u32>,
+    indexed_prompts: HashMap<String, HashMap<String, Option<u32>>>,
+}
+
+impl CodexTimelineHistory {
+    /// An older index has global prompt numbers but no segment boundaries.
+    /// Existing prompts anchor a readable segment after an undocumented gap.
+    pub(crate) fn indexed_offset(&self, timeline: &[TimelineItem]) -> Option<u32> {
+        let mut offset = None;
+        for item in timeline {
+            if let TimelineItem::UserPrompt {
+                timestamp,
+                prompt,
+                turn_no,
+                ..
+            } = item
+            {
+                let indexed = self
+                    .indexed_prompts
+                    .get(timestamp.trim())
+                    .and_then(|prompts| prompts.get(&truncate_chars(prompt, MAX_PROMPT_CHARS)))
+                    .copied()
+                    .flatten();
+                if let Some(next) = indexed.and_then(|turn| turn.checked_sub(*turn_no)) {
+                    if offset.is_some_and(|first| first != next) {
+                        return None;
+                    }
+                    offset = Some(next);
+                }
+            }
+        }
+        offset
+    }
+}
+
+pub(crate) fn load_codex_timeline_history(
+    conn: &Connection,
+    session_key: &str,
+    files: &[SessionFile<'_>],
+) -> Result<CodexTimelineHistory, String> {
+    if files.len() <= 1 {
+        return Ok(CodexTimelineHistory::default());
+    }
+    let describe = |error: rusqlite::Error| format!("讀取 Codex 片段輪次失敗: {error}");
+    let mut history = CodexTimelineHistory::default();
+    // The native panel can open an older database in read-only mode.
+    let has_cache: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'search_codex_segments')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(describe)?;
+    if has_cache {
+        let mut query = conn
+            .prepare_cached(
+                "SELECT segment_key, last_turn FROM search_codex_segments WHERE session_key = ?1",
+            )
+            .map_err(describe)?;
+        let rows = query
+            .query_map([session_key], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(describe)?;
+        history.segment_turns = rows.collect::<Result<_, _>>().map_err(describe)?;
+        // 收集到建立索引之間，原檔就可能被搬走或只寫入部分內容。
+        // 用已知時間軸輪數補上缺段，不能假設 token_count 與使用者發問一一對應。
+        let mut turns = conn
+            .prepare_cached(
+                "SELECT timeline_turns FROM codex_transcript_state
+             WHERE path = ? AND timeline_turns IS NOT NULL",
+            )
+            .map_err(describe)?;
+        for file in files {
+            let (Some(transcript), Some(key)) = (file.transcript, file.segment_key()) else {
+                continue;
+            };
+            // 收集與索引都會更新這個計數。最後一次成功讀取的值可能是零。
+            let count = turns
+                .query_row([&transcript.path], |row| row.get::<_, u32>(0))
+                .optional()
+                .map_err(describe)?;
+            if let Some(count) = count {
+                history.segment_turns.insert(key, count);
+            }
+        }
+    }
+    if files.iter().all(|file| {
+        file.segment_key()
+            .is_some_and(|key| history.segment_turns.contains_key(&key))
+    }) {
+        return Ok(history);
+    }
+
+    let mut stmt = conn
+        .prepare_cached(
+            "SELECT timestamp, content, turn_no FROM search_documents
+         WHERE session_key = ?1 AND content_kind = 'user_prompt' AND turn_no > 0",
+        )
+        .map_err(describe)?;
+    let prompts = stmt
+        .query_map([session_key], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, u32>(2)?,
+            ))
+        })
+        .map_err(describe)?;
+    for row in prompts {
+        let (timestamp, content, turn) = row.map_err(describe)?;
+        history
+            .indexed_prompts
+            .entry(timestamp)
+            .or_default()
+            .entry(content)
+            .and_modify(|known| {
+                if *known != Some(turn) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(turn));
+    }
+    Ok(history)
+}
+
+fn detach_search_documents(conn: &Connection, session_key: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE search_documents SET item_index = ?2 WHERE session_key = ?1 AND item_index <> ?2",
+        params![session_key, DETACHED_ITEM_INDEX],
+    )
+}
+
+fn replace_search_documents(
+    tx: &Connection,
+    session_key: &str,
+    available: &HashSet<&str>,
+    missing: &HashSet<&str>,
+    docs: &[ExtractedSearchDocument],
+) -> rusqlite::Result<()> {
+    if missing.is_empty() {
+        tx.execute(
+            "DELETE FROM search_documents WHERE session_key = ?1",
+            [session_key],
+        )?;
+        return Ok(());
+    }
+
+    // v1.15.3 的索引沒有片段欄位。既有列只在同一筆事件重建時替換，
+    // 其他保留供搜尋，但失去跳轉目標。
+    let current: HashSet<_> = docs
+        .iter()
+        .map(|doc| {
+            (
+                doc.timestamp.as_str(),
+                doc.content_kind,
+                doc.tool_name.as_deref(),
+                doc.content.as_str(),
+                doc.turn_no,
+            )
+        })
+        .collect();
+    let mut delete = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT id, segment_key, timestamp, content_kind, tool_name, content, turn_no
+             FROM search_documents WHERE session_key = ?1",
+        )?;
+        let mut rows = stmt.query([session_key])?;
+        while let Some(row) = rows.next()? {
+            let key: Option<String> = row.get(1)?;
+            let replaced = if let Some(key) = key.as_deref() {
+                available.contains(key) || !missing.contains(key)
+            } else {
+                let timestamp: String = row.get(2)?;
+                let kind: String = row.get(3)?;
+                let tool: Option<String> = row.get(4)?;
+                let content: String = row.get(5)?;
+                current.contains(&(
+                    timestamp.as_str(),
+                    kind.as_str(),
+                    tool.as_deref(),
+                    content.as_str(),
+                    row.get(6)?,
+                ))
+            };
+            if replaced {
+                delete.push(row.get::<_, i64>(0)?);
+            }
+        }
+    }
+    for id in delete {
+        tx.execute("DELETE FROM search_documents WHERE id = ?1", [id])?;
+    }
+    detach_search_documents(tx, session_key)?;
+    Ok(())
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct CodexIndexSegment {
+    stored_path: String,
+    last_turn: u32,
+    resolved: Option<CodexIndexPath>,
+}
+
+#[derive(serde::Deserialize, Serialize)]
+struct CodexIndexPath {
+    path: std::path::PathBuf,
+    fingerprint: i64,
+    unreadable: bool,
+}
+
+/// 日報、時間軸與索引使用同一個不可讀判定。只有建立索引才需要保存整份檔案簽章。
+fn probe_codex_file(file: &SessionFile<'_>, conn: &Connection) -> Option<(i64, bool)> {
+    let path = file.path.as_deref()?;
+    let stored = file.transcript.map(|transcript| transcript.path.as_str());
+    let fingerprint = db::codex_transcript_fingerprint(&fs::metadata(path).ok()?);
+    let unreadable = db::codex_transcript_read_failed_at(conn, path, stored, fingerprint);
+    Some((fingerprint, unreadable))
+}
+
+pub(crate) fn skip_damaged_codex_files(files: &mut [SessionFile<'_>], conn: &Connection) {
+    for file in files {
+        if !matches!(probe_codex_file(file, conn), Some((_, false))) {
+            file.path = None;
+        }
+    }
+}
+
+fn codex_index_signature(
+    files: &mut [SessionFile<'_>],
+    conn: &Connection,
+) -> Vec<CodexIndexSegment> {
+    files
+        .iter_mut()
+        .map(|file| {
+            // 舊版或匯入的列可能只有解析得到的備援路徑。
+            let stored_path = file
+                .transcript
+                .map(|t| t.path.clone())
+                .or_else(|| file.path.as_ref().map(|p| p.to_string_lossy().into_owned()))
+                .unwrap_or_default();
+            let resolved = probe_codex_file(file, conn).and_then(|(fingerprint, unreadable)| {
+                Some(CodexIndexPath {
+                    path: file.path.clone()?,
+                    fingerprint,
+                    unreadable,
+                })
+            });
+            if resolved.as_ref().is_none_or(|path| path.unreadable) {
+                file.path = None;
+            }
+            CodexIndexSegment {
+                stored_path,
+                last_turn: file.transcript.map_or(0, |transcript| transcript.last_turn),
+                resolved,
+            }
+        })
+        .collect()
+}
+
+/// When a path disappears between scans, even a surviving segment may have
+/// moved in the timeline. Hide stale jump targets until the next sync.
+fn codex_index_paths_current(paths: &str) -> bool {
+    if let Ok(segments) = serde_json::from_str::<Vec<CodexIndexSegment>>(paths) {
+        !segments.is_empty()
+            && segments.iter().all(|segment| match &segment.resolved {
+                Some(resolved) => fs::metadata(&resolved.path).is_ok_and(|metadata| {
+                    db::codex_transcript_fingerprint(&metadata) == resolved.fingerprint
+                }),
+                None => !db::existing_transcript(segment.stored_path.clone().into()).exists(),
+            })
+    } else {
+        // The v1.15.3 index stored a newline-delimited list of resolved paths.
+        !paths.is_empty() && paths.lines().all(|path| Path::new(path).is_file())
+    }
 }
 
 fn compute_file_signature(source_kind: &str, filepath: &Path) -> Option<(i64, i64)> {
@@ -685,7 +965,8 @@ pub fn sync_search_index_with_cancel(
             continue;
         }
 
-        let files = match resolve_session_files(
+        let codex = session.assistant_type == "codex";
+        let mut files = match resolve_session_files(
             (&session.assistant_type, &session.session_id),
             &session.transcripts,
             &session.source_kind,
@@ -695,24 +976,37 @@ pub fn sync_search_index_with_cancel(
                 agent_nickname: session.agent_nickname.as_deref(),
             },
         ) {
-            Ok(files) if files.iter().any(|(_, path)| path.exists()) => files,
-            _ => continue,
+            Ok(files) if files.iter().any(|file| file.path.is_some()) => files,
+            _ => {
+                if codex && existing_map.contains_key(&session_key) {
+                    // 不能沿用舊位置。將指紋標記為失效，原檔原封不動回來時仍會重建。
+                    let tx = conn.transaction().map_err(|e| e.to_string())?;
+                    detach_search_documents(&tx, &session_key).map_err(|e| e.to_string())?;
+                    tx.execute("UPDATE search_indexed_files SET index_version = 0 WHERE session_key = ?1 AND index_version <> 0", [&session_key])
+                        .map_err(|e| e.to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                }
+                continue;
+            }
         };
 
-        let signatures =
-            (files.iter()).map(|(_, path)| compute_file_signature(&session.source_kind, path));
-        let Some(signatures) = signatures.collect::<Option<Vec<_>>>() else {
-            continue;
+        let (file_path_str, file_size, file_mtime) = if codex {
+            // 記錄每個片段自己的指紋，其他片段的時間與大小不會掩蓋它的變更。
+            let signature = codex_index_signature(&mut files, conn);
+            (
+                serde_json::to_string(&signature).map_err(|error| error.to_string())?,
+                0,
+                0,
+            )
+        } else {
+            let Some(path) = files.iter().find_map(|file| file.path.as_deref()) else {
+                continue;
+            };
+            let Some((size, mtime)) = compute_file_signature(&session.source_kind, path) else {
+                continue;
+            };
+            (path.to_string_lossy().into_owned(), size, mtime)
         };
-        let file_size = signatures
-            .iter()
-            .fold(0i64, |sum, file| sum.saturating_add(file.0));
-        let file_mtime = signatures.iter().map(|file| file.1).max().unwrap_or(0);
-        let paths: Vec<_> = files
-            .iter()
-            .map(|(_, path)| path.to_string_lossy())
-            .collect();
-        let file_path_str = paths.join("\n");
 
         if let Some(existing) = existing_map.get(&session_key) {
             if existing.index_version == index_version(&session.assistant_type)
@@ -744,27 +1038,60 @@ pub fn sync_search_index_with_cancel(
         }
 
         let no_stats = TurnStats::new();
-        let Ok((timeline, _)) = read_transcripts(
-            &session.assistant_type,
-            &session.source_kind,
-            &without_stats(&files, &no_stats),
+        let cached_turns = if codex && files.len() > 1 {
+            load_codex_timeline_history(conn, &session_key, &files)?
+        } else {
+            CodexTimelineHistory::default()
+        };
+        let Ok(parsed) = read_transcripts(
+            (&session.assistant_type, &session.source_kind),
+            &files,
+            |_| &no_stats,
+            &cached_turns,
             None,
-            session.agent_nickname.as_deref(),
-            session.model.as_deref(),
+            (session.agent_nickname.as_deref(), session.model.as_deref()),
         ) else {
             continue;
         };
-
-        let docs = extract_search_documents(&timeline, &session.date, &session.last_timestamp);
+        let docs = extract_search_documents(&parsed.items, &session.date, &session.last_timestamp);
+        let mut available = HashSet::new();
+        let mut missing = HashSet::new();
+        let mut segment_keys = vec![None; parsed.items.len()];
+        let segment_names: Vec<_> = files
+            .iter()
+            .map(|file| codex.then(|| file.segment_key()).flatten())
+            .collect();
+        for (segment, key) in parsed.segments.iter().zip(&segment_names) {
+            if let Some(key) = key.as_deref() {
+                if segment.last_turn.is_some() {
+                    available.insert(key);
+                    segment_keys[segment.item_indices.clone()].fill(Some(key));
+                } else {
+                    missing.insert(key);
+                }
+            }
+        }
 
         let tx = conn
             .transaction()
             .map_err(|e| format!("開啟搜尋索引交易失敗: {e}"))?;
-        tx.execute(
-            "DELETE FROM search_documents WHERE session_key = ?1",
-            params![session_key],
-        )
-        .map_err(|e| format!("清除舊搜尋文件失敗: {e}"))?;
+        replace_search_documents(&tx, &session_key, &available, &missing, &docs)
+            .map_err(|e| format!("替換搜尋文件失敗: {e}"))?;
+        for ((segment, key), file) in parsed.segments.iter().zip(&segment_names).zip(&files) {
+            let (Some(last_turn), Some(key), Some(transcript)) =
+                (segment.last_turn, key, file.transcript)
+            else {
+                continue;
+            };
+            db::record_codex_indexed_turns(
+                &tx,
+                &session_key,
+                key,
+                &transcript.path,
+                last_turn,
+                segment.complete,
+            )?;
+        }
 
         {
             let mut insert_stmt = tx
@@ -772,8 +1099,8 @@ pub fn sync_search_index_with_cancel(
                     "INSERT INTO search_documents (
                         session_key, assistant_type, session_id, source_kind,
                         source_dir_key, parent_session_id, date, timestamp,
-                        turn_no, item_index, content_kind, tool_name, content
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                        turn_no, item_index, content_kind, tool_name, content, segment_key
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                 )
                 .map_err(|e| format!("準備寫入搜尋文件失敗: {e}"))?;
 
@@ -795,6 +1122,7 @@ pub fn sync_search_index_with_cancel(
                         doc.content_kind,
                         doc.tool_name,
                         doc.content,
+                        segment_keys[doc.item_index],
                     ])
                     .map_err(|e| format!("寫入搜尋文件失敗: {e}"))?;
             }
@@ -853,9 +1181,14 @@ pub fn sync_search_index_with_cancel(
             for stale_key in stale_keys {
                 tx.execute(
                     "DELETE FROM search_documents WHERE session_key = ?1",
-                    params![stale_key],
+                    params![&stale_key],
                 )
                 .map_err(|e| format!("清除孤兒搜尋文件失敗: {e}"))?;
+                tx.execute(
+                    "DELETE FROM search_codex_segments WHERE session_key = ?1",
+                    [&stale_key],
+                )
+                .map_err(|e| format!("清除孤兒片段輪次失敗: {e}"))?;
                 tx.execute(
                     "DELETE FROM search_indexed_files WHERE session_key = ?1",
                     params![stale_key],
@@ -1032,7 +1365,8 @@ pub fn search_global_content(
     let select_sql = format!(
         "SELECT d.session_id, f.session_name, d.assistant_type, d.source_kind,
                 d.source_dir_key, d.parent_session_id, f.cwd, d.date, d.timestamp,
-                d.turn_no, d.item_index, d.content_kind, d.tool_name, d.content
+                d.turn_no, d.item_index, d.content_kind, d.tool_name, d.content,
+                d.session_key, f.file_path
          {from_and_where}
          ORDER BY d.timestamp DESC, d.id DESC
          LIMIT ? OFFSET ?"
@@ -1046,6 +1380,7 @@ pub fn search_global_content(
         .map_err(|e| format!("執行全域搜尋查詢失敗: {e}"))?;
 
     let mut results = Vec::new();
+    let mut current_paths = HashMap::new();
     while let Some(row) = rows
         .next()
         .map_err(|e| format!("讀取全域搜尋結果列失敗: {e}"))?
@@ -1057,10 +1392,24 @@ pub fn search_global_content(
             build_snippet_parts(&content, query_trimmed, SNIPPET_CONTEXT_CHARS);
         let snippet = format!("{snippet_before}{snippet_match}{snippet_after}");
 
+        let assistant_type: String = row.get(2).map_err(|e| e.to_string())?;
+        let mut item_index =
+            usize::try_from(row.get::<_, i64>(10).map_err(|e| e.to_string())?).ok();
+        if assistant_type == "codex" && item_index.is_some() {
+            let session_key: String = row.get(14).map_err(|e| e.to_string())?;
+            // LEFT JOIN 可能只找到舊的搜尋文件，沒有任何檔案中繼資料可比對。
+            let paths: Option<String> = row.get(15).map_err(|e| e.to_string())?;
+            if !*current_paths
+                .entry(session_key)
+                .or_insert_with(|| paths.as_deref().is_some_and(codex_index_paths_current))
+            {
+                item_index = None;
+            }
+        }
         results.push(GlobalSearchHit {
             session_id: row.get(0).map_err(|e| e.to_string())?,
             session_name: row.get(1).map_err(|e| e.to_string())?,
-            assistant_type: row.get(2).map_err(|e| e.to_string())?,
+            assistant_type,
             source_kind: row.get(3).map_err(|e| e.to_string())?,
             source_dir_key: if raw_source_dir_key.is_empty() {
                 None
@@ -1076,10 +1425,7 @@ pub fn search_global_content(
             date: row.get(7).map_err(|e| e.to_string())?,
             timestamp: row.get(8).map_err(|e| e.to_string())?,
             turn_no: row.get::<_, i64>(9).map_err(|e| e.to_string()).unwrap_or(0) as u32,
-            item_index: row
-                .get::<_, i64>(10)
-                .map_err(|e| e.to_string())
-                .unwrap_or(0) as usize,
+            item_index,
             content_kind: row.get(11).map_err(|e| e.to_string())?,
             tool_name: row.get(12).map_err(|e| e.to_string())?,
             snippet,
@@ -1580,6 +1926,102 @@ mod tests {
     }
 
     #[test]
+    fn orphaned_codex_search_documents_keep_the_excerpt_without_a_jump() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO search_documents (session_key, assistant_type, session_id, source_kind,
+                date, timestamp, turn_no, item_index, content_kind, content)
+             VALUES ('s', 'codex', 's', 'legacy', '2026-12-01', '2026-12-01T01:00:00Z', 1, 0, 'user_prompt', 'unlinked')",
+            [],
+        ).unwrap();
+        let hits = search_global_content(
+            &conn,
+            &GlobalSearchParams {
+                assistant: "codex".into(),
+                query: "unlinked".into(),
+                scopes: vec!["user_prompt".into()],
+                date_from: None,
+                date_to: None,
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(hits.results[0].snippet, "unlinked");
+        assert_eq!(hits.results[0].item_index, None);
+    }
+
+    #[test]
+    fn codex_resolved_fallback_is_fingerprinted_and_known_damage_skipped() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        let path = std::env::temp_dir().join(format!("rollout-{}.jsonl", uuid::Uuid::now_v7()));
+        write_codex_rollout(&path, "first");
+        let mut resolved = [SessionFile {
+            transcript: None,
+            path: Some(path.clone()),
+        }];
+        let signature =
+            serde_json::to_string(&codex_index_signature(&mut resolved, &conn)).unwrap();
+        assert!(codex_index_paths_current(&signature));
+        write_codex_rollout(&path, "second prompt");
+        assert!(!codex_index_paths_current(&signature));
+        let stored = db::SessionTranscript {
+            path: "alias/rollout.jsonl".into(),
+            last_turn: 1,
+        };
+        let fingerprint = db::codex_transcript_fingerprint(&fs::metadata(&path).unwrap());
+        conn.execute(
+            "INSERT INTO codex_transcript_state (path, fingerprint, complete, applied)
+                      VALUES (?1, ?2, 0, 0)",
+            params![stored.path, fingerprint],
+        )
+        .unwrap();
+        resolved[0].transcript = Some(&stored);
+        skip_damaged_codex_files(&mut resolved, &conn);
+        assert!(resolved[0].path.is_none());
+    }
+
+    #[test]
+    fn codex_turn_history_reads_legacy_database_without_segment_schema() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE search_documents (session_key TEXT, content_kind TEXT, timestamp TEXT, content TEXT, turn_no INT);
+             INSERT INTO search_documents VALUES ('s1', 'user_prompt', '2026-10-06T10:00:02Z', 'LaterNeedle', 3);",
+        ).unwrap();
+        let first = crate::db::SessionTranscript {
+            path: "rollout-first.jsonl".into(),
+            last_turn: 1,
+        };
+        let next = crate::db::SessionTranscript {
+            path: "rollout-next.jsonl".into(),
+            last_turn: 1,
+        };
+        let files = [
+            super::SessionFile {
+                transcript: Some(&first),
+                path: None,
+            },
+            super::SessionFile {
+                transcript: Some(&next),
+                path: Some(next.path.clone().into()),
+            },
+        ];
+        let history = super::load_codex_timeline_history(&conn, "s1", &files).unwrap();
+        assert!(history.segment_turns.is_empty());
+        assert_eq!(
+            history.indexed_offset(&[TimelineItem::UserPrompt {
+                timestamp: "2026-10-06T10:00:02Z".into(),
+                prompt: "LaterNeedle".into(),
+                turn_no: 1,
+                context: None,
+            }]),
+            Some(2)
+        );
+    }
+
+    #[test]
     fn global_search_sync_and_query_supports_fts5_short_queries_and_incremental_updates() {
         if crate::reporting::is_isolated_insights_test_child() {
             global_search_sync_and_query_body();
@@ -1894,6 +2336,29 @@ mod tests {
             params![continued.to_str().unwrap()],
         )
         .unwrap();
+        use std::io::Write as _;
+        let mut first = fs::OpenOptions::new()
+            .append(true)
+            .open(&rollout_1)
+            .unwrap();
+        writeln!(
+            first,
+            "{}",
+            serde_json::json!({
+                "timestamp": "2026-10-05T10:00:06.000Z",
+                "type": "event_msg",
+                "payload": { "type": "user_message", "message": "UnbilledNeedle" }
+            }),
+        )
+        .unwrap();
+        drop(first);
+        // 收集只讀到第一輪。建索引前又新增一輪，之後缺檔要沿用較新的索引計數。
+        conn.execute(
+            "INSERT INTO codex_transcript_state (path, timeline_turns, complete, applied)
+             VALUES (?1, 1, 1, 1)",
+            [rollout_1.to_str().unwrap()],
+        )
+        .unwrap();
         super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
         let session = crate::session_details::SessionRef {
             assistant: "codex".into(),
@@ -1908,7 +2373,7 @@ mod tests {
             .iter()
             .filter(|event| event.event_data["status_type"].as_str() == Some("session_start"));
         assert_eq!(starts.count(), 1);
-        for (word, turn, tokens) in [("UpdatedNeedle", 1, 110), ("LaterNeedle", 2, 707)] {
+        for (word, turn, tokens) in [("UpdatedNeedle", 1, 110), ("LaterNeedle", 3, 707)] {
             let hits = super::search_global_content(
                 &conn,
                 &super::GlobalSearchParams {
@@ -1925,7 +2390,7 @@ mod tests {
             assert_eq!(hits.total_matches, 1);
             let hit = &hits.results[0];
             assert_eq!(hit.turn_no, turn);
-            let after = &details.timeline[hit.item_index..];
+            let after = &details.timeline[hit.item_index.unwrap()..];
             assert!(after[0].event_data["prompt"]
                 .as_str()
                 .unwrap()
@@ -1937,15 +2402,128 @@ mod tests {
             assert_eq!(reply.unwrap().event_data["total_tokens"], tokens);
         }
 
-        // 舊檔案被清掉後，剩下的仍讀得到。
-        fs::remove_file(&rollout_1).unwrap();
-        let details = crate::session_details::read_session(&conn, &session).unwrap();
-        assert!(details.timeline.iter().any(|event| {
-            let prompt = event.event_data["prompt"].as_str().unwrap_or_default();
-            prompt.contains("LaterNeedle")
-        }));
-        fs::remove_file(&continued).unwrap();
-        let error = crate::session_details::read_session(&conn, &session).unwrap_err();
-        assert_eq!(error.reason(), Some("file_missing"));
+        // 三種缺檔路徑：已快取實際輪次、升級前只知道部分輪次、資料庫
+        // 內一個提示詞有多筆用量。三者都應沿用完整時間軸的原輪次。
+        let first_backup = rollout_dir.join("first-backup");
+        let next_backup = rollout_dir.join("next-backup");
+        let find = |conn: &rusqlite::Connection, word: &str| {
+            let mut hits = super::search_global_content(
+                conn,
+                &super::GlobalSearchParams {
+                    assistant: "codex".to_string(),
+                    query: word.to_string(),
+                    scopes: vec!["user_prompt".to_string()],
+                    date_from: None,
+                    date_to: None,
+                    limit: 50,
+                    offset: 0,
+                },
+            )
+            .unwrap();
+            assert_eq!(hits.total_matches, 1);
+            hits.results.remove(0)
+        };
+        for legacy_last_turn in [None, Some(1), Some(4)] {
+            if let Some(turn) = legacy_last_turn {
+                // 模擬 v1.15.3 原有的索引和檔案格式，缺檔發生在第一次重掃之前。
+                conn.execute("DELETE FROM codex_transcript_state", [])
+                    .unwrap();
+                conn.execute("DELETE FROM search_codex_segments", [])
+                    .unwrap();
+                conn.execute("UPDATE search_documents SET segment_key = NULL", [])
+                    .unwrap();
+                conn.execute(
+                    "UPDATE search_indexed_files SET file_path = ?1, index_version = 1 WHERE session_id = 's1'",
+                    [format!("{}\n{}", rollout_1.display(), continued.display())],
+                ).unwrap();
+                conn.execute(
+                    "UPDATE usage_entries SET turn_no = ?1 WHERE transcript_path = ?2",
+                    params![turn, rollout_1.to_str().unwrap()],
+                )
+                .unwrap();
+            }
+            fs::rename(&rollout_1, &first_backup).unwrap();
+            assert_eq!(
+                find(&conn, "LaterNeedle").item_index,
+                None,
+                "重掃前的舊位置也不能跳轉"
+            );
+            let details = crate::session_details::read_session(&conn, &session).unwrap();
+            assert_eq!(
+                details.timeline[0].event_data["status_type"],
+                "segment_missing"
+            );
+            assert!(
+                details.timeline.iter().any(|event| {
+                    event.event_type == "UserPrompt" && event.event_data["turn_no"] == 3
+                }),
+                "舊版資料庫在重掃之前也應保留原輪次"
+            );
+
+            super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+            let surviving = find(&conn, "LaterNeedle");
+            assert_eq!(surviving.turn_no, 3);
+            let event = &details.timeline[surviving.item_index.unwrap()];
+            assert_eq!(event.event_data["turn_no"], 3);
+            assert!(event.event_data["prompt"]
+                .as_str()
+                .unwrap()
+                .contains("LaterNeedle"));
+            for (word, turn) in [("UpdatedNeedle", 1), ("UnbilledNeedle", 2)] {
+                let missing = find(&conn, word);
+                assert_eq!(missing.turn_no, turn);
+                assert_eq!(missing.item_index, None);
+            }
+
+            // 壓縮檔仍在但解壓無法讀到結尾，先前的文件仍可搜尋。
+            let packed = rollout_dir.join("rollout-s1.jsonl.zst");
+            let bytes = fs::read(&first_backup).unwrap();
+            let frame = zstd::encode_all(bytes.as_slice(), 1).unwrap();
+            fs::write(&packed, &frame[..frame.len() - 1]).unwrap();
+            super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+            let details = crate::session_details::read_session(&conn, &session).unwrap();
+            assert_eq!(
+                details.timeline[0].event_data["status_type"],
+                "segment_missing"
+            );
+            assert_eq!(find(&conn, "UpdatedNeedle").item_index, None);
+            assert_eq!(find(&conn, "LaterNeedle").turn_no, 3);
+            fs::rename(
+                &packed,
+                rollout_dir.join(format!("damaged-backup-{legacy_last_turn:?}")),
+            )
+            .unwrap();
+            fs::rename(&continued, &next_backup).unwrap();
+            super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+            let error = crate::session_details::read_session(&conn, &session).unwrap_err();
+            assert_eq!(error.reason(), Some("file_missing"));
+            assert_eq!(find(&conn, "LaterNeedle").item_index, None);
+
+            fs::rename(&next_backup, &continued).unwrap();
+            fs::rename(&first_backup, &rollout_1).unwrap();
+            super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+            assert!(find(&conn, "UpdatedNeedle").item_index.is_some());
+            assert!(find(&conn, "LaterNeedle").item_index.is_some());
+            if legacy_last_turn.is_none() {
+                // 寫入中的 JSONL 只剩第一輪可讀，不能把已知的兩輪縮成一輪。
+                let full = fs::read_to_string(&rollout_1).unwrap();
+                let mut partial = full.lines().collect::<Vec<_>>();
+                *partial.last_mut().unwrap() = r#"{"timestamp":"unfinished"#;
+                fs::write(&rollout_1, partial.join("\n")).unwrap();
+                super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+                assert_eq!(find(&conn, "LaterNeedle").turn_no, 3);
+                fs::rename(&rollout_1, rollout_dir.join("partial-backup")).unwrap();
+                super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+                assert_eq!(find(&conn, "LaterNeedle").turn_no, 3);
+                // 重新讀到完整但零輪的內容時，舊輪數也不應一直累加。
+                fs::write(&rollout_1, r#"{"type":"session_meta","payload":{}}"#).unwrap();
+                super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+                fs::rename(&rollout_1, rollout_dir.join("zero-backup")).unwrap();
+                super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+                assert_eq!(find(&conn, "LaterNeedle").turn_no, 1);
+                fs::write(&rollout_1, full).unwrap();
+                super::sync_search_index_with_cancel(&mut conn, &|| false).unwrap();
+            }
+        }
     }
 }

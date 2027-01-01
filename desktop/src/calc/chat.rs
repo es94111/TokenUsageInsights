@@ -60,6 +60,7 @@ pub enum Known {
     Started,
     Ended,
     Compacted,
+    SegmentMissing,
 }
 
 #[derive(Debug)]
@@ -173,6 +174,9 @@ fn entry(event: usize, item: &SessionEvent) -> Option<Entry> {
     match item.event_type.as_str() {
         "ToolStep" => Some(made(Kind::Tools, tool(data))),
         "Reasoning" => detail(Kind::Reasoning, Label::Reasoning, text(data, "reasoning")),
+        "SystemStatus" if text(data, "status_type") == "segment_missing" => {
+            Some(made(Kind::System, Content::Known(Known::SegmentMissing)))
+        }
         "SystemStatus" => {
             let message = text(data, "message");
             let known = match message {
@@ -484,6 +488,19 @@ mod tests {
             metadata: Default::default(),
             timeline: timeline.collect(),
         })
+    }
+
+    #[test]
+    fn a_gap_is_visible_without_a_message_and_keeps_the_next_event_index() {
+        let rows = read(json!([
+            ["SystemStatus", {"status_type": "segment_missing"}],
+            ["UserPrompt", {"prompt": "continued"}],
+        ]));
+        assert!(matches!(
+            rows[0].content,
+            Content::Known(Known::SegmentMissing)
+        ));
+        assert_eq!(rows[1].event, 1);
     }
 
     #[test]

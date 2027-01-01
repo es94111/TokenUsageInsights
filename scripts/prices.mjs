@@ -11,7 +11,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { officialKey, parseGeminiProvider, parsePrice, parseTableProvider, stripMarkup } from './pricing-check.mjs';
+import { officialKey, openAIContextThreshold, parseGeminiProvider, parsePrice, parseTableProvider, stripMarkup } from './pricing-check.mjs';
 
 const LITELLM_URL = 'https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json';
 const feedUrl = (platform) => `https://models.dev/experimental/v2.0/providers/${platform}.json`;
@@ -166,14 +166,22 @@ const compact = (rate) => Object.fromEntries(Object.entries(rate).filter(([, val
   && (typeof value !== 'object' || Object.keys(value).length)));
 
 function openaiRates(md) {
-  const threshold = tokens(md.match(/requests with up to ([\d,.]+\s*[km]?) input tokens/i)?.[1]) + 1;
+  const threshold = openAIContextThreshold(md, { allowShort: true });
   return [['### Standard pricing data'], ['### Fast pricing data', 'fast']].flatMap(([heading, mode]) =>
     tableRows(md, heading).flatMap((row) => [['Short context'], ['Long context', true]].map(([band, long]) => {
       // 沒有長提示價格的模型另外列一張表，欄名沒有「Short context」。
       const plain = (name) => (long ? undefined : row[name[0].toUpperCase() + name.slice(1)]);
       const price = (name) => listedPrice(row[`${band} ${name}`] ?? plain(name));
+      const input = price('input');
+      const output = price('output');
+      const cached = price('cached input');
       const write = compact({ '30m': price('30m write'), '12h': price('12h write') });
-      return [row.Model, compact({ mode, min_prompt_tokens: long && threshold, input: price('input'), output: price('output'), cache_read: price('cached input'), cache_write: write })];
+      if (long && [input, output, cached, ...Object.values(write)].some((value) => value !== undefined)
+        && (threshold === null || threshold >= Number.MAX_SAFE_INTEGER)) {
+        throw new Error('讀不到唯一的 OpenAI 長提示門檻');
+      }
+      const minimum = long && threshold !== null ? threshold + 1 : undefined;
+      return [row.Model, compact({ mode, min_prompt_tokens: minimum, input, output, cache_read: cached, cache_write: write })];
     })));
 }
 

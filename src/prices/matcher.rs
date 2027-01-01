@@ -1,6 +1,6 @@
 //! 把記錄中的模型名稱對應到價格檔的鍵。
 //!
-//! 只接受完全相同或已登記的別名。可以移除的字尾是固定清單，而且每移除一個就重新
+//! 接受完整名稱、登記的別名與可唯一對應的 GPT 短名稱。可以移除的字尾是固定清單，而且每移除一個就重新
 //! 比對，所以 `gpt-5.1-codex-max` 這類名稱不會被拆壞。
 
 use super::{Charge, Doubt, Mode, PriceBook, Unpriced, Usage};
@@ -74,6 +74,15 @@ fn vendor(name: &str) -> Option<&'static str> {
         .map(|(_, platform)| *platform)
 }
 
+/// `5-6-sol` 等短名稱有明確的版本與型號，例如 `gpt-5.6-sol`。
+fn is_gpt_shorthand(name: &str) -> bool {
+    name.split_once('-').is_some_and(|(version, variant)| {
+        !version.is_empty()
+            && version.bytes().all(|byte| byte.is_ascii_digit())
+            && variant.bytes().any(|byte| byte.is_ascii_lowercase())
+    })
+}
+
 /// 工具本身就有提供這個廠牌的模型，不需要使用者另外接其他平台。
 fn offers(agent: &str, platform: &str) -> bool {
     match agent {
@@ -85,6 +94,34 @@ fn offers(agent: &str, platform: &str) -> bool {
         "mcode" => platform == "minimax",
         _ => false,
     }
+}
+
+fn price_candidates<'a>(
+    platform: Option<&'a str>,
+    agent: &str,
+    name: &'a str,
+) -> Vec<(&'a str, &'a str, Option<Doubt>)> {
+    let mut candidates: Vec<(&str, &str, Option<Doubt>)> = Vec::new();
+    match (platform, agent) {
+        (Some(platform), _) => candidates.push((platform, name, None)),
+        (None, "copilot") => {
+            candidates.push(("github-copilot", name, None));
+            // 不在 Copilot 清單的模型來自使用者自訂的供應商，記錄沒有寫明是哪一家。
+            candidates.push(("ollama-cloud", name, Some(Doubt::Platform)));
+            candidates.extend(vendor(name).map(|v| (v, name, Some(Doubt::Platform))));
+        }
+        (None, "cursor") => {
+            let plain = name.strip_prefix("cursor-").unwrap_or(name);
+            candidates.push(("cursor", name, None));
+            candidates.extend(vendor(plain).map(|v| (v, plain, None)));
+        }
+        // 用了工具沒有提供的模型，代表接了其他平台，記錄沒有寫明是哪一家。
+        (None, _) => candidates.extend(vendor(name).map(|platform| {
+            let doubt = (!offers(agent, platform)).then_some(Doubt::Platform);
+            (platform, name, doubt)
+        })),
+    }
+    candidates
 }
 
 /// 小寫，並把空格、`.`、`_`、`:` 統一成 `-`。數字不會黏在一起，因此 `gpt-62` 不等於
@@ -146,6 +183,8 @@ pub struct PriceIndex {
     book: PriceBook,
     /// `平台/標準化名稱` 對應到鍵。兩個模型標準化後同名但不同價時為 `None`。
     names: HashMap<String, Option<String>>,
+    /// 只在同一付費平台有唯一的完整 GPT 名稱時接受短名稱。
+    gpt_shorthands: HashMap<String, Option<String>>,
     aliases: HashMap<String, String>,
     /// 一份報表有數十萬列，但名稱只有數十種。
     found: Mutex<HashMap<(String, String), Result<Match, Unpriced>>>,
@@ -154,18 +193,28 @@ pub struct PriceIndex {
 impl PriceIndex {
     pub fn new(book: PriceBook) -> Self {
         let mut names: HashMap<String, Option<String>> = HashMap::new();
+        let mut gpt_shorthands = HashMap::new();
         for (key, prices) in &book.models {
             let Some((platform, model)) = key.split_once('/') else {
                 continue;
             };
+            let name = canonical(model);
             names
-                .entry(format!("{platform}/{}", canonical(model)))
+                .entry(format!("{platform}/{name}"))
                 .and_modify(|known| {
                     if known.as_ref().is_some_and(|k| book.models[k] != *prices) {
                         *known = None;
                     }
                 })
                 .or_insert_with(|| Some(key.clone()));
+            if let Some(short) = name.strip_prefix("gpt-").filter(|name| {
+                matches!(platform, "openai" | "github-copilot") && is_gpt_shorthand(name)
+            }) {
+                gpt_shorthands
+                    .entry(format!("{platform}/{short}"))
+                    .and_modify(|known| *known = None)
+                    .or_insert_with(|| Some(key.clone()));
+            }
         }
         let aliases = book
             .aliases
@@ -175,6 +224,7 @@ impl PriceIndex {
         Self {
             book,
             names,
+            gpt_shorthands,
             aliases,
             found: Mutex::default(),
         }
@@ -300,40 +350,32 @@ impl PriceIndex {
         }
 
         let name = canonical(&label);
-        let mut candidates: Vec<(&str, &str, Option<Doubt>)> = Vec::new();
-        match (platform, agent) {
-            (Some(platform), _) => candidates.push((platform, &name, None)),
-            (None, "copilot") => {
-                candidates.push(("github-copilot", &name, None));
-                // 不在 Copilot 清單的模型來自使用者自訂的供應商，記錄沒有寫明是哪一家。
-                candidates.push(("ollama-cloud", &name, Some(Doubt::Platform)));
-                candidates.extend(vendor(&name).map(|v| (v, &*name, Some(Doubt::Platform))));
-            }
-            (None, "cursor") => {
-                let plain = name.strip_prefix("cursor-").unwrap_or(&name);
-                candidates.push(("cursor", &name, None));
-                candidates.extend(vendor(plain).map(|v| (v, plain, None)));
-            }
-            // 用了工具沒有提供的模型，代表接了其他平台，記錄沒有寫明是哪一家。
-            (None, _) => candidates.extend(vendor(&name).map(|platform| {
-                let doubt = (!offers(agent, platform)).then_some(Doubt::Platform);
-                (platform, &*name, doubt)
-            })),
-        }
-        for (platform, name, doubt) in candidates {
+        for (platform, name, doubt) in price_candidates(platform, agent, &name) {
             if let Some(mut found) = self.on_platform(platform, name) {
                 found.doubts.extend(doubt);
                 return Ok(found);
             }
         }
         // 與平台無關的別名，例如 `Orchestrator (Carbon)`。
-        match self.aliases.get(&name).filter(|_| platform.is_none()) {
-            Some(key) => Ok(Match {
+        if let Some(key) = self.aliases.get(&name).filter(|_| platform.is_none()) {
+            return Ok(Match {
                 key: key.clone(),
                 mode: Mode::Standard,
                 doubts: Vec::new(),
-            }),
-            None => Err(Unpriced::UnknownModel),
+            });
         }
+        if is_gpt_shorthand(&name) {
+            let full = format!("gpt-{name}");
+            for (provider, _, doubt) in price_candidates(platform, agent, &full) {
+                if let Some(key) = self.gpt_shorthands.get(&format!("{provider}/{name}")) {
+                    return Ok(Match {
+                        key: key.clone().ok_or(Unpriced::UnknownModel)?,
+                        mode: Mode::Standard,
+                        doubts: doubt.into_iter().collect(),
+                    });
+                }
+            }
+        }
+        Err(Unpriced::UnknownModel)
     }
 }

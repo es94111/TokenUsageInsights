@@ -1,14 +1,16 @@
 use axum::http::StatusCode;
 use serde::Serialize;
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, ops::Range, path::Path};
 
 use crate::{
     db::{self, TokenStats},
     session_files::{
-        resolve_session_files, SessionFileError, SessionFileReason, SessionFileResolutionContext,
+        resolve_session_files, SessionFile, SessionFileError, SessionFileReason,
+        SessionFileResolutionContext,
     },
+    session_search::CodexTimelineHistory,
     timeline::{
-        parse_antigravity_timeline, parse_claude_timeline, parse_codex_timeline,
+        parse_antigravity_timeline, parse_claude_timeline, parse_codex_timeline_checked,
         parse_copilot_timeline_filtered, parse_cursor_timeline, parse_grok_timeline,
         parse_mcode_timeline, parse_muse_timeline, parse_omp_timeline, parse_pi_timeline,
         parse_vscode_timeline, TimelineItem,
@@ -18,7 +20,11 @@ use crate::{
 /// 每一輪的用量與模型。
 pub(crate) type TurnStats = HashMap<u32, (TokenStats, String)>;
 type TimelineMetadata = HashMap<String, serde_json::Value>;
-type SessionTimelineResult = Result<(Vec<TimelineItem>, TimelineMetadata), (StatusCode, String)>;
+struct ParsedTimeline {
+    timeline: Vec<TimelineItem>,
+    metadata: TimelineMetadata,
+    complete: bool,
+}
 
 #[derive(Debug)]
 pub struct SessionDetailsError {
@@ -93,15 +99,20 @@ fn parse_session_timeline_file(
     copilot_turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
     copilot_agent_filter: Option<&str>,
     copilot_session_model: Option<&str>,
-) -> SessionTimelineResult {
+) -> Result<ParsedTimeline, (StatusCode, String)> {
     let mut timeline = Vec::new();
     let mut metadata = HashMap::new();
+    let mut complete = true;
 
     if source_kind == crate::vscode::SOURCE_KIND {
         let session = crate::vscode::read_session_file(filepath)
             .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
         parse_vscode_timeline(&session, db_entries, &mut timeline, &mut metadata);
-        return Ok((timeline, metadata));
+        return Ok(ParsedTimeline {
+            timeline,
+            metadata,
+            complete,
+        });
     }
 
     if source_kind == crate::mcode::SOURCE_KIND {
@@ -115,7 +126,11 @@ fn parse_session_timeline_file(
             ));
         };
         parse_mcode_timeline(session_dir, db_entries, &mut timeline, &mut metadata);
-        return Ok((timeline, metadata));
+        return Ok(ParsedTimeline {
+            timeline,
+            metadata,
+            complete,
+        });
     }
 
     let reader = crate::db::open_transcript(filepath).map_err(|error| {
@@ -141,7 +156,21 @@ fn parse_session_timeline_file(
             copilot_agent_filter,
             copilot_session_model,
         ),
-        "codex" => parse_codex_timeline(reader, db_entries, &mut timeline, &mut metadata),
+        "codex" => {
+            complete = parse_codex_timeline_checked(
+                reader,
+                db_entries,
+                &mut timeline,
+                &mut metadata,
+                db::is_compressed(filepath),
+            )
+            .map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("讀取 Codex 日誌檔案失敗: {error}"),
+                )
+            })?
+        }
         "claude" => parse_claude_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "cursor" => parse_cursor_timeline(reader, db_entries, &mut timeline, &mut metadata),
         "grok" => parse_grok_timeline(reader, db_entries, &mut timeline, &mut metadata),
@@ -151,33 +180,88 @@ fn parse_session_timeline_file(
         _ => return Err((StatusCode::BAD_REQUEST, "不支援的助理類型".to_string())),
     }
 
-    Ok((timeline, metadata))
+    Ok(ParsedTimeline {
+        timeline,
+        metadata,
+        complete,
+    })
 }
 
-/// 依序讀取一段對話的所有記錄檔，接成一條時間軸。
-///
-/// 搜尋索引記的是這裡的位置，所以建索引與顯示對話都要走這裡。
-pub(crate) fn read_transcripts(
-    assistant: &str,
-    source_kind: &str,
-    files: &[(&Path, &TurnStats)],
+pub(crate) struct TranscriptTimeline {
+    pub(crate) items: Vec<TimelineItem>,
+    pub(crate) metadata: TimelineMetadata,
+    pub(crate) segments: Vec<TranscriptSegment>,
+}
+
+pub(crate) struct TranscriptSegment {
+    pub(crate) item_indices: Range<usize>,
+    /// 讀到的本地輪次。缺檔或解壓失敗時使用快取，不改寫它。
+    pub(crate) last_turn: Option<u32>,
+    pub(crate) complete: bool,
+}
+
+/// 搜尋索引和詳情使用同一條時間軸，以同一個位置跳到事件。
+pub(crate) fn read_transcripts<'a>(
+    (assistant, source_kind): (&str, &str),
+    files: &[SessionFile<'_>],
+    stats: impl Fn(usize) -> &'a TurnStats,
+    history: &CodexTimelineHistory,
     copilot_turn_call_checkpoints: Option<&HashMap<u32, Vec<(String, TokenStats)>>>,
-    copilot_agent_filter: Option<&str>,
-    copilot_session_model: Option<&str>,
-) -> SessionTimelineResult {
-    let mut whole = Vec::new();
+    (copilot_agent_filter, copilot_session_model): (Option<&str>, Option<&str>),
+) -> Result<TranscriptTimeline, SessionDetailsError> {
+    let mut items = Vec::new();
     let mut facts = HashMap::new();
-    let mut turns = 0;
-    for (ix, (path, stats)) in files.iter().enumerate() {
-        let (mut timeline, metadata) = parse_session_timeline_file(
-            assistant,
-            source_kind,
-            path,
-            stats,
-            copilot_turn_call_checkpoints,
-            copilot_agent_filter,
-            copilot_session_model,
-        )?;
+    let mut segments = Vec::with_capacity(files.len());
+    let mut turns = 0u32;
+    let mut prior_gap = false;
+    let mut last_readable_turn = 0;
+    for (ix, file) in files.iter().enumerate() {
+        let start = items.len();
+        let parsed = file.path.as_deref().map(|path| {
+            parse_session_timeline_file(
+                assistant,
+                source_kind,
+                path,
+                stats(ix),
+                copilot_turn_call_checkpoints,
+                copilot_agent_filter,
+                copilot_session_model,
+            )
+        });
+        let ParsedTimeline {
+            mut timeline,
+            metadata,
+            complete,
+        } = match parsed {
+            Some(Ok(result)) => result,
+            Some(Err((status, error))) if assistant != "codex" => {
+                return Err(SessionDetailsError::new(status, error));
+            }
+            _ => {
+                let cached = file
+                    .segment_key()
+                    .and_then(|key| history.segment_turns.get(&key).copied());
+                prior_gap |= cached.is_none();
+                let last_turn = cached
+                    .or_else(|| file.transcript.map(|transcript| transcript.last_turn))
+                    .unwrap_or_default();
+                turns = turns.saturating_add(last_turn);
+                if !matches!(items.last(), Some(TimelineItem::SystemStatus { status_type, .. }) if status_type == "segment_missing")
+                {
+                    items.push(TimelineItem::SystemStatus {
+                        timestamp: String::new(),
+                        status_type: "segment_missing".to_string(),
+                        message: "找不到或無法讀取這一段對話的紀錄檔。".to_string(),
+                    });
+                }
+                segments.push(TranscriptSegment {
+                    item_indices: start..start,
+                    last_turn: None,
+                    complete: false,
+                });
+                continue;
+            }
+        };
         if ix > 0 {
             // 續接的檔案會再寫一次開頭與系統指示。
             timeline.retain(|item| match item {
@@ -187,19 +271,48 @@ pub(crate) fn read_transcripts(
                 _ => true,
             });
         }
-        let before = turns;
+        if prior_gap {
+            if let Some(offset) = history
+                .indexed_offset(&timeline)
+                .filter(|offset| *offset >= last_readable_turn)
+            {
+                turns = offset;
+                prior_gap = false;
+            }
+        }
+        let mut last_turn = 0;
         for item in &mut timeline {
             if let TimelineItem::UserPrompt { turn_no, .. }
             | TimelineItem::AgentReply { turn_no, .. } = item
             {
-                *turn_no += before;
-                turns = turns.max(*turn_no);
+                last_turn = last_turn.max(*turn_no);
+                *turn_no = turn_no.saturating_add(turns);
             }
         }
-        whole.append(&mut timeline);
+        // 寫入中的片段可能只剩前幾輪可讀，續接時仍保留上次已知的位移。
+        if !complete {
+            if let Some(previous) = file
+                .segment_key()
+                .and_then(|key| history.segment_turns.get(&key))
+            {
+                last_turn = last_turn.max(*previous);
+            }
+        }
+        turns = turns.saturating_add(last_turn);
+        last_readable_turn = turns;
+        items.append(&mut timeline);
         facts.extend(metadata);
+        segments.push(TranscriptSegment {
+            item_indices: start..items.len(),
+            last_turn: Some(last_turn),
+            complete,
+        });
     }
-    Ok((whole, facts))
+    Ok(TranscriptTimeline {
+        items,
+        metadata: facts,
+        segments,
+    })
 }
 
 fn get_git_info(cwd: &str) -> (Option<String>, Option<String>) {
@@ -451,7 +564,7 @@ pub fn read_session(
     let transcripts = lookup
         .transcripts(conn, session_id, parent_scope)
         .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    let files = resolve_session_files(
+    let mut files = resolve_session_files(
         (&lookup.assistant_type, session_id),
         &transcripts,
         &lookup.source_kind,
@@ -461,7 +574,7 @@ pub fn read_session(
             agent_nickname: lookup.agent_nickname.as_deref(),
         },
     )?;
-    if !files.iter().any(|(_, path)| path.exists()) {
+    if !files.iter().any(|file| file.path.is_some()) {
         let session_dir_exists = if lookup.assistant_type == "copilot" {
             let base_dir = if lookup.source_kind == "copilot-app" {
                 copilot_app_source_dir
@@ -505,26 +618,50 @@ pub fn read_session(
     // 續接的檔案各自從第 1 輪算起，用量也要分開。
     let mut stats = Vec::new();
     if files.len() > 1 {
-        for (path, _) in &files {
-            let path = path.unwrap_or_default();
+        for file in &files {
+            let path = file
+                .transcript
+                .map(|transcript| transcript.path.as_str())
+                .unwrap_or_default();
             let found = lookup.transcript_stats(conn, session_id, parent_scope, path);
             stats.push(found.map_err(|error| {
                 SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error)
             })?);
         }
     }
-    let files: Vec<_> = (files.iter().enumerate())
-        .map(|(ix, (_, path))| (path.as_path(), stats.get(ix).unwrap_or(&db_entries)))
-        .collect();
-    let (timeline, mut metadata) = read_transcripts(
-        &lookup.assistant_type,
-        &lookup.source_kind,
+    let history = if lookup.assistant_type == "codex" {
+        crate::session_search::skip_damaged_codex_files(&mut files, conn);
+        let key = crate::session_search::build_session_key(
+            &lookup.assistant_type,
+            &lookup.source_kind,
+            lookup.source_dir_key.as_deref(),
+            session_id,
+            lookup.parent_session_id.as_deref(),
+        );
+        crate::session_search::load_codex_timeline_history(conn, &key, &files)
+            .map_err(|error| SessionDetailsError::new(StatusCode::INTERNAL_SERVER_ERROR, error))?
+    } else {
+        CodexTimelineHistory::default()
+    };
+    let TranscriptTimeline {
+        items: timeline,
+        mut metadata,
+        segments,
+    } = read_transcripts(
+        (&lookup.assistant_type, &lookup.source_kind),
         &files,
+        |ix| stats.get(ix).unwrap_or(&db_entries),
+        &history,
         Some(&session_data.turn_call_checkpoints),
-        agent_filter,
-        session_model.as_deref(),
-    )
-    .map_err(|(status, error)| SessionDetailsError::new(status, error))?;
+        (agent_filter, session_model.as_deref()),
+    )?;
+    if segments.iter().all(|part| part.last_turn.is_none()) {
+        return Err(SessionDetailsError::with_reason(
+            StatusCode::NOT_FOUND,
+            "找不到可讀取的本地日誌檔。",
+            SessionFileReason::FileMissing,
+        ));
+    }
 
     if agent_filter.is_some()
         && !timeline.iter().any(|item| match item {
@@ -700,7 +837,7 @@ mod tests {
             r#"{"type":"response_item","timestamp":"2026-07-22T10:00:06Z","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"Assistant reply"}]}}"#,
         );
         let mut timeline = Vec::new();
-        parse_codex_timeline(
+        crate::timeline::parse_codex_timeline(
             transcript.as_bytes(),
             &HashMap::new(),
             &mut timeline,
@@ -923,7 +1060,9 @@ mod tests {
 
         let resolved = resolve_copilot_cli_subagent_events_path(&tmp, parent).unwrap();
         let db_entries: HashMap<u32, (crate::db::TokenStats, String)> = HashMap::new();
-        let (timeline, metadata) = parse_session_timeline_file(
+        let ParsedTimeline {
+            timeline, metadata, ..
+        } = parse_session_timeline_file(
             "copilot",
             "copilot-cli",
             &resolved,

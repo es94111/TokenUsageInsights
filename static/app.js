@@ -1,4 +1,4 @@
-import i18n from './i18n.js?v=47';
+import i18n from './i18n.js?v=48';
 import {
   aggregateDailyTokenCandles,
   calculateCandleViewport,
@@ -21,10 +21,12 @@ import {
 import { estimatedState, filterPriceRows, formatUnitPrice, officialPriceRows, unpricedState } from './price-utils.js?v=2';
 import {
   buildSessionParentIndex,
+  canOpenHit,
   compareSessionRows,
   createSessionChatSearch,
   filterEntriesBySessionIdentity,
   matchesSessionIdentity,
+  nextAvailableHit,
   nextSessionSearchDisplayState,
   nextSessionSearchRunState,
   nextSessionSearchSearchedFingerprint,
@@ -34,7 +36,7 @@ import {
   sessionChatSearchExcerpt,
   sessionSearchDataFingerprint,
   sessionSearchMatchKey,
-} from './session-utils.js?v=13';
+} from './session-utils.js?v=14';
 import { parseUsageTimestamp } from './time-utils.js?v=1';
 
 // Globals
@@ -5309,7 +5311,7 @@ async function openSessionTimeline(session, trigger = document.activeElement, op
       }
       const reasonMessage = {
         no_events_yet: 'drawer_no_events_yet',
-        file_missing: 'drawer_file_missing',
+        file_missing: assistant === 'codex' ? 'drawer_codex_file_missing' : 'drawer_file_missing',
         content_unavailable: 'drawer_content_unavailable',
       }[error.reason];
       const message = reasonMessage
@@ -5464,7 +5466,7 @@ function updateSessionChatView() {
     const match = pattern && row.searchText ? pattern.exec(row.searchText) : null;
     const visible = pattern
       ? Boolean(match)
-      : row.kind === 'message' || (showDetails && preferences[row.kind]);
+      : row.kind === 'message' || row.kind === 'notice' || (showDetails && preferences[row.kind]);
     row.element.hidden = !visible;
     if (!visible) continue;
     visibleCount++;
@@ -5737,6 +5739,11 @@ function createChatDetailRow(kind, label, text, time) {
 }
 
 function createChatSystemRow(data, time) {
+  if (data.status_type === 'segment_missing') {
+    const notice = chatElement('li', 'chat-row chat-row-detail');
+    notice.append(chatElement('div', 'chat-system-status', t('drawer_codex_segment_missing')));
+    return { kind: 'notice', element: notice };
+  }
   const knownMessages = {
     '會話開始 (Session Started)': 'session_started',
     '會話結束 (Session Ended)': 'session_ended',
@@ -8495,12 +8502,17 @@ function renderGlobalSearchResults() {
       metaRow.append(turnEl);
     }
 
+    if (canOpenHit(hit)) {
+      li.addEventListener('click', () => openGlobalSearchHit(hit));
+    } else {
+      li.setAttribute('aria-disabled', 'true');
+      const unavailable = document.createElement('span');
+      unavailable.textContent = t('global_search_unavailable');
+      metaRow.prepend(unavailable);
+    }
+
     li.append(top, snippetEl);
     if (metaRow.childElementCount > 0) li.append(metaRow);
-
-    li.addEventListener('click', () => {
-      openGlobalSearchHit(hit);
-    });
     fragment.append(li);
   });
 
@@ -8511,7 +8523,7 @@ function renderGlobalSearchResults() {
 }
 
 function openGlobalSearchHit(hit) {
-  if (!hit) return;
+  if (!canOpenHit(hit)) return;
   const query = globalSearchState.lastQuery;
   closeGlobalSearchDialog();
   openSessionTimeline(
@@ -8597,7 +8609,9 @@ async function runGlobalSearch({ append = false } = {}) {
     globalSearchState.results = append
       ? [...globalSearchState.results, ...incoming]
       : incoming;
-    globalSearchState.activeIndex = globalSearchState.results.length > 0 && !append ? 0 : globalSearchState.activeIndex;
+    if (!append || globalSearchState.activeIndex < 0) {
+      globalSearchState.activeIndex = globalSearchState.results.findIndex(canOpenHit);
+    }
 
     renderGlobalSearchResults();
     updateGlobalSearchIndexNotice(payload.index_status);
@@ -8724,14 +8738,9 @@ function initGlobalSearch() {
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
       if (!globalSearchState.results.length) return;
       event.preventDefault();
-      const total = globalSearchState.results.length;
-      if (event.key === 'ArrowDown') {
-        globalSearchState.activeIndex = (globalSearchState.activeIndex + 1) % total;
-      } else {
-        globalSearchState.activeIndex = globalSearchState.activeIndex <= 0
-          ? total - 1
-          : globalSearchState.activeIndex - 1;
-      }
+      globalSearchState.activeIndex = nextAvailableHit(
+        globalSearchState.results, globalSearchState.activeIndex, event.key === 'ArrowDown' ? 1 : -1,
+      );
       renderGlobalSearchResults();
       const activeEl = document.querySelector('#global-search-results .search-result-card.is-active');
       activeEl?.scrollIntoView({ block: 'nearest' });

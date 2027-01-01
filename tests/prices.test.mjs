@@ -476,11 +476,22 @@ test('the official pages list long prompts, fast mode and cache writes', () => {
 ### Batch pricing data
 | gpt-x | $1.00 | $5.00 | - | - |
 `;
-  const { rates } = OFFICIAL.openai[1](md).get('gpt x') ?? [...OFFICIAL.openai[1](md).values()][0];
-  assert.deepEqual(rates, [
+  const expected = [
     { input: 2, output: 10, cache_read: 0.1, cache_write: { '30m': 2.5 } }, { min_prompt_tokens: 272_001, input: 4, output: 15 },
     { mode: 'fast', input: 4, output: 20 },
-  ]);
+  ];
+  const withNote = (note) => OFFICIAL.openai[1](md.replace(/^.*\n/, `${note}\n`)).get('gpt x').rates;
+  for (const note of [
+    'Use **Short** for requests with up to 272,000 input tokens.',
+    'Use **Long** for requests with **&gt; 272K** input tokens.',
+    'Use **Long** for prompts with \\>272K input tokens.',
+    'Use Long for requests with more than 272K input tokens. Caching is eligible above 1,024 input tokens.',
+    'Use **Long** for requests with `> 272K` input tokens.',
+  ]) {
+    assert.deepEqual(withNote(note), expected);
+  }
+  assert.throws(() => withNote('Use Long for requests with\n> 272K input tokens.'), /門檻/);
+  assert.throws(() => withNote('Use Short for requests with up to 272,000 input tokens.\nUse Long for requests with >280,000 input tokens.'), /門檻/);
 });
 
 test('every price in a change is checked, not only the base price', () => {

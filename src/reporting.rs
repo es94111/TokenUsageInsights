@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 
 use crate::{
-    db::{DatedUsageEntry, TokenStats, UsageEntry},
+    db::{self, DatedUsageEntry, TokenStats, UsageDayRecordWithAssistant, UsageEntry},
     prices::{Tokens, Unpriced, Usage},
     pricing::{Cost, Pricing},
     session_identity::SessionIdentity,
@@ -710,6 +710,59 @@ pub(crate) fn group_rows<'a, T>(
         }
     }
     sessions
+}
+
+/// 每個 Codex 續檔的用量從 1 開始。報表依查詢範圍內各段首次出現的順序接續，
+/// 同一段內保留原有的空號與重複輪號。遠端快照不含本機路徑，仍有 rollout 識別。
+pub(crate) fn number_codex_turns(rows: &mut [UsageDayRecordWithAssistant]) {
+    let sessions = group_rows(
+        rows.iter()
+            .enumerate()
+            .filter(|(_, row)| row.assistant_type == "codex")
+            .map(|(index, row)| (&row.record.entry, "codex", index)),
+    );
+    for (_, indices) in sessions {
+        if indices.len() < 2 {
+            continue;
+        }
+        let mut slots = HashMap::new();
+        let mut segments: Vec<Vec<usize>> = Vec::new();
+        for index in indices {
+            let record = &rows[index].record;
+            let identity = record
+                .usage_identity
+                .as_deref()
+                .filter(|key| key.starts_with("rollout="))
+                .map(std::borrow::Cow::Borrowed)
+                .or_else(|| {
+                    record
+                        .entry
+                        .transcript_path
+                        .as_deref()
+                        .and_then(db::codex_rollout_identity)
+                        .map(std::borrow::Cow::Owned)
+                });
+            let Some(identity) = identity else { continue };
+            let slot = slots.entry(identity).or_insert_with(|| {
+                segments.push(Vec::new());
+                segments.len() - 1
+            });
+            segments[*slot].push(index);
+        }
+        if segments.len() < 2 {
+            continue;
+        }
+        let mut offset = 0u32;
+        for segment in segments {
+            let mut last = offset;
+            for index in segment {
+                let turn = &mut rows[index].record.entry.turn_no;
+                *turn = turn.saturating_add(offset);
+                last = last.max(*turn);
+            }
+            offset = last;
+        }
+    }
 }
 
 pub(crate) fn group_sessions<'a>(

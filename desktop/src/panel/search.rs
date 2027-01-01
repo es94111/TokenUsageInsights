@@ -156,6 +156,27 @@ struct Hit {
     snippet: Inline,
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct HitKey<'a> {
+    session: &'a str,
+    source: (&'a str, &'a str, Option<&'a str>),
+    parent: Option<&'a str>,
+    kind: &'a str,
+    index: Option<usize>,
+    excerpt: Option<(u32, &'a str, &'a str)>,
+}
+
+fn next_available(hits: &[Hit], current: Option<usize>, by: isize) -> Option<usize> {
+    let mut ix = current.map_or(if by > 0 { -1 } else { 0 }, |i| i as isize);
+    for _ in hits {
+        ix = (ix + by).rem_euclid(hits.len() as isize);
+        if hits[ix as usize].raw.item_index.is_some() {
+            return Some(ix as usize);
+        }
+    }
+    None
+}
+
 impl Hit {
     fn new(raw: GlobalSearchHit, home: &str) -> Self {
         let kind = SCOPES.iter().position(|scope| scope.0 == raw.content_kind);
@@ -186,14 +207,25 @@ impl Hit {
     }
 
     /// 這是哪一則訊息。載入更多的期間有新的對話時，前面的結果會再出現一次。
-    fn key(&self) -> (String, Option<String>, usize, String) {
+    fn key(&self) -> HitKey<'_> {
         let raw = &self.raw;
-        (
-            raw.session_id.clone(),
-            raw.parent_session_id.clone(),
-            raw.item_index,
-            raw.content_kind.clone(),
-        )
+        HitKey {
+            session: &raw.session_id,
+            source: (
+                &raw.assistant_type,
+                &raw.source_kind,
+                raw.source_dir_key.as_deref(),
+            ),
+            parent: raw.parent_session_id.as_deref(),
+            kind: &raw.content_kind,
+            index: raw.item_index,
+            // 缺段沒有可跳轉的事件位置，不能把同一會話的所有摘要當成同一筆。
+            excerpt: raw.item_index.is_none().then_some((
+                raw.turn_no,
+                &raw.timestamp,
+                &raw.snippet,
+            )),
+        }
     }
 
     fn badge(&self, cx: &App) -> String {
@@ -211,7 +243,15 @@ impl Hit {
             let turn = format::number(self.raw.turn_no.into());
             m::global_search_turn_label(i18n::lang(cx), turn).into()
         });
-        let parts = self.folder.clone().into_iter().chain(turn);
+        let unavailable = self
+            .raw
+            .item_index
+            .is_none()
+            .then(|| t(k::GLOBAL_SEARCH_UNAVAILABLE, cx).into());
+        let parts = unavailable
+            .into_iter()
+            .chain(self.folder.clone())
+            .chain(turn);
         parts.map(|text| small(text).natural()).collect()
     }
 }
@@ -357,16 +397,19 @@ impl Finder {
             let known: HashSet<_> = self.hits.iter().map(Hit::key).collect();
             let mut hits = found.hits;
             hits.retain(|hit| !known.contains(&hit.key()));
-            self.hits.extend(hits);
             // 最後一張卡片下方的距離也改變了。
-            let from = known.len().saturating_sub(1).min(old);
+            let from = self.hits.len().saturating_sub(1).min(old);
+            self.hits.extend(hits);
             self.list.splice(from..old, self.rows() - from);
         } else {
             self.count = found.count;
             self.hits = found.hits;
-            self.active = (!self.hits.is_empty()).then_some(0);
+            self.active = None;
             self.pages.borrow_mut().clear();
             self.list.reset(self.rows());
+        }
+        if self.active.is_none() {
+            self.active = next_available(&self.hits, None, 1);
         }
     }
 
@@ -549,6 +592,7 @@ impl Panel {
             return;
         };
         let raw = &hit.raw;
+        let Some(event) = raw.item_index else { return };
         let target = chat::Target {
             session: SessionRef {
                 assistant: raw.assistant_type.clone(),
@@ -565,7 +609,7 @@ impl Panel {
             cost: None,
             // 只有這台電腦的對話有內容可以找。
             device: None,
-            event: Some((raw.item_index, shown.words.clone())),
+            event: Some((event, shown.words.clone())),
         };
         self.close_search(window, cx);
         self.open_chat(target, window, cx);
@@ -573,17 +617,11 @@ impl Panel {
 
     fn walk_hits(&mut self, by: isize, cx: &mut Context<Self>) {
         let finder = &mut self.finder;
-        let count = finder.hits.len() as isize;
-        if count == 0 {
+        let Some(next) = next_available(&finder.hits, finder.active, by) else {
             return;
-        }
-        let next = match finder.active {
-            Some(ix) => (ix as isize + by).rem_euclid(count),
-            None if by > 0 => 0,
-            None => count - 1,
         };
-        finder.active = Some(next as usize);
-        finder.list.scroll_to_reveal_item(next as usize);
+        finder.active = Some(next);
+        finder.list.scroll_to_reveal_item(next);
         cx.notify();
     }
 
@@ -1194,12 +1232,22 @@ impl Panel {
         let language = i18n::lang(cx);
         let hot = Hot::new(("finder-hit", ix), 140, window, cx);
         let active = finder.active == Some(ix);
-        let lit = if active { 1.0 } else { hot.t };
+        let lit = if raw.item_index.is_none() {
+            0.0
+        } else if active {
+            1.0
+        } else {
+            hot.t
+        };
         let (ground, edge, ink) = badge_colors(hit.kind, cx);
         let badge = hit.badge(cx);
         let when = moment(&raw.timestamp, &raw.date, language);
         let agent = agents::short_name(&raw.assistant_type);
-        let spoken = format!("{agent}, {badge}, {}, {when}, {}", hit.name, raw.snippet);
+        let mut spoken = format!("{agent}, {badge}, {}, {when}, {}", hit.name, raw.snippet);
+        if raw.item_index.is_none() {
+            spoken.push_str(", ");
+            spoken.push_str(t(k::GLOBAL_SEARCH_UNAVAILABLE, cx));
+        }
         let top = ui::row()
             .h(px(TOP))
             .gap(px(8.0))
@@ -1245,8 +1293,10 @@ impl Panel {
             .aria_selected(active)
             .aria_position_in_set(ix + 1)
             .aria_size_of_set(finder.total)
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.open_hit(ix, window, cx)))
+            .when(raw.item_index.is_some(), |card| {
+                card.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| this.open_hit(ix, window, cx)))
+            })
             .w(px(room))
             .px(px(14.0))
             .py(px(12.0))
@@ -1388,7 +1438,7 @@ mod tests {
             date: "2026-12-23".into(),
             timestamp: String::new(),
             turn_no: 2,
-            item_index: 5,
+            item_index: Some(5),
             content_kind: "tool_response".into(),
             tool_name: None,
             snippet: String::new(),
@@ -1396,7 +1446,18 @@ mod tests {
             snippet_match: "Token".into(),
             snippet_after: " b".into(),
         };
-        let hit = Hit::new(raw, "/Users/me");
+        let hit = Hit::new(raw.clone(), "/Users/me");
+        let mut missing = raw.clone();
+        missing.item_index = None;
+        let first = Hit::new(missing.clone(), "");
+        missing.turn_no += 1;
+        let second = Hit::new(missing, "");
+        assert!(first.key() != second.key());
+        let hits = [first, Hit::new(raw, ""), second];
+        assert_eq!(next_available(&hits, None, 1), Some(1));
+        assert_eq!(next_available(&hits, Some(1), -1), Some(1));
+        assert_eq!(next_available(&hits[..1], None, 1), None);
+        assert_eq!(next_available(&[], None, -1), None);
         assert_eq!((hit.kind, hit.name.as_ref()), (3, "s1"));
         assert_eq!(hit.folder.as_deref(), Some("~/app"));
         assert_eq!(hit.snippet.text, "rm ⟨U+202E⟩a Token b");

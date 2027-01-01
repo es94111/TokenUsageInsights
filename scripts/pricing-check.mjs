@@ -459,13 +459,45 @@ export function parseTieredTable(md, heading) {
   return entries;
 }
 
-// 將官方文件中的「272K」或「272,000」換算為 CSV 使用的千 token 門檻。
+// 只辨識說明句中的比較符號，避免把表格、引用或 HTML 標籤的 > 當成費率門檻。
+export function openAIContextThreshold(md, { allowShort = false } = {}) {
+  const amount = '(\\d{1,3}(?:,\\d{3})+|\\d+(?:\\.\\d+)?)[ \\t]*([KM])?';
+  const request = '\\b(?:prompts?|requests?)[ \\t]+with[ \\t]+';
+  const above = '(?:more than|above)[ \\t]+';
+  const greaterThan = '>[ \\t]*';
+  const comparison = allowShort
+    ? request + '(?:' + greaterThan + '|up to[ \\t]+|' + above + ')'
+    : '\\b' + above + '|' + request + greaterThan;
+  const limit = new RegExp('(?:' + comparison + ')' + amount + '[ \\t]+input tokens\\b', 'gi');
+  const thresholds = new Set();
+  let fence;
+  for (const line of (md ?? '').split(/\r?\n/)) {
+    const marker = line.match(/^ {0,3}(\x60{3,}|~{3,})/)?.[1];
+    if (marker) {
+      if (!fence) fence = marker;
+      else if (marker.startsWith(fence)) fence = undefined;
+      continue;
+    }
+    if (fence || /^\s*(?:>|\\>|&gt;|\|)/i.test(line)) continue;
+    const text = line
+      .replace(/<\/?[a-z][^>]*>/gi, ' ')
+      .replace(/&gt;|&#0*62;|&#x0*3e;|\\>/gi, '>')
+      .replace(/[\x60*]/g, '');
+    for (const [, number, unit] of text.matchAll(limit)) {
+      const scale = { k: 1000, m: 1_000_000 }[unit?.toLowerCase()] ?? 1;
+      const exact = Number(number.replaceAll(',', '')) * scale;
+      const count = Math.round(exact);
+      if (!Number.isSafeInteger(count) || count <= 0 || Math.abs(exact - count) > 1e-6) return null;
+      thresholds.add(count);
+    }
+  }
+  return thresholds.size === 1 ? [...thresholds][0] : null;
+}
+
+// 舊格式用千 token 表示門檻，無法表達的值交由人工確認。
 export function parseContextThresholdK(modelMd) {
-  const match = (modelMd || '').match(/(?:more than|above)\s+(\d[\d,]*)\s*(K)?\s+input tokens/i);
-  if (!match) return null;
-  const amount = Number(match[1].replace(/,/g, ''));
-  const thresholdK = match[2] ? amount : amount / 1000;
-  return Number.isSafeInteger(thresholdK) && thresholdK > 0 ? thresholdK : null;
+  const count = openAIContextThreshold(modelMd);
+  return count !== null && count % 1000 === 0 ? count / 1000 : null;
 }
 
 // CSV 慣例：至少兩位小數，需要更多位數時保留原值（0.075、0.0375）。
