@@ -14,9 +14,12 @@ mod codex;
 mod cursor;
 
 use claude::{find_claude_session_files, parse_claude_session_file};
-pub(crate) use codex::{existing_transcript, open_transcript};
+pub(crate) use codex::{
+    codex_content_to_text, existing_transcript, is_compressed, open_transcript, CodexPrompts,
+};
 use codex::{
     find_codex_session_files, parse_codex_session_file_with_diagnostics, uncompressed_name,
+    CodexSessionParse,
 };
 pub(crate) use cursor::parse_cursor_timestamp;
 #[cfg(test)]
@@ -1268,6 +1271,19 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|e| format!("建立 sync_state 表失敗: {}", e))?;
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS codex_transcript_state (
+            path TEXT PRIMARY KEY,
+            fingerprint INTEGER,
+            entry_count INTEGER,
+            usage_count INTEGER NOT NULL DEFAULT 0,
+            timeline_turns INTEGER,
+            complete INTEGER NOT NULL,
+            applied INTEGER NOT NULL
+        )",
+        [],
+    )
+    .map_err(|error| format!("建立 Codex transcript 狀態表失敗: {error}"))?;
+    conn.execute(
         "CREATE TABLE IF NOT EXISTS cursor_model_signatures (
             source_id TEXT NOT NULL,
             signature TEXT NOT NULL,
@@ -1580,6 +1596,13 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             index_version INTEGER NOT NULL DEFAULT 1
         );
 
+        CREATE TABLE IF NOT EXISTS search_codex_segments (
+            session_key TEXT NOT NULL,
+            segment_key TEXT NOT NULL,
+            last_turn INTEGER NOT NULL,
+            PRIMARY KEY (session_key, segment_key)
+        );
+
         CREATE TABLE IF NOT EXISTS search_index_progress (
             id INTEGER PRIMARY KEY CHECK (id = 1),
             indexed INTEGER NOT NULL,
@@ -1600,7 +1623,8 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
             item_index INTEGER NOT NULL DEFAULT 0,
             content_kind TEXT NOT NULL,
             tool_name TEXT,
-            content TEXT NOT NULL
+            content TEXT NOT NULL,
+            segment_key TEXT
         );
 
         CREATE INDEX IF NOT EXISTS idx_search_docs_session_key
@@ -1634,6 +1658,26 @@ pub fn init_db(conn: &Connection) -> Result<(), String> {
     )
     .map_err(|error| format!("建立全域搜尋索引表失敗: {error}"))?;
 
+    let has_segment_column = || {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('search_documents')
+                           WHERE name = 'segment_key')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+    };
+    let describe = |error: rusqlite::Error| format!("更新全域搜尋索引片段欄位失敗: {error}");
+    if !has_segment_column().map_err(describe)? {
+        if let Err(error) = conn.execute(
+            "ALTER TABLE search_documents ADD COLUMN segment_key TEXT",
+            [],
+        ) {
+            // A concurrent startup can finish the migration between check and write.
+            if !has_segment_column().map_err(describe)? {
+                return Err(describe(error));
+            }
+        }
+    }
     track_usage_changes(conn)
 }
 
@@ -2580,6 +2624,8 @@ fn run_codex_parser_migration(conn: &mut Connection) -> Result<(), String> {
             [],
         )
         .map_err(|e| format!("清除 Codex 同步狀態失敗: {}", e))?;
+        tx.execute("DELETE FROM codex_transcript_state", [])
+            .map_err(|error| format!("清除 Codex transcript 狀態失敗: {error}"))?;
         tx.execute(
             "INSERT OR REPLACE INTO sync_state (filename, last_synced_size, last_synced_time) VALUES (?, 1, 0)",
             params![CODEX_PARSER_MIGRATION_KEY],
@@ -7034,7 +7080,7 @@ fn load_codex_transcript_paths(conn: &Connection) -> Result<HashMap<String, Vec<
 /// live in the Codex directories, and an imported row can carry a path from
 /// another machine, so adopting them as rollouts would let a later local file
 /// with the same name purge unrelated rows.
-fn codex_rollout_identity(path: &str) -> Option<String> {
+pub(crate) fn codex_rollout_identity(path: &str) -> Option<String> {
     let file_name = uncompressed_name(path.rsplit(['/', '\\']).next()?);
     let (stem, extension) = file_name.rsplit_once('.')?;
 
@@ -7059,6 +7105,7 @@ struct CodexTranscript {
     path: PathBuf,
     identity: String,
     size: u64,
+    fingerprint: i64,
     active: bool,
 }
 
@@ -7077,6 +7124,7 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
             path: filepath,
             identity,
             size: metadata.len(),
+            fingerprint: codex_transcript_fingerprint(&metadata),
             active: dir.file_name().is_some_and(|name| name == "sessions"),
         });
     }
@@ -7084,42 +7132,222 @@ fn collect_codex_transcripts(dir: &Path) -> Vec<CodexTranscript> {
     transcripts
 }
 
-/// Rank transcripts that share one rollout identity so that the most complete
-/// copy wins: more content first, then the live `sessions` directory (Codex
-/// only moves a transcript to `archived_sessions` once it stops appending to
-/// it), and finally the path so the choice never depends on directory order.
-fn codex_transcript_canonical_rank(transcript: &CodexTranscript) -> (u64, bool, String) {
-    (
-        transcript.size,
-        transcript.active,
-        transcript.path.to_string_lossy().into_owned(),
-    )
+pub(crate) fn codex_transcript_fingerprint(metadata: &fs::Metadata) -> i64 {
+    use std::hash::{Hash, Hasher};
+
+    let mut hasher = std::hash::DefaultHasher::new();
+    metadata.len().hash(&mut hasher);
+    file_modified_nanos(metadata).hash(&mut hasher);
+    // File replacement or repair can preserve both length and mtime.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.ino().hash(&mut hasher);
+        metadata.ctime().hash(&mut hasher);
+        metadata.ctime_nsec().hash(&mut hasher);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.creation_time().hash(&mut hasher);
+    }
+    hasher.finish() as i64
 }
 
-/// Highest ranked copy of a rollout that parses completely *and* covers more
-/// turns than the canonical transcript could provide, or `None` when no copy can
-/// stand in for the canonical file.
-fn usable_codex_duplicate(
-    duplicates: &[CodexTranscript],
-    canonical_entries: usize,
-) -> Option<&CodexTranscript> {
-    duplicates
-        .iter()
-        .filter(|duplicate| {
-            matches!(
-                parse_codex_session_file_with_diagnostics(&duplicate.path),
-                Ok(parsed) if parsed.malformed_lines == 0
-                    && parsed.entries.len() > canonical_entries
-            )
+#[derive(Debug, Clone, Copy)]
+struct CodexTranscriptState {
+    fingerprint: i64,
+    /// A null count means the file failed to decode. A valid empty file stores 0.
+    entry_count: Option<usize>,
+    usage_count: usize,
+    complete: bool,
+    applied: bool,
+}
+
+fn load_codex_transcript_states(
+    conn: &Connection,
+) -> Result<HashMap<String, CodexTranscriptState>, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path, fingerprint, entry_count, complete, applied, usage_count FROM codex_transcript_state WHERE fingerprint IS NOT NULL",
+        )
+        .map_err(|error| format!("準備讀取 Codex transcript 狀態失敗: {error}"))?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                CodexTranscriptState {
+                    fingerprint: row.get(1)?,
+                    entry_count: row.get(2)?,
+                    complete: row.get(3)?,
+                    applied: row.get(4)?,
+                    usage_count: row.get(5)?,
+                },
+            ))
         })
-        .max_by_key(|duplicate| codex_transcript_canonical_rank(duplicate))
+        .map_err(|error| format!("讀取 Codex transcript 狀態失敗: {error}"))?;
+    rows.collect::<Result<_, _>>()
+        .map_err(|error| format!("解析 Codex transcript 狀態失敗: {error}"))
+}
+
+#[cfg(test)]
+fn codex_transcript_read_failed(conn: &Connection, path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| {
+        codex_transcript_read_failed_at(conn, path, None, codex_transcript_fingerprint(&metadata))
+    })
+}
+
+pub(crate) fn codex_transcript_read_failed_at(
+    conn: &Connection,
+    path: &Path,
+    stored_path: Option<&str>,
+    fingerprint: i64,
+) -> bool {
+    // 根目錄可能是符號連結。掃描時記下的路徑和解析後的實體路徑都要比對。
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM codex_transcript_state
+                       WHERE path IN (?, ?) AND fingerprint = ? AND entry_count IS NULL)",
+        params![path.to_string_lossy(), stored_path, fingerprint],
+        |row| row.get(0),
+    )
+    .unwrap_or(false)
+}
+
+fn record_codex_transcript_state(
+    conn: &Connection,
+    transcript: &CodexTranscript,
+    parsed: Option<&CodexSessionParse>,
+    applied: bool,
+) -> Result<CodexTranscriptState, String> {
+    let state = CodexTranscriptState {
+        fingerprint: transcript.fingerprint,
+        entry_count: parsed.map(|parsed| parsed.entries.len()),
+        usage_count: parsed.map_or(0, |parsed| {
+            parsed
+                .entries
+                .iter()
+                .filter(|entry| {
+                    entry
+                        .delta_tokens
+                        .as_ref()
+                        .is_some_and(|delta| delta.total > 0)
+                })
+                .count()
+        }),
+        complete: parsed.is_some_and(|parsed| parsed.malformed_lines == 0),
+        applied,
+    };
+    conn.execute(
+        "INSERT INTO codex_transcript_state
+         (path, fingerprint, entry_count, complete, applied, timeline_turns, usage_count) VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(path) DO UPDATE SET fingerprint = excluded.fingerprint,
+           entry_count = excluded.entry_count, complete = excluded.complete, applied = excluded.applied,
+           usage_count = excluded.usage_count,
+           timeline_turns = COALESCE(excluded.timeline_turns, codex_transcript_state.timeline_turns)",
+        params![
+            transcript.path.to_string_lossy(),
+            state.fingerprint,
+            state.entry_count,
+            state.complete,
+            state.applied,
+            parsed.filter(|p| p.malformed_lines == 0 && !p.entries.is_empty()).map(|p| p.timeline_turns),
+            state.usage_count
+        ],
+    )
+    .map_err(|error| format!("記錄 Codex transcript 狀態失敗: {error}"))?;
+    Ok(state)
+}
+
+/// 收集後仍可能追加訊息。時間軸也會對單獨的助理回覆編號，因此以實際顯示的輪數
+/// 更新缺段位移，不改收集指紋與用量進度。空檔或部分寫入只能增加已知的輪數。
+pub(crate) fn record_codex_indexed_turns(
+    tx: &rusqlite::Transaction<'_>,
+    session_key: &str,
+    segment_key: &str,
+    path: &str,
+    turns: u32,
+    complete: bool,
+) -> Result<(), String> {
+    let turns = if complete {
+        turns
+    } else {
+        // 優先用最近一次完整收集或索引的輪數。舊資料庫可能僅有片段索引。
+        let known = tx.query_row(
+            "SELECT COALESCE(
+                (SELECT timeline_turns FROM codex_transcript_state WHERE path = ?1),
+                (SELECT last_turn FROM search_codex_segments WHERE session_key = ?2 AND segment_key = ?3), 0)",
+            params![path, session_key, segment_key],
+            |row| row.get::<_, u32>(0),
+        ).map_err(|e| format!("讀取 Codex 既有輪次失敗: {e}"))?;
+        turns.max(known)
+    };
+    tx.execute(
+        "INSERT INTO search_codex_segments (session_key, segment_key, last_turn) VALUES (?1, ?2, ?3)
+         ON CONFLICT(session_key, segment_key) DO UPDATE SET last_turn = excluded.last_turn",
+        params![session_key, segment_key, turns],
+    )
+    .map_err(|e| format!("保存 Codex 片段輪次失敗: {e}"))?;
+    tx.execute(
+        "UPDATE codex_transcript_state SET timeline_turns = ?1
+         WHERE path = ?2 AND timeline_turns IS NOT ?1",
+        params![turns, path],
+    )
+    .map_err(|e| format!("同步 Codex 時間軸輪次失敗: {e}"))?;
+    Ok(())
+}
+
+fn mark_codex_transcript_applied(conn: &Connection, path: &Path) -> Result<(), String> {
+    conn.execute(
+        "UPDATE codex_transcript_state SET applied = 1 WHERE path = ?",
+        params![path.to_string_lossy()],
+    )
+    .map_err(|error| format!("更新 Codex transcript 狀態失敗: {error}"))?;
+    Ok(())
+}
+
+fn inspect_codex_transcript(
+    conn: &Connection,
+    transcript: &CodexTranscript,
+    states: &HashMap<String, CodexTranscriptState>,
+    legacy_applied: bool,
+) -> Result<(CodexTranscriptState, Option<CodexSessionParse>), String> {
+    let path = transcript.path.to_string_lossy();
+    let previous = states.get(path.as_ref());
+    if let Some(state) = previous.filter(|state| state.fingerprint == transcript.fingerprint) {
+        return Ok((*state, None));
+    }
+
+    match parse_codex_session_file_with_diagnostics(&transcript.path) {
+        Ok(parsed) => {
+            let state =
+                record_codex_transcript_state(conn, transcript, Some(&parsed), legacy_applied)?;
+            Ok((state, Some(parsed)))
+        }
+        Err(error) => {
+            eprintln!("解析 Codex 會話檔案 {:?} 失敗: {error}", transcript.path);
+            // Cache damaged contents only. An OS error (e.g. an inaccessible
+            // drive) can clear up even while the file fingerprint stays the same.
+            let state = if error.raw_os_error().is_none() {
+                record_codex_transcript_state(conn, transcript, None, false)?
+            } else {
+                CodexTranscriptState {
+                    fingerprint: transcript.fingerprint,
+                    entry_count: None,
+                    usage_count: 0,
+                    complete: false,
+                    applied: false,
+                }
+            };
+            Ok((state, None))
+        }
+    }
 }
 
 /// Stored transcript path spellings whose rows must disappear once the
 /// canonical copy of a rollout has been written.
 fn stale_codex_copy_paths(
     transcript_paths: &HashMap<String, Vec<String>>,
-    duplicates: &[CodexTranscript],
+    duplicates: &[&CodexTranscript],
 ) -> Vec<String> {
     let mut stale_paths: Vec<String> = Vec::new();
 
@@ -7212,18 +7440,14 @@ fn purge_codex_transcript_rows(
     Ok(())
 }
 
-fn codex_transcript_needs_sync(
-    current_size: u64,
-    last_synced_state: Option<(u64, i64)>,
-    transcript_is_current: bool,
+fn codex_cursor_matches(
+    state: Option<(u64, i64)>,
+    transcript: &CodexTranscript,
+    has_local_rows: bool,
 ) -> bool {
-    match last_synced_state {
-        None => true,
-        Some((last_synced_size, _)) if last_synced_size != current_size => true,
-        Some((_, last_synced_time)) => {
-            !transcript_is_current && last_synced_time != CODEX_EMPTY_TRANSCRIPT_SYNC_TIME
-        }
-    }
+    state.is_some_and(|(size, time)| {
+        size == transcript.size && (has_local_rows || time == CODEX_EMPTY_TRANSCRIPT_SYNC_TIME)
+    })
 }
 
 #[cfg(test)]
@@ -7285,7 +7509,8 @@ fn sync_codex_usage_logs_from_with_cancel(
     }
 
     let transcript_paths = load_codex_transcript_paths(conn)?;
-    let mut sync_states = load_sync_state_for_prefix(conn, "codex");
+    let sync_states = load_sync_state_for_prefix(conn, "codex");
+    let transcript_states = load_codex_transcript_states(conn)?;
 
     // Process newest rollouts first (`rollout-YYYY-MM-DD...` keys sort chronologically)
     // so today's and recent sessions appear on the dashboard immediately.
@@ -7293,163 +7518,202 @@ fn sync_codex_usage_logs_from_with_cancel(
         if should_cancel() {
             return Ok(());
         }
-        let Some(canonical) = group
+        // Cache the parsed usage count for each path, including non-winning
+        // copies. Looking only at the previous winner would miss a late copy
+        // that contains additional usage even if it occupies fewer bytes.
+        let mut candidates = Vec::with_capacity(group.len());
+        for transcript in &group {
+            // A lone unchanged plain file already synced by an older version
+            // may have database-only usage repairs. Seed only its fingerprint
+            // and coverage on upgrade. Parser migrations remove the old cursor.
+            let legacy_applied = group.len() == 1
+                && !is_compressed(&transcript.path)
+                && !transcript_states.contains_key(transcript.path.to_string_lossy().as_ref())
+                && codex_cursor_matches(
+                    sync_states
+                        .get(&format!(
+                            "codex:{}",
+                            portable_relative_path(codex_dir, &transcript.path)
+                        ))
+                        .copied(),
+                    transcript,
+                    transcript_paths.contains_key(&codex_transcript_path_key(
+                        &transcript.path.to_string_lossy(),
+                    )),
+                );
+            let (state, parsed) =
+                inspect_codex_transcript(conn, transcript, &transcript_states, legacy_applied)?;
+            candidates.push((transcript, state, parsed));
+        }
+        let Some(winner_index) = candidates
             .iter()
-            .max_by_key(|transcript| codex_transcript_canonical_rank(transcript))
-            .cloned()
+            .enumerate()
+            .filter(|(_, (_, state, _))| state.entry_count.is_some())
+            .max_by_key(|(_, (file, state, _))| {
+                // Compare entries that add tokens. When these counts tie, preserve the preference
+                // for a live transcript's extra content between plain copies.
+                // Compressed byte lengths are never compared with plain text.
+                let plain = !is_compressed(&file.path);
+                (
+                    state.usage_count,
+                    state.complete,
+                    plain,
+                    if plain { file.size } else { 0 },
+                    file.active,
+                    &file.path,
+                )
+            })
+            .map(|(index, _)| index)
         else {
             continue;
         };
+        let (winner, state, parsed) = candidates.swap_remove(winner_index);
+        let state_key = format!("codex:{}", portable_relative_path(codex_dir, &winner.path));
+        let known_winner_paths =
+            transcript_paths.get(&codex_transcript_path_key(&winner.path.to_string_lossy()));
+        let last_synced_state = sync_states.get(&state_key).copied();
+        let duplicates: Vec<_> = candidates.iter().map(|(file, _, _)| *file).collect();
+        let stale_copy_paths = stale_codex_copy_paths(&transcript_paths, &duplicates);
+        let is_current = known_winner_paths.is_some();
+        if state.applied && codex_cursor_matches(last_synced_state, winner, is_current) {
+            if is_current
+                && state.complete
+                && last_synced_state
+                    .is_some_and(|(_, time)| time != CODEX_EMPTY_TRANSCRIPT_SYNC_TIME)
+                && !stale_copy_paths.is_empty()
+                // A cached winner cannot justify dropping any turn beyond its
+                // coverage, even if a losing copy is now shorter and readable.
+                && !has_unreplaceable_codex_turns(
+                    conn,
+                    &identity,
+                    None,
+                    state.entry_count.unwrap_or_default(),
+                )?
+            {
+                let tx = conn.transaction().map_err(|error| error.to_string())?;
+                remove_stale_codex_copy_rows(&tx, &stale_copy_paths)?;
+                tx.commit().map_err(|error| error.to_string())?;
+                bump_sync_data_revision();
+            }
+            continue;
+        }
 
-        // Copies of the same rollout are dropped inside the canonical write's
-        // transaction, so a reader never observes the rollout without rows and
-        // a failed or empty canonical file leaves the copies intact.
-        let duplicates: Vec<CodexTranscript> = group
+        let parsed = match parsed {
+            Some(parsed) => parsed,
+            None => match parse_codex_session_file_with_diagnostics(&winner.path) {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    eprintln!("解析 Codex 會話檔案 {:?} 失敗: {error}", winner.path);
+                    continue;
+                }
+            },
+        };
+        // A writer may have changed the file while we read it. A subsequent
+        // pass will see the new fingerprint and rank the group again.
+        if !fs::metadata(&winner.path)
+            .is_ok_and(|metadata| codex_transcript_fingerprint(&metadata) == winner.fingerprint)
+        {
+            continue;
+        }
+
+        let complete_paths: HashSet<_> = candidates
             .iter()
-            .filter(|entry| entry.path != canonical.path)
-            .cloned()
+            .filter(|(_, state, _)| state.complete && state.entry_count.is_some_and(|n| n > 0))
+            .map(|(file, _, _)| file.path.as_path())
+            .chain(std::iter::once(winner.path.as_path()))
+            .map(|path| codex_transcript_path_key(&path.to_string_lossy()))
             .collect();
 
         sync_codex_transcript(
             conn,
-            codex_dir,
             &identity,
-            &canonical,
-            &transcript_paths,
-            &mut sync_states,
-            &duplicates,
-            true,
+            winner,
+            &state_key,
+            known_winner_paths,
+            &stale_copy_paths,
+            &complete_paths,
+            &parsed,
         )?;
     }
 
     Ok(())
 }
 
+/// A shorter copy should not erase extra turns only recorded from a missing,
+/// truncated, or damaged file. A revision of a live plain transcript can still
+/// intentionally replace its own rows (for example, after a user trims it).
+fn has_unreplaceable_codex_turns(
+    conn: &Connection,
+    identity: &str,
+    allow_shrink_if_readable: Option<&HashSet<String>>,
+    entry_count: usize,
+) -> Result<bool, String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT transcript_path, MAX(turn_no) FROM usage_entries
+             WHERE assistant_type = 'codex' AND usage_identity <> '' AND usage_identity = ?
+             AND import_source_id IS NULL AND import_batch_id IS NULL
+             GROUP BY transcript_path",
+        )
+        .map_err(|error| format!("準備比對 Codex rollout 回合失敗: {error}"))?;
+    let paths = stmt
+        .query_map(params![identity], |row| {
+            Ok((row.get::<_, Option<String>>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(|error| format!("比對 Codex rollout 回合失敗: {error}"))?;
+    let mut has_extra_turns = false;
+    let mut has_unreadable_path = false;
+    for path in paths {
+        let (path, max_turn) =
+            path.map_err(|error| format!("讀取 Codex rollout 路徑失敗: {error}"))?;
+        has_extra_turns |= max_turn > entry_count as i64;
+        has_unreadable_path |= !path.is_some_and(|path| {
+            allow_shrink_if_readable
+                .is_some_and(|paths| paths.contains(&codex_transcript_path_key(&path)))
+        });
+    }
+    Ok(has_extra_turns && has_unreadable_path)
+}
+
 /// Sync one Codex rollout transcript, replacing every row of that rollout.
-// Internal helper passing preloaded transcript_paths and sync_states caches to avoid per-file queries.
 #[allow(clippy::too_many_arguments)]
 fn sync_codex_transcript(
     conn: &mut Connection,
-    codex_dir: &Path,
     identity: &str,
     transcript: &CodexTranscript,
-    transcript_paths: &HashMap<String, Vec<String>>,
-    sync_states: &mut HashMap<String, (u64, i64)>,
-    duplicates: &[CodexTranscript],
-    allow_fallback: bool,
+    state_key: &str,
+    known_transcript_paths: Option<&Vec<String>>,
+    stale_copy_paths: &[String],
+    complete_paths: &HashSet<String>,
+    parsed: &CodexSessionParse,
 ) -> Result<(), String> {
-    let state_path = portable_relative_path(codex_dir, &transcript.path);
-    let state_key = format!("codex:{}", state_path);
-
-    let last_synced_state: Option<(u64, i64)> = sync_states.get(&state_key).copied();
-
     let current_size = transcript.size;
-    let transcript_path = transcript.path.to_string_lossy().into_owned();
-    let transcript_path_key = codex_transcript_path_key(&transcript_path);
-    let known_transcript_paths = transcript_paths.get(&transcript_path_key);
+    let transcript_path = transcript.path.to_string_lossy();
     let transcript_is_current = known_transcript_paths.is_some();
-    let stale_copy_paths = stale_codex_copy_paths(transcript_paths, duplicates);
-    // The empty marker also covers transcripts that only parsed partially, so a
-    // state that carries it must never justify dropping the copies: the rows
-    // stored for them may be the only complete record of the rollout.
-    let state_is_complete = !matches!(
-        last_synced_state,
-        Some((_, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME))
-    );
-
-    if !codex_transcript_needs_sync(current_size, last_synced_state, transcript_is_current) {
-        // The canonical transcript is already stored, so copies that were
-        // synced before it won the canonical choice can be dropped safely.
-        if transcript_is_current && state_is_complete && !stale_copy_paths.is_empty() {
-            let tx = conn
-                .transaction()
-                .map_err(|error| format!("Transaction BEGIN 失敗: {error}"))?;
-            remove_stale_codex_copy_rows(&tx, &stale_copy_paths)?;
-            tx.commit()
-                .map_err(|error| format!("Transaction COMMIT 失敗: {error}"))?;
-            bump_sync_data_revision();
-        }
-        return Ok(());
-    }
-
-    let parsed = parse_codex_session_file_with_diagnostics(&transcript.path);
-
-    if let Err(error) = &parsed {
-        eprintln!("解析 Codex 會話檔案 {:?} 失敗: {}", transcript.path, error);
-    }
-
-    let parsed_completely = matches!(&parsed, Ok(parsed) if parsed.malformed_lines == 0);
-    let has_usage = matches!(&parsed, Ok(parsed) if !parsed.entries.is_empty());
-
-    // The canonical choice prefers the longest file, which can be a transcript
-    // that is still being written or is damaged, while a copy of it still holds
-    // the complete usage. With no local rows stored yet there is nothing to
-    // protect, so the usage is taken from the copy that parses cleanly and covers
-    // more turns instead of recording the rollout as incomplete.
-    if allow_fallback && !transcript_is_current && (!has_usage || !parsed_completely) {
-        let canonical_entries = match &parsed {
-            Ok(parsed) => parsed.entries.len(),
-            Err(_) => 0,
-        };
-        if let Some(fallback) = usable_codex_duplicate(duplicates, canonical_entries) {
-            let remaining: Vec<CodexTranscript> = duplicates
-                .iter()
-                .filter(|duplicate| duplicate.path != fallback.path)
-                .cloned()
-                .collect();
-            return sync_codex_transcript(
-                conn,
-                codex_dir,
-                identity,
-                fallback,
-                transcript_paths,
-                sync_states,
-                &remaining,
-                false,
-            );
-        }
-    }
-
-    let parsed = match parsed {
-        Ok(parsed) => parsed,
-        Err(_) => return Ok(()),
-    };
-
-    if parsed.entries.is_empty() {
-        // The rollout has no usage yet, so existing rows (including copies)
-        // stay until the transcript carries data.
-        conn.execute(
-            "INSERT OR REPLACE INTO sync_state
-             (filename, last_synced_size, last_synced_time)
-             VALUES (?, ?, ?)",
-            params![
-                state_key,
-                current_size as i64,
-                CODEX_EMPTY_TRANSCRIPT_SYNC_TIME
-            ],
-        )
-        .map_err(|error| format!("記錄空白 Codex transcript 同步狀態失敗: {error}"))?;
-        sync_states.insert(state_key, (current_size, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME));
-        return Ok(());
-    }
+    let can_replace = parsed.malformed_lines == 0
+        && !parsed.entries.is_empty()
+        && !has_unreplaceable_codex_turns(
+            conn,
+            identity,
+            (!is_compressed(&transcript.path)).then_some(complete_paths),
+            parsed.entries.len(),
+        )?;
 
     // A transcript with unreadable lines was caught mid-write or is damaged, so
     // the parsed entries may be a prefix of the real usage. Replacing the stored
     // rows in that state would drop the turns that only the other copies still
     // hold, so the parsed entries are added without clearing anything.
-    let parsed_completely = parsed.malformed_lines == 0;
-
     let tx = conn
         .transaction()
         .map_err(|error| format!("Transaction BEGIN 失敗: {error}"))?;
 
-    if parsed_completely {
+    if can_replace {
         purge_codex_transcript_rows(
             &tx,
             identity,
             &transcript_path,
             known_transcript_paths,
-            &stale_copy_paths,
+            stale_copy_paths,
         )?;
     }
 
@@ -7558,7 +7822,7 @@ fn sync_codex_transcript(
         // means "nothing complete stored yet", which keeps the next passes from
         // re-parsing the file and stops a damaged transcript from being treated
         // as a safe replacement for its copies.
-        let last_synced_time = if parsed_completely && (wrote_local_rows || transcript_is_current) {
+        let last_synced_time = if can_replace && (wrote_local_rows || transcript_is_current) {
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -7572,15 +7836,12 @@ fn sync_codex_transcript(
             params![state_key, current_size as i64, last_synced_time],
         );
 
-        if update_state_res.is_ok() {
-            if let Err(e) = tx.commit() {
-                eprintln!("Transaction COMMIT 失敗: {}", e);
-            } else {
-                sync_states.insert(state_key, (current_size, last_synced_time));
-                if wrote_local_rows || parsed_completely {
-                    bump_sync_data_revision();
-                }
-            }
+        update_state_res.map_err(|error| format!("更新 Codex 同步狀態失敗: {error}"))?;
+        mark_codex_transcript_applied(&tx, &transcript.path)?;
+        tx.commit()
+            .map_err(|error| format!("Transaction COMMIT 失敗: {error}"))?;
+        if wrote_local_rows || can_replace {
+            bump_sync_data_revision();
         }
     }
 
@@ -9008,6 +9269,18 @@ enum DateMatch<'a> {
     Range(&'a str, &'a str),
 }
 
+/// 在跨機去重後才調整報表的輪號。資料庫與匯出仍以檔案內的輪號辨識同一次用量。
+fn query_report_entries(
+    conn: &rusqlite::Connection,
+    date_match: DateMatch<'_>,
+    assistant: &str,
+    scope: &DeviceScope,
+) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
+    let mut rows = query_usage_entries(conn, date_match, assistant, scope)?;
+    crate::reporting::number_codex_turns(&mut rows);
+    Ok(rows)
+}
+
 /// 依 [`DeviceScope`] 讀取本機、單一遠端電腦，或合併全部電腦的列。
 fn query_usage_entries(
     conn: &rusqlite::Connection,
@@ -9242,7 +9515,7 @@ pub fn get_usage_entries_by_date(
     date: &str,
     assistant: &str,
 ) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
-    get_usage_entries_by_date_in_scope(conn, date, assistant, &DeviceScope::Local)
+    query_usage_entries(conn, DateMatch::Exact(date), assistant, &DeviceScope::Local)
 }
 
 pub(crate) fn get_usage_entries_by_date_in_scope(
@@ -9251,7 +9524,7 @@ pub(crate) fn get_usage_entries_by_date_in_scope(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<UsageDayRecordWithAssistant>, String> {
-    query_usage_entries(conn, DateMatch::Exact(date), assistant, scope)
+    query_report_entries(conn, DateMatch::Exact(date), assistant, scope)
 }
 
 #[derive(Debug, Clone)]
@@ -9262,7 +9535,7 @@ pub(crate) struct SearchableSessionMeta {
     pub source_dir_key: Option<String>,
     pub parent_session_id: Option<String>,
     /// 由舊到新；續接的 Codex 對話才會有好幾個。
-    pub transcripts: Vec<String>,
+    pub transcripts: Vec<SessionTranscript>,
     pub session_name: Option<String>,
     pub cwd: Option<String>,
     pub agent_nickname: Option<String>,
@@ -9294,9 +9567,9 @@ pub(crate) fn list_all_searchable_sessions(
         .prepare(
             "SELECT assistant_type, session_id, source_kind, source_dir_key,
                     parent_session_id, transcript_path, session_name, cwd,
-                    agent_nickname, model, date, timestamp
+                    agent_nickname, model, date, timestamp, turn_no
              FROM usage_entries
-             ORDER BY timestamp ASC, id ASC",
+             ORDER BY timestamp ASC, transcript_path ASC, id ASC",
         )
         .map_err(|error| format!("準備全域可搜尋會話查詢失敗: {error}"))?;
 
@@ -9329,6 +9602,8 @@ pub(crate) fn list_all_searchable_sessions(
         let date: String = row.get(10).map_err(|e| e.to_string())?;
         let timestamp: String = row.get(11).map_err(|e| e.to_string())?;
 
+        let turn_no = row.get::<_, u32>(12).map_err(|e| e.to_string())?;
+
         let key = SearchableSessionKey {
             assistant_type: assistant_type.clone(),
             source_kind: source_kind.clone(),
@@ -9338,7 +9613,12 @@ pub(crate) fn list_all_searchable_sessions(
         };
 
         if let Some(existing) = map.get_mut(&key) {
-            add_transcript(&mut existing.transcripts, &assistant_type, transcript_path);
+            add_transcript(
+                &mut existing.transcripts,
+                &assistant_type,
+                transcript_path,
+                turn_no,
+            );
             if session_name.is_some() {
                 existing.session_name = session_name;
             }
@@ -9362,7 +9642,13 @@ pub(crate) fn list_all_searchable_sessions(
                     source_kind,
                     source_dir_key,
                     parent_session_id,
-                    transcripts: transcript_path.into_iter().collect(),
+                    transcripts: transcript_path
+                        .into_iter()
+                        .map(|path| SessionTranscript {
+                            path,
+                            last_turn: turn_no,
+                        })
+                        .collect(),
                     session_name,
                     cwd,
                     agent_nickname,
@@ -9384,11 +9670,27 @@ pub(crate) fn list_all_searchable_sessions(
     Ok(sessions)
 }
 
-/// 記下新的記錄檔。只有 Codex 續接的對話需要讀好幾個。
-pub(crate) fn add_transcript(paths: &mut Vec<String>, assistant: &str, path: Option<String>) {
-    let wanted = paths.is_empty() || assistant == "codex";
-    if let Some(path) = path.filter(|path| wanted && !paths.contains(path)) {
-        paths.push(path);
+#[derive(Clone, Debug)]
+pub(crate) struct SessionTranscript {
+    pub(crate) path: String,
+    pub(crate) last_turn: u32,
+}
+
+/// 只有 Codex 的續接會話才會有多個記錄檔，輪次由各檔案分開計算。
+pub(crate) fn add_transcript(
+    transcripts: &mut Vec<SessionTranscript>,
+    assistant: &str,
+    path: Option<String>,
+    turn_no: u32,
+) {
+    let Some(path) = path else { return };
+    if let Some(transcript) = transcripts.iter_mut().find(|file| file.path == path) {
+        transcript.last_turn = transcript.last_turn.max(turn_no);
+    } else if transcripts.is_empty() || assistant == "codex" {
+        transcripts.push(SessionTranscript {
+            path,
+            last_turn: turn_no,
+        });
     }
 }
 
@@ -10328,12 +10630,17 @@ impl SessionLookup {
         conn: &rusqlite::Connection,
         session_id: &str,
         parent_scope: ParentSessionScope<'_>,
-    ) -> Result<Vec<String>, String> {
+    ) -> Result<Vec<SessionTranscript>, String> {
         if self.assistant_type != "codex" {
-            return Ok(self.transcript_path.clone().into_iter().collect());
+            return Ok(self
+                .transcript_path
+                .clone()
+                .into_iter()
+                .map(|path| SessionTranscript { path, last_turn: 0 })
+                .collect());
         }
         let mut sql = String::from(
-            "SELECT transcript_path FROM usage_entries
+            "SELECT transcript_path, MAX(turn_no) FROM usage_entries
              WHERE assistant_type = ? AND session_id = ? AND source_kind = ?
                AND source_dir_key IS ? AND transcript_path <> ''",
         );
@@ -10349,7 +10656,12 @@ impl SessionLookup {
         let describe = |error: rusqlite::Error| format!("查詢會話的記錄檔失敗: {error}");
         let mut query = conn.prepare(&sql).map_err(describe)?;
         let paths = query
-            .query_map(rusqlite::params_from_iter(values), |row| row.get(0))
+            .query_map(rusqlite::params_from_iter(values), |row| {
+                Ok(SessionTranscript {
+                    path: row.get(0)?,
+                    last_turn: row.get(1)?,
+                })
+            })
             .map_err(describe)?;
         paths.collect::<Result<_, _>>().map_err(describe)
     }
@@ -11180,7 +11492,7 @@ pub(crate) fn get_usage_entries_by_month(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(conn, DateMatch::Period(year_month), assistant, scope)?;
+    let rows = query_report_entries(conn, DateMatch::Period(year_month), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -11205,7 +11517,7 @@ pub(crate) fn get_usage_entries_by_year(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(conn, DateMatch::Period(year), assistant, scope)?;
+    let rows = query_report_entries(conn, DateMatch::Period(year), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -11225,7 +11537,7 @@ pub(crate) fn get_usage_entries_by_range(
     assistant: &str,
     scope: &DeviceScope,
 ) -> Result<Vec<DatedUsageEntry>, String> {
-    let rows = query_usage_entries(conn, DateMatch::Range(start, end), assistant, scope)?;
+    let rows = query_report_entries(conn, DateMatch::Range(start, end), assistant, scope)?;
     Ok(rows
         .into_iter()
         .map(|row| DatedUsageEntry {
@@ -14865,7 +15177,7 @@ mod tests {
         .unwrap();
         assert!(
             fs::metadata(&canonical).unwrap().len() > fs::metadata(&complete_copy).unwrap().len(),
-            "the larger file wins the canonical choice, so the torn one must be bigger"
+            "the torn copy must remain larger even though it carries fewer events"
         );
 
         sync_codex_usage_logs(&mut conn).unwrap();
@@ -15077,7 +15389,7 @@ mod tests {
         .unwrap();
         assert!(
             fs::metadata(&growing).unwrap().len() > fs::metadata(&archived).unwrap().len(),
-            "the growing file must win the canonical choice"
+            "the growing file is larger and carries extra usage"
         );
 
         sync_codex_usage_logs(&mut conn).unwrap();
@@ -15136,8 +15448,8 @@ mod tests {
         let active_path = sessions_dir.join(file_name);
         let archived_path = archived_dir.join(file_name);
 
-        // The live file is the canonical copy (larger and inside `sessions`)
-        // but carries no usage, so nothing may be rewritten or dropped.
+        // The live file is damaged, and the archived copy is shorter than
+        // the combined stored turns. The existing rows must survive.
         fs::write(&active_path, "not json\n".repeat(400)).unwrap();
         fs::write(
             &archived_path,
@@ -15653,7 +15965,7 @@ mod tests {
             ],
         )
         .unwrap();
-        // 升級前狀態二：cursor 大小 = 檔案目前大小 → codex_transcript_needs_sync
+        // 升級前狀態二：cursor 大小 = 檔案目前大小 → 舊版掃描會略過
         // 對「大小不變＋列已存在」的檔案直接跳過，父層永久卡死。
         let state_key = format!("codex:{}", portable_relative_path(&root, &path));
         conn.execute(
@@ -15818,6 +16130,91 @@ mod tests {
     }
 
     #[test]
+    fn codex_turns_before_search_indexing_survive_a_missing_first_segment() {
+        let (root, day) = codex_fixture("codex-prompt-count");
+        let first = day.join("rollout-first.jsonl");
+        let events = [
+            codex_session_meta("main"),
+            r#"{"timestamp":"t1","type":"event_msg","payload":{"type":"user_message","message":"question"}}"#.into(),
+            r#"{"timestamp":"t1","type":"response_item","payload":{"type":"message","role":"user","content":"question"}}"#.into(),
+            codex_usage("2026-12-09T01:00:01Z", [1000, 800, 50], [1000, 800, 50]),
+            r#"{"timestamp":"t2","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"unbilled"}]}}"#.into(),
+        ];
+        fs::write(&first, events.join("\n")).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        fs::rename(&first, root.join("held")).unwrap();
+        let stored = SessionTranscript {
+            path: first.to_str().unwrap().to_string(),
+            last_turn: 1,
+        };
+        let files = [
+            crate::session_files::SessionFile {
+                transcript: Some(&stored),
+                path: None,
+            },
+            crate::session_files::SessionFile {
+                transcript: None,
+                path: Some(day.join("rollout-next.jsonl")),
+            },
+        ];
+        let history =
+            crate::session_search::load_codex_timeline_history(&conn, "main", &files).unwrap();
+        assert_eq!(history.segment_turns.get("rollout=rollout-first"), Some(&2));
+        // 上次建索引後又收到了新提示詞，收集進度比索引快。
+        conn.execute(
+            "INSERT INTO search_codex_segments VALUES ('main', 'rollout=rollout-first', 1)",
+            [],
+        )
+        .unwrap();
+        let newer =
+            crate::session_search::load_codex_timeline_history(&conn, "main", &files).unwrap();
+        assert_eq!(newer.segment_turns.get("rollout=rollout-first"), Some(&2));
+        // 只有用量、沒有使用者提示詞的片段不會推進提示詞輪號。
+        fs::write(&first, format!("{}\n{}\n", events[0], events[3])).unwrap();
+        sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+        fs::rename(&first, root.join("held-zero")).unwrap();
+        let zero =
+            crate::session_search::load_codex_timeline_history(&conn, "main", &files).unwrap();
+        assert_eq!(zero.segment_turns.get("rollout=rollout-first"), Some(&0));
+
+        // 一段若只有助理回覆，時間軸仍會顯示第 1 輪。追加用量後也不能降回 0。
+        for (i, reply) in [
+            r#"{"type":"event_msg","payload":{"type":"agent_message","message":"answer"}}"#,
+            r#"{"type":"response_item","payload":{"type":"message","role":"assistant","content":"answer"}}"#,
+        ].iter().enumerate() {
+            fs::write(&first, format!("{}\n{}\n{}\n", events[0], reply, events[3])).unwrap();
+            sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
+            fs::rename(&first, root.join(format!("held-reply-{i}"))).unwrap();
+            let reply = crate::session_search::load_codex_timeline_history(&conn, "main", &files).unwrap();
+            assert_eq!(reply.segment_turns.get("rollout=rollout-first"), Some(&1));
+        }
+    }
+
+    #[test]
+    fn codex_partial_index_keeps_the_best_known_timeline_length() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let tx = conn.transaction().unwrap();
+        tx.execute(
+            "INSERT INTO codex_transcript_state (path, complete, applied) VALUES ('file', 0, 0)",
+            [],
+        )
+        .unwrap();
+        for (turns, complete, expected) in
+            [(2, false, 2), (1, false, 2), (3, false, 3), (0, true, 0)]
+        {
+            record_codex_indexed_turns(&tx, "session", "segment", "file", turns, complete).unwrap();
+            let counts = tx.query_row(
+                "SELECT timeline_turns, last_turn FROM codex_transcript_state CROSS JOIN search_codex_segments",
+                [], |row| Ok((row.get::<_, Option<u32>>(0)?, row.get::<_, u32>(1)?)),
+            ).unwrap();
+            assert_eq!(counts, (Some(expected), expected));
+        }
+    }
+
+    #[test]
     fn a_continued_codex_session_counts_each_call_once() {
         let (root, day) = codex_fixture("codex-continued");
         let first = [
@@ -15865,7 +16262,6 @@ mod tests {
 
     #[test]
     fn a_compressed_codex_transcript_is_the_same_rollout() {
-        // `zstd -19` 壓縮的一段對話，內容和下面的 `lines` 相同。
         let (root, day) = codex_fixture("codex-compressed");
         let lines = [
             codex_session_meta("main"),
@@ -15882,10 +16278,7 @@ mod tests {
 
         // Codex 之後把同一個檔案壓縮，不可以多算一次。
         let packed = day.join("rollout-2026-12-09T01-00-00-main.jsonl.zst");
-        let content = ruzstd::encoding::compress_to_vec(
-            fs::read(&plain).unwrap().as_slice(),
-            ruzstd::encoding::CompressionLevel::Fastest,
-        );
+        let content = zstd::encode_all(fs::read(&plain).unwrap().as_slice(), 1).unwrap();
         fs::write(&packed, content).unwrap();
         fs::remove_file(&plain).unwrap();
         sync_codex_usage_logs_from(&mut conn, std::slice::from_ref(&root)).unwrap();
@@ -15908,6 +16301,202 @@ mod tests {
             "損壞的檔案不可以刪掉已有的用量"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_later_compressed_copy_with_more_usage_wins_over_a_larger_plain_copy() {
+        let (root, day) = codex_fixture("codex-copy-coverage");
+        let plain = day.join("rollout-2026-12-09T08-00-00-coverage.jsonl");
+        let packed = plain.with_extension("jsonl.zst");
+        let initial = format!(
+            "{}\n{}\n",
+            codex_session_meta("coverage-session"),
+            codex_token_count_event("2026-12-09T08:00:00Z", 100, 20, 10),
+        );
+        fs::write(&plain, format!("{initial}{}\n", " ".repeat(1000))).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let roots = std::slice::from_ref(&root);
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        assert_eq!(count_agent_rows(&conn, "codex"), 1);
+        let complete = format!(
+            "{initial}{}\n",
+            codex_token_count_event("2026-12-09T08:01:00Z", 200, 40, 20),
+        );
+        let compressed = zstd::encode_all(complete.as_bytes(), 1).unwrap();
+        assert!(compressed.len() < fs::metadata(&plain).unwrap().len() as usize);
+        fs::write(&packed, compressed).unwrap();
+
+        for _ in 0..2 {
+            sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+            assert_eq!(count_agent_rows(&conn, "codex"), 2);
+            assert_eq!(sum_agent_delta_total(&conn, "codex"), 220);
+            let source: String = conn
+                .query_row(
+                    "SELECT DISTINCT transcript_path FROM usage_entries",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(PathBuf::from(source), packed);
+        }
+    }
+
+    #[test]
+    fn repeated_zero_usage_codex_checkpoints_do_not_out_rank_added_usage() {
+        let (root, day) = codex_fixture("codex-positive-copy");
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let name = "rollout-2026-12-09T08-00-00-positive.jsonl";
+        let original = day.join(name);
+        let alternate = archive.join(name);
+        let root = std::slice::from_ref(&root);
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let event = |minute, input| {
+            codex_token_count_event(&format!("2026-12-09T08:0{minute}:00Z"), input, 0, 0)
+        };
+        let initial = format!("{}\n{}\n", codex_session_meta("positive"), event(1, 100));
+        fs::write(original, format!("{initial}{}\n", event(2, 200))).unwrap();
+        sync_codex_usage_logs_from(&mut conn, root).unwrap();
+        assert_eq!(sum_agent_delta_total(&conn, "codex"), 200);
+        for content in [
+            format!("{initial}{}\n{}\n", event(2, 100), event(3, 100)),
+            initial,
+        ] {
+            fs::write(&alternate, content).unwrap();
+            for _ in 0..2 {
+                sync_codex_usage_logs_from(&mut conn, root).unwrap();
+                assert_eq!(sum_agent_delta_total(&conn, "codex"), 200);
+            }
+        }
+    }
+
+    #[test]
+    fn cached_codex_winner_keeps_turns_only_stored_by_a_damaged_copy() {
+        let (root, day) = codex_fixture("codex-cached-winner");
+        let archive = root.join("archived_sessions");
+        fs::create_dir_all(&archive).unwrap();
+        let name = "rollout-2026-12-09T08-00-00-cached.jsonl";
+        let winner = day.join(name);
+        let copy = archive.join(name);
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let roots = std::slice::from_ref(&root);
+        let event = |minute: u8| {
+            codex_token_count_event(
+                &format!("2026-12-09T08:0{minute}:00Z"),
+                u64::from(minute) * 100,
+                u64::from(minute) * 20,
+                0,
+            )
+        };
+        let initial = format!(
+            "{}\n{}\n{}\n",
+            codex_session_meta("cached"),
+            event(1),
+            event(2)
+        );
+        fs::write(&winner, &initial).unwrap();
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+
+        // The partial copy can add newer turns but cannot replace old usage.
+        fs::write(&copy, format!("{initial}{}\n{}\n{{", event(3), event(4))).unwrap();
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        let before = codex_deltas(&conn);
+        assert_eq!(before.len(), 4);
+
+        // After the other copy stops yielding useful entries, the verified
+        // older winner is current again, but only covers the first two turns.
+        fs::write(&copy, codex_session_meta("cached")).unwrap();
+        for _ in 0..2 {
+            sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+            assert_eq!(codex_deltas(&conn), before);
+        }
+    }
+
+    #[test]
+    fn a_truncated_codex_frame_keeps_usage_and_is_retried_only_when_changed() {
+        let (root, day) = codex_fixture("codex-damaged-frame");
+        let plain = day.join("rollout-2026-12-09T08-00-00-damaged.jsonl");
+        let packed = plain.with_extension("jsonl.zst");
+        let initial = format!(
+            "{}\n{}\n",
+            codex_session_meta("damaged-session"),
+            codex_token_count_event("2026-12-09T08:00:00Z", 100, 20, 10),
+        );
+        let second = format!(
+            "{}\n",
+            codex_token_count_event("2026-12-09T08:01:00Z", 200, 40, 20),
+        );
+        let mut compressed = zstd::encode_all(initial.as_bytes(), 1).unwrap();
+        compressed.extend(zstd::encode_all(second.as_bytes(), 1).unwrap());
+        fs::write(&packed, &compressed).unwrap();
+        // This shorter but readable copy must not replace previously stored turns.
+        fs::write(&plain, &initial).unwrap();
+        let mut conn = Connection::open_in_memory().unwrap();
+        init_db(&conn).unwrap();
+        let roots = std::slice::from_ref(&root);
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        let before = codex_deltas(&conn);
+        assert_eq!(before.len(), 2);
+
+        // The first frame is intact. Reading a prefix of the second frame may
+        // produce JSON, but it must not turn a damaged frame into a successful parse.
+        fs::write(&packed, &compressed[..compressed.len() - 1]).unwrap();
+        assert_eq!(
+            parse_codex_session_file_with_diagnostics(&packed)
+                .err()
+                .unwrap()
+                .kind(),
+            std::io::ErrorKind::UnexpectedEof
+        );
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        assert!(codex_transcript_read_failed(&conn, &packed));
+        assert_eq!(codex_deltas(&conn), before);
+
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER expect_cached_failure BEFORE INSERT ON codex_transcript_state
+             WHEN NEW.entry_count IS NULL BEGIN SELECT RAISE(ABORT, 'retried damaged transcript'); END",
+        )
+        .unwrap();
+        let healthy = day.join("rollout-2026-12-09T07-00-00-healthy.jsonl");
+        let other = format!(
+            "{}\n{}\n",
+            codex_session_meta("healthy-session"),
+            codex_token_count_event("2026-12-09T07:00:00Z", 300, 60, 30),
+        );
+        fs::write(healthy, other).unwrap();
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        assert_eq!(count_agent_rows(&conn, "codex"), 3);
+        assert_eq!(&codex_deltas(&conn)[1..], before.as_slice());
+
+        // An equal-length damaged revision is still a distinct fingerprint,
+        // so a later repair with the same size must be considered again.
+        conn.execute_batch("DROP TRIGGER expect_cached_failure")
+            .unwrap();
+        let mut broken = compressed.clone();
+        broken[0] = 0;
+        fs::write(&packed, broken).unwrap();
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        assert!(codex_transcript_read_failed(&conn, &packed));
+        fs::write(&packed, &compressed).unwrap();
+        let repaired = File::options().write(true).open(&packed).unwrap();
+        repaired
+            .set_times(
+                fs::FileTimes::new()
+                    .set_modified(SystemTime::now() + std::time::Duration::from_secs(2)),
+            )
+            .unwrap();
+        assert!(!codex_transcript_read_failed(&conn, &packed));
+        sync_codex_usage_logs_from(&mut conn, roots).unwrap();
+        assert_eq!(&codex_deltas(&conn)[1..], before.as_slice());
+        let state = load_codex_transcript_states(&conn).unwrap();
+        assert!(state.get(packed.to_str().unwrap()).unwrap().complete);
+        assert_eq!(
+            state.get(packed.to_str().unwrap()).unwrap().entry_count,
+            Some(2)
+        );
     }
 
     #[test]
@@ -17065,19 +17654,6 @@ mod tests {
                 .any(|detail| detail.contains("idx_assistant_transcript_path")),
             "查詢計畫未使用 transcript 路徑索引：{details:?}"
         );
-    }
-
-    #[test]
-    fn codex_sync_skips_unchanged_empty_transcripts() {
-        assert!(codex_transcript_needs_sync(10, None, false));
-        assert!(codex_transcript_needs_sync(10, Some((9, 0)), true));
-        assert!(codex_transcript_needs_sync(10, Some((10, 0)), false));
-        assert!(!codex_transcript_needs_sync(10, Some((10, 0)), true));
-        assert!(!codex_transcript_needs_sync(
-            10,
-            Some((10, CODEX_EMPTY_TRANSCRIPT_SYNC_TIME)),
-            false
-        ));
     }
 
     #[test]
@@ -29539,7 +30115,7 @@ mod tests {
     /// PRRT_kwDOTOgsec6yV-qI 升級情境夾具：「已同步舊資料」的既有庫形狀——
     /// `migration:codex_session_identity_v11` 標記已記錄（硬編字面值模擬發布
     /// build 的資料庫；用常數會跟著本 PR 升版種錯）、大小不變的 codex cursor
-    /// （`codex_transcript_needs_sync` 對它永遠回 false）、pre-8237419 落盤的
+    /// （舊版掃描會略過）、pre-8237419 落盤的
     /// 未 trim session_id 列、孤兒列（transcript 已刪）、匯入碰撞組與本地同鍵
     /// 碰撞列。`migration:parent_session_id_normalization_v3` 標記刻意拔掉＝
     /// 新 build 第一次啟動（該 key 隨 PR #74 首發，未出現於任何發佈 build，

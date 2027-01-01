@@ -192,6 +192,33 @@ fn remote(id: &str) -> DeviceScope {
 }
 
 #[test]
+fn remote_codex_rollouts_keep_their_order_across_utc_midnight_without_paths() {
+    let folder = Folder::new();
+    let a = Computer::new(ID_A, "A");
+    let mut b = Computer::new(ID_B, "B");
+    for (date, segment) in [("2026-11-30", "a"), ("2026-12-01", "b")] {
+        a.conn.execute(
+            "INSERT INTO usage_entries (assistant_type, source_kind, session_id, date, timestamp,
+             turn_no, usage_identity, transcript_path, delta_input, delta_output, delta_total)
+             VALUES ('codex','codex-cli','continued',?1,?1 || 'T00:00:00Z',1,?2,?3,10,2,12)",
+            params![date, format!("rollout=rollout-{segment}"), format!("/sample/rollout-{segment}.jsonl")],
+        ).unwrap();
+    }
+    a.publish(&folder);
+    b.pull(&folder);
+    for scope in [remote(ID_A), DeviceScope::All] {
+        let rows = b.range(&scope);
+        assert!(rows.iter().all(|r| r.entry.transcript_path.is_none()));
+        assert_eq!(
+            rows.iter().map(|r| r.entry.turn_no).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(b.total(&scope), 24);
+        assert_eq!(b.day("2026-12-01", &scope)[0].record.entry.turn_no, 1);
+    }
+}
+
+#[test]
 fn both_computers_see_the_sum_and_each_one_separately() {
     let folder = Folder::new();
     let mut a = Computer::new(ID_A, "實驗室 Windows");

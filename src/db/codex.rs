@@ -55,13 +55,18 @@ pub(super) fn uncompressed_name(path: &str) -> &str {
 /// 開啟記錄檔，壓縮過的邊讀邊解壓。
 pub(crate) fn open_transcript(path: &Path) -> std::io::Result<Box<dyn BufRead>> {
     let file = BufReader::new(File::open(path)?);
-    let name = path.to_string_lossy();
-    if uncompressed_name(&name).len() == name.len() {
+    if !is_compressed(path) {
         return Ok(Box::new(file));
     }
-    let decoder = ruzstd::decoding::StreamingDecoder::new(file)
-        .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error.to_string()))?;
+    let mut decoder = zstd::Decoder::with_buffer(file)?;
+    // Keep the decoder's history window within 128 MiB.
+    decoder.window_log_max(27)?;
     Ok(Box::new(BufReader::new(decoder)))
+}
+
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zst"))
 }
 
 /// 記錄檔現在的位置：原本的檔案，或 Codex 壓縮之後的版本。
@@ -79,7 +84,17 @@ pub(crate) fn existing_transcript(path: PathBuf) -> PathBuf {
     }
 }
 
-fn codex_content_to_text(content: &serde_json::Value) -> String {
+/// `event_msg` 與 `response_item` 可能是同一則提示詞。收集與時間軸必須用相同規則計數。
+#[derive(Default)]
+pub(crate) struct CodexPrompts(HashSet<(String, String)>);
+
+impl CodexPrompts {
+    pub(crate) fn observe(&mut self, timestamp: &str, text: &str) -> bool {
+        !text.trim().is_empty() && self.0.insert((timestamp.to_owned(), text.to_owned()))
+    }
+}
+
+pub(crate) fn codex_content_to_text(content: &serde_json::Value) -> String {
     if let Some(text) = content.as_str() {
         return text.to_string();
     }
@@ -210,7 +225,8 @@ fn codex_usage_delta(
 /// Result of parsing one Codex rollout transcript.
 pub(super) struct CodexSessionParse {
     pub(super) entries: Vec<UsageEntry>,
-    /// Number of lines that could not be read or were not valid JSON.
+    pub(super) timeline_turns: usize,
+    /// Number of plain JSONL lines with invalid UTF-8 or JSON.
     ///
     /// Codex appends to a rollout while it runs, so a torn last line means the
     /// read caught the file mid-write and the parsed entries may be incomplete.
@@ -219,8 +235,8 @@ pub(super) struct CodexSessionParse {
 
 pub(super) fn parse_codex_session_file_with_diagnostics(
     filepath: &Path,
-) -> Result<CodexSessionParse, String> {
-    let reader = open_transcript(filepath).map_err(|e| format!("無法開啟檔案: {}", e))?;
+) -> std::io::Result<CodexSessionParse> {
+    let mut reader = open_transcript(filepath)?;
     let fallback_session_id = filepath
         .file_name()
         .and_then(|name| {
@@ -247,15 +263,22 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
     let mut session_identity_locked = false;
     let mut completed_task_duration_ms: Option<u64> = None;
     let mut turn_and_token_events = Vec::new();
+    let mut prompts = CodexPrompts::default();
+    let mut saw_reply = false;
     let mut malformed_lines = 0usize;
 
-    for line_res in reader.lines() {
-        let line = match line_res {
-            Ok(line) => line,
-            Err(_) => {
-                malformed_lines += 1;
-                continue;
-            }
+    let mut bytes = Vec::new();
+    loop {
+        bytes.clear();
+        // A decoder error is terminal. Retrying the same read can return the
+        // same error forever, and treating it as EOF would accept a partial frame.
+        let length = reader.read_until(b'\n', &mut bytes)?;
+        if length == 0 {
+            break;
+        }
+        let Ok(line) = std::str::from_utf8(&bytes) else {
+            malformed_lines += 1;
+            continue;
         };
         if line.trim().is_empty() {
             continue;
@@ -268,14 +291,16 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             && !line.contains("turn_context")
             && !line.contains("session_meta")
             && !line.contains("task_complete")
+            && !line.contains("user_message")
+            && !(line.contains("response_item") && line.contains("user"))
         {
-            if serde_json::from_str::<serde::de::IgnoredAny>(&line).is_err() {
+            if serde_json::from_str::<serde::de::IgnoredAny>(line).is_err() {
                 malformed_lines += 1;
             }
             continue;
         }
 
-        let event = match serde_json::from_str::<serde_json::Value>(&line) {
+        let event = match serde_json::from_str::<serde_json::Value>(line) {
             Ok(event) => event,
             Err(_) => {
                 malformed_lines += 1;
@@ -373,6 +398,10 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
                 .or(reasoning_effort);
         }
 
+        let timestamp = event
+            .get("timestamp")
+            .and_then(|t| t.as_str())
+            .unwrap_or("");
         match (event_type, payload_type) {
             ("response_item", "agent_message") if subagent_task_name.is_none() => {
                 if let Some(agent_path) = subagent_path.as_deref() {
@@ -381,6 +410,7 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
             }
             ("event_msg", "user_message") => {
                 if let Some(message) = payload.get("message").and_then(|message| message.as_str()) {
+                    prompts.observe(timestamp, message);
                     session_name_selector.observe_user_prompt(message);
                 }
             }
@@ -388,16 +418,29 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
                 if payload.get("role").and_then(|role| role.as_str()) == Some("user") =>
             {
                 if let Some(content) = payload.get("content") {
-                    session_name_selector.observe_user_prompt(&codex_content_to_text(content));
+                    let message = codex_content_to_text(content);
+                    prompts.observe(timestamp, &message);
+                    session_name_selector.observe_user_prompt(&message);
                 }
             }
-            ("event_msg", "agent_message")
-            | ("response_item", "function_call" | "function_call_output") => {
+            ("event_msg", "agent_message") => {
+                saw_reply |= payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|v| !v.trim().is_empty());
+                session_name_selector.observe_non_user_message();
+            }
+            ("response_item", "function_call" | "function_call_output") => {
                 session_name_selector.observe_non_user_message();
             }
             ("response_item", "message")
                 if payload.get("role").and_then(|role| role.as_str()) == Some("assistant") =>
             {
+                if !saw_reply && prompts.0.is_empty() {
+                    saw_reply = payload
+                        .get("content")
+                        .is_some_and(|v| !codex_content_to_text(v).trim().is_empty());
+                }
                 session_name_selector.observe_non_user_message();
             }
             ("event_msg", "task_complete") => {
@@ -535,8 +578,18 @@ pub(super) fn parse_codex_session_file_with_diagnostics(
         });
     }
 
+    // Codex only compresses closed transcripts. An invalid compressed JSON
+    // line cannot be a normal in-progress append.
+    if malformed_lines != 0 && is_compressed(filepath) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("壓縮的 Codex transcript 含 {malformed_lines} 筆無效記錄"),
+        ));
+    }
     Ok(CodexSessionParse {
         entries: results,
+        // 與 parse_codex_timeline_checked 相同，獨立助理回覆至少占第 1 輪。
+        timeline_turns: prompts.0.len().max(usize::from(saw_reply)),
         malformed_lines,
     })
 }

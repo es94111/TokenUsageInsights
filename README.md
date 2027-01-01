@@ -61,6 +61,8 @@ Windows PowerShell
 
 **預設只監聽 `127.0.0.1`，看板沒有登入機制。** 請勿把連接埠公開給其他電腦。程式更新和價格檔會分別連到 GitHub。要跨機使用，先了解[哪些資料可能離開電腦](https://github.com/es94111/TokenUsageInsights/blob/main/SECURITY.md#哪些資料可能離開電腦)。
 
+如果 Codex 的對話分成多個檔案，報表會接續計算所選期間的用量輪號。一次提示可能產生多筆用量。若部分檔案遺失或無法解壓，[全域搜尋](https://github.com/es94111/TokenUsageInsights/blob/main/screenshots/codex-gap-search.png)仍會列出已索引的摘要。標示「無法跳轉」的訊息只能查看摘要，其他訊息可照常開啟。把完整檔案放回原處後，等下一次同步再搜尋。
+
 ## 支援功能
 
 | 想做的事 | 操作 |
@@ -282,9 +284,9 @@ pricing:
 
 也可從原始碼根目錄執行 [get.sh](scripts/get.sh) 或 [get.ps1](scripts/get.ps1) 自動下載並安裝。先檢視腳本，若需要逐檔核對雜湊，請採用[手動下載](#1-下載與核對)。
 
-- macOS／Linux 需要 Bash、`curl` 與 `tar`。執行 `bash scripts/get.sh`，可用 `TOKEN_USAGE_INSIGHTS_VERSION` 指定 Release 標籤，例如 `TOKEN_USAGE_INSIGHTS_VERSION=v1.15.3 bash scripts/get.sh`。預設為最新正式版。`TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 和 `TOKEN_USAGE_INSIGHTS_BIN_DIR` 分別控制安裝目錄與命令位置。
+- macOS／Linux 需要 Bash、`curl` 與 `tar`。執行 `bash scripts/get.sh`，可用 `TOKEN_USAGE_INSIGHTS_VERSION` 指定 Release 標籤，例如 `TOKEN_USAGE_INSIGHTS_VERSION=v1.15.4 bash scripts/get.sh`。預設為最新正式版。`TOKEN_USAGE_INSIGHTS_INSTALL_DIR` 和 `TOKEN_USAGE_INSIGHTS_BIN_DIR` 分別控制安裝目錄與命令位置。
 - Windows 執行 `.\scripts\get.ps1`，可用 `-Version`、`-InstallDir`、`-BinDir` 和 `-Port` 指定版本、位置與連接埠。
-- 已安裝版可在啟動命令後加 `update --check` 查詢，確認後用 `update` 更新。指定版本可用 `update --target-version v1.15.3`。請只對固定安裝版執行原地更新。從原始碼執行時重新建置即可。
+- 已安裝版可在啟動命令後加 `update --check` 查詢，確認後用 `update` 更新。指定版本可用 `update --target-version v1.15.4`。請只對固定安裝版執行原地更新。從原始碼執行時重新建置即可。
 
 ## 常駐服務
 
@@ -378,7 +380,7 @@ pricing:
 
 | 模式 | 實際執行時的影響 |
 | --- | --- |
-| `cache`，預設 | 清除逐字稿同步游標，保留用量列、匯入批次和 hook 游標。適合換路徑後重新讀取。 |
+| `cache`，預設 | 清除逐字稿同步游標與 Codex 檔案判讀快取，保留用量列、匯入批次和 hook 游標。適合換路徑後重新讀取。 |
 | `rows` | 刪除範圍內本機收集的用量，保留匯入資料。只有此模式可搭配 `--source-dir`。 |
 | `all` | 連同指定範圍的匯入列與匯入批次一起刪除。原始日誌無法重建這些匯入批次。 |
 

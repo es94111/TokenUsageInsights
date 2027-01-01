@@ -552,34 +552,69 @@ fn resolve_hook_transcript(
     })
 }
 
-/// 一段對話的所有記錄檔，保留 `transcripts` 的順序並略過已經不在的。
-///
-/// 至少回傳一個；全部都不在時是第一個，由呼叫端說明原因。
+pub(crate) struct SessionFile<'a> {
+    pub(crate) transcript: Option<&'a db::SessionTranscript>,
+    pub(crate) path: Option<PathBuf>,
+}
+
+impl SessionFile<'_> {
+    pub(crate) fn segment_key(&self) -> Option<String> {
+        let path = &self.transcript?.path;
+        Some(db::codex_rollout_identity(path).unwrap_or_else(|| path.clone()))
+    }
+}
+
+/// 保留缺失檔案原有的位置，讓後續片段能維持原本的輪次。
 pub(crate) fn resolve_session_files<'a>(
     (assistant, session_id): (&str, &str),
-    transcripts: &'a [String],
+    transcripts: &'a [db::SessionTranscript],
     source_kind: &str,
     context: SessionFileResolutionContext<'_>,
-) -> Result<Vec<(Option<&'a str>, PathBuf)>, SessionFileError> {
+) -> Result<Vec<SessionFile<'a>>, SessionFileError> {
     let resolve =
         |path| resolve_session_file_path(assistant, session_id, path, source_kind, context);
-    let found: Vec<_> = (transcripts.iter())
-        .filter_map(|path| Some((Some(path.as_str()), resolve(Some(path)).ok()?)))
-        .filter(|(_, file)| file.exists())
-        .collect();
-    if !found.is_empty() {
-        return Ok(found);
+    if transcripts.is_empty() {
+        return Ok(vec![SessionFile {
+            transcript: None,
+            path: Some(resolve(None)?),
+        }]);
     }
-    let first = transcripts.first().map(String::as_str);
-    let file = resolve(first).map_err(|error| match first {
-        // 記錄檔被清掉了。寫明原因，各種語言才能用自己的說法。
-        Some(path) if error.reason.is_none() && !StdPath::new(path).exists() => {
-            let reason = SessionFileReason::FileMissing;
-            SessionFileError::with_reason(StatusCode::NOT_FOUND, error.error, reason)
+
+    let mut first_error = None;
+    let files: Vec<_> = transcripts
+        .iter()
+        .map(|transcript| {
+            let path = match resolve(Some(&transcript.path)) {
+                Ok(file) if file.exists() => Some(file),
+                Ok(_) => None,
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    None
+                }
+            };
+            SessionFile {
+                transcript: Some(transcript),
+                path,
+            }
+        })
+        .collect();
+    if files.iter().all(|file| file.path.is_none()) {
+        if let Some(error) = first_error {
+            // Codex 解析器已分辨缺檔與路徑驗證失敗。其他來源沿用既有回應。
+            if assistant != "codex"
+                && error.reason.is_none()
+                && !StdPath::new(&transcripts[0].path).exists()
+            {
+                return Err(SessionFileError::with_reason(
+                    StatusCode::NOT_FOUND,
+                    error.error,
+                    SessionFileReason::FileMissing,
+                ));
+            }
+            return Err(error);
         }
-        _ => error,
-    })?;
-    Ok(vec![(first, file)])
+    }
+    Ok(files)
 }
 
 pub(crate) fn resolve_session_file_path(
@@ -668,10 +703,24 @@ pub(crate) fn resolve_session_file_path(
                     "找不到 Codex 會話日誌檔案路徑。".to_string(),
                 )
             })?;
-            resolve_configured_transcript(Harness::Codex, |root| {
-                resolve_codex_transcript_path(root, path)
-            })
-            .map_err(|error| SessionFileError::new(StatusCode::BAD_REQUEST, error))
+            let roots = config::configured_roots(Harness::Codex)
+                .map_err(|error| SessionFileError::new(StatusCode::BAD_REQUEST, error))?;
+            resolve_in_roots(&roots, |root| resolve_codex_transcript_path(root, path)).map_err(
+                |error| {
+                    let exists = roots
+                        .iter()
+                        .any(|root| db::existing_transcript(root.join(path)).exists());
+                    if exists {
+                        SessionFileError::new(StatusCode::BAD_REQUEST, error)
+                    } else {
+                        SessionFileError::with_reason(
+                            StatusCode::NOT_FOUND,
+                            error,
+                            SessionFileReason::FileMissing,
+                        )
+                    }
+                },
+            )
         }
         "claude" => {
             let path = transcript_path_db.ok_or_else(|| {

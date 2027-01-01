@@ -424,6 +424,9 @@ impl Panel {
             Ok(Err(error)) => {
                 let (key, is_error) = match error.reason() {
                     Some("no_events_yet") => (Some(k::DRAWER_NO_EVENTS_YET), false),
+                    Some("file_missing") if chat.target.session.assistant == "codex" => {
+                        (Some(k::DRAWER_CODEX_FILE_MISSING), true)
+                    }
                     Some("file_missing") => (Some(k::DRAWER_FILE_MISSING), true),
                     Some("content_unavailable") => (Some(k::DRAWER_CONTENT_UNAVAILABLE), true),
                     _ => (None, true),
@@ -2173,6 +2176,7 @@ impl Chat {
                 let visible = if self.query.is_empty() {
                     match entry.kind {
                         Kind::Message => true,
+                        _ if matches!(entry.content, Content::Known(Known::SegmentMissing)) => true,
                         _ if self.shown.only_chat => false,
                         Kind::Tools => self.shown.tools,
                         Kind::Reasoning => self.shown.reasoning,
@@ -2244,6 +2248,7 @@ fn known_text(known: Known, cx: &App) -> &'static str {
         Known::Started => k::SESSION_STARTED,
         Known::Ended => k::SESSION_ENDED,
         Known::Compacted => k::SESSION_COMPACTION,
+        Known::SegmentMissing => k::DRAWER_CODEX_SEGMENT_MISSING,
     };
     t(name, cx)
 }

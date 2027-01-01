@@ -1022,7 +1022,26 @@ async fn a_conversation_opens_and_gives_the_focus_back(cx: &mut TestAppContext) 
 async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppContext) {
     let database = Database::new("finder");
     let conn = Connection::open(&database.0).unwrap();
+    let transcript = database.0.with_extension("jsonl");
+    std::fs::write(
+        &transcript,
+        r#"{"type":"event_msg","payload":{"type":"user_message","message":"question"}}"#,
+    )
+    .unwrap();
+    let conversation = talk(&database);
     for ix in 0..45 {
+        // 最近七天的最後一列指向可讀的第六則提問，確實驗證跳轉位置。
+        if ix == 2 {
+            conn.execute(
+                "INSERT INTO search_documents (session_key, assistant_type, session_id,
+                    source_kind, date, timestamp, turn_no, item_index, content_kind, content)
+                 VALUES (?1, 'claude', ?1, 'legacy', '2026-12-01', '2026-12-01T00:00:00Z',
+                    6, 10, 'user_prompt', 'question-5')",
+                [conversation],
+            )
+            .unwrap();
+            continue;
+        }
         let (kind, day) = match ix {
             0 => ("agent_reply", "2026-12-02"),
             1 => ("user_prompt", "2026-10-01"),
@@ -1036,10 +1055,20 @@ async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppC
                 format!("s{ix:02}"),
                 day,
                 kind,
-                format!("find the Needle {ix}"),
+                format!("find the question {ix}"),
             ),
         )
         .unwrap();
+        // 第一列只有孤立的索引摘要。其餘使用舊版的單檔路徑，仍可跳轉。
+        if ix > 0 {
+            conn.execute(
+                "INSERT INTO search_indexed_files (session_key, assistant_type, session_id,
+                 source_kind, date, last_timestamp, file_path, file_size, file_mtime)
+                 VALUES (?1, 'codex', ?1, 'legacy', ?2, ?2, ?3, 1, 1)",
+                (format!("s{ix:02}"), day, transcript.to_str().unwrap()),
+            )
+            .unwrap();
+        }
     }
     let mut test = Test::sized(&database, (1440.0, 900.0), |_| {}, cx).await;
     let status = |test: &mut Test| test.label("finder-status").unwrap();
@@ -1049,7 +1078,7 @@ async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppC
     test.click(("finder-scope", 0usize));
     assert_eq!(status(&mut test), "Select at least one search scope");
     test.click("finder-input");
-    test.update(|window, cx| window.input("needle", cx));
+    test.update(|window, cx| window.input("question", cx));
     test.search_ready();
     assert_eq!(status(&mut test), "Found 44 matching results");
     test.click(("finder-scope", 1usize));
@@ -1057,7 +1086,9 @@ async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppC
     assert_eq!(status(&mut test), "Found 45 matching results");
     let first = test.label(("finder-hit", 0usize)).unwrap();
     assert!(
-        first.contains("AI Reply") && first.contains("s00"),
+        first.contains("AI Reply")
+            && first.contains("s00")
+            && first.contains("Indexed excerpt only"),
         "{first}"
     );
 
@@ -1105,6 +1136,9 @@ async fn searching_everything_opens_the_message_that_was_found(cx: &mut TestAppC
     test.chat_ready();
     assert_eq!(test.label("finder"), None);
     assert!(test.label("chat-title").is_some());
+    let found = test.label(("chat-message", 10usize)).unwrap();
+    assert!(found.contains("question-5"), "{found}");
+    assert!(test.label(("chat-message", 0usize)).is_none());
     test.press("secondary-k");
     assert_eq!(test.label("chat-title"), None);
     assert_eq!(status(&mut test), "Found 44 matching results");

@@ -314,6 +314,19 @@ pub(crate) fn reset_cached_usage(
             .map_err(|error| format!("刪除同步游標失敗: {error}"))?;
     }
     report.cursor_keys_deleted = cursor_keys_to_delete.len();
+    // 損壞檔案沒有成功同步的游標。手動重掃時一併清除判讀結果，才會重新嘗試。
+    if scope.includes("codex") && dir_scope.is_none() {
+        // cache 只清除判讀結果。已遺失的檔案可能還沒建過索引，時間軸輪次無法重算。
+        let clear = if mode == ResetMode::Cache {
+            "DELETE FROM codex_transcript_state WHERE timeline_turns IS NULL;
+             UPDATE codex_transcript_state SET fingerprint = NULL, entry_count = NULL,
+                    usage_count = 0, complete = 0, applied = 0;"
+        } else {
+            "DELETE FROM codex_transcript_state;"
+        };
+        tx.execute_batch(clear)
+            .map_err(|error| format!("清除 Codex 檔案狀態失敗: {error}"))?;
+    }
 
     // 3. 來源目錄登錄只在列真的被刪除時跟著清。`cache` 模式保留列，
     //    若同時刪掉登錄，`sources` 與會話明細就無法把 `source_dir_key` 解回路徑。
@@ -765,6 +778,31 @@ mod tests {
         ResetScope {
             assistants: Some(vec![assistant.to_string()]),
             source_dir: None,
+        }
+    }
+
+    #[test]
+    fn codex_cache_reset_retries_damaged_files_only_when_requested() {
+        let mut conn = test_conn();
+        conn.execute(
+            "INSERT INTO codex_transcript_state (path, fingerprint, complete, applied, timeline_turns) VALUES ('a.jsonl.zst', 7, 0, 0, 2)",
+            [],
+        )
+        .unwrap();
+        for (agent, dry_run, remaining) in [
+            ("claude", false, 1),
+            ("codex", true, 1),
+            ("codex", false, 0),
+        ] {
+            reset_cached_usage(&mut conn, ResetMode::Cache, &scoped(agent), dry_run).unwrap();
+            let counts: (i64, i64) = conn
+                .query_row(
+                    "SELECT COUNT(fingerprint), SUM(timeline_turns) FROM codex_transcript_state",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(counts, (remaining, 2));
         }
     }
 

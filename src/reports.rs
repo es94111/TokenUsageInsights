@@ -261,6 +261,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_report_turns_span_rollouts_without_changing_export_keys() {
+        let conn = Connection::open_in_memory().unwrap();
+        db::init_db(&conn).unwrap();
+        let date = "2026-12-31";
+        // 同一段分別以原檔與壓縮檔出現，最後一段只有同步快照保留的識別。
+        for (n, turn, segment, path) in [
+            (1, 1, "a", Some("rollout-a.jsonl")),
+            (2, 2, "a", Some("rollout-a.jsonl.zst")),
+            (3, 1, "b", None),
+            (4, 2, "b", None),
+        ] {
+            conn.execute(
+                "INSERT INTO usage_entries (assistant_type, timestamp, date, session_id,
+                    turn_no, source_kind, model, delta_input, delta_output, delta_total,
+                    usage_identity, transcript_path)
+                 VALUES ('codex', ?1, ?2, 'continued', ?3, 'codex-cli', 'gpt-5.6-sol', 10, 2, 12, ?4, ?5)",
+                rusqlite::params![format!("{date}T12:00:0{n}Z"), date, turn, format!("rollout=rollout-{segment}"), path],
+            ).unwrap();
+        }
+        let report = daily(&conn, date, "codex", &DeviceScope::Local)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.sessions[0].max_turn_no, 4);
+        assert_eq!(report.summary.total_tokens, 48);
+        let turns: Vec<_> = report.raw_entries.iter().map(|r| r.entry.turn_no).collect();
+        assert_eq!(turns, [1, 2, 3, 4]);
+        for period in [date, "2026-12", "2026", "2026-12-30~2027-01-01"] {
+            let sessions = model_sessions(
+                &conn,
+                period,
+                "codex",
+                &DeviceScope::All,
+                "gpt-5.6-sol",
+                None,
+            )
+            .unwrap();
+            assert_eq!(sessions[0].max_turn_no, 4, "{period}");
+            assert_eq!(sessions[0].total_tokens, 48);
+        }
+        let rows = db::export_usage_day_entries(&conn, "codex", date).unwrap();
+        let turns: Vec<_> = rows.iter().map(|r| r.entry.turn_no).collect();
+        assert_eq!(turns, [1, 2, 1, 2]);
+    }
+
+    #[test]
     fn only_new_usage_changes_the_version() {
         let path = std::env::temp_dir().join(format!("tui-version-{}.db", uuid::Uuid::now_v7()));
         let writer = Connection::open(&path).unwrap();

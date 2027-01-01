@@ -566,6 +566,26 @@ test('parseContextThresholdK、formatPrice 與 openaiDisplayName', () => {
   assert.equal(openaiDisplayName('gpt-5.4-mini-high'), 'gpt-5.4-mini-high');
 });
 
+test('OpenAI long-context comparisons support Markdown without reading block quotes as operators', () => {
+  for (const excerpt of [
+    'For requests with >272K input tokens, long-context rates apply.',
+    'For prompts with \\> **272K** input tokens, long-context rates apply.',
+    'For requests with &gt; 272,000 input tokens, long-context rates apply.',
+    'For prompts with `>272K` input tokens, long-context rates apply.',
+  ]) {
+    assert.equal(parseContextThresholdK(excerpt), 272, excerpt);
+  }
+  for (const excerpt of [
+    'For requests with\n> 272K input tokens',
+    '> For requests with >272K input tokens',
+    '<span title="requests with >272K input tokens">',
+    'For requests with >272K output tokens',
+    'For requests with >272,,000 input tokens',
+  ]) {
+    assert.equal(parseContextThresholdK(excerpt), null, excerpt);
+  }
+});
+
 test('buildOpenAIRows 產生與人工補價相同的 GPT-6.2 價格列', () => {
   const standard = parseTieredTable(openaiTieredMd, '### Standard pricing data');
   const batch = parseTieredTable(openaiTieredMd, '### Batch pricing data');
